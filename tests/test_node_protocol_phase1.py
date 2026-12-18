@@ -380,6 +380,66 @@ def test_pose_preletterbox_equivalence():
     print("Pose pre-letterbox equivalence: OK")
 
 
+def test_start_camera_wired_sync_start_fallback():
+    """When no 3.5 mm sync cable is plugged in, libk4a fails immediately inside
+    k4a.start() for master/sub modes. _start_camera must catch it, still call
+    k4a.close() even if k4a.stop() raises, latch STANDALONE, and start cleanly."""
+    from node import kinect_node as kn
+    events = []
+
+    class FakeK4A(object):
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def start(self):
+            events.append(("start", self.cfg.kw["wired_sync_mode"]))
+            if self.cfg.kw["wired_sync_mode"] != kn.WiredSyncMode.STANDALONE:
+                raise RuntimeError("Cannot start cameras (sync jack unplugged)")
+
+        def get_capture(self, timeout=0):
+            events.append(("get_capture", timeout))
+            return None
+
+        def stop(self):
+            events.append(("stop", self.cfg.kw["wired_sync_mode"]))
+            raise RuntimeError("not started")
+
+        def close(self):
+            events.append(("close", self.cfg.kw["wired_sync_mode"]))
+
+    orig_pyk4a = kn.PyK4A
+    orig_cfg = kn.Config
+
+    class FakeConfig(object):
+        def __init__(self, **kw):
+            self.kw = kw
+
+    kn.PyK4A = FakeK4A
+    kn.Config = FakeConfig
+    try:
+        cfg = {
+            "depth_mode": "NFOV_UNBINNED",
+            "color_resolution": "1536P",
+            "fps": 30,
+            "align": "color_to_depth",
+        }
+        for init_mode in ("sub", "master"):
+            events.clear()
+            sync_state = {"mode": init_mode, "delay": 160}
+            cam = kn._start_camera(cfg, sync_state, sensor_id=1, sync_timeout=1.0)
+            assert isinstance(cam, FakeK4A)
+            assert sync_state["mode"] == "standalone"
+            assert sync_state["delay"] == 0
+            assert ("close", getattr(kn.WiredSyncMode,
+                                     "SUBORDINATE" if init_mode == "sub"
+                                     else "MASTER")) in events
+            assert ("start", kn.WiredSyncMode.STANDALONE) in events
+    finally:
+        kn.PyK4A = orig_pyk4a
+        kn.Config = orig_cfg
+    print("_start_camera wired-sync k4a.start() fallback: OK")
+
+
 def test_python36_ast_safety():
     """Every file in node/*.py and protocol/*.py must parse cleanly as
     Python 3.6 AST (1st-gen Jetson Nano JetPack 4 compatibility)."""
@@ -410,5 +470,6 @@ if __name__ == "__main__":
     test_capture_clock_hw_fid_determinism()
     test_send_queue_priority_and_wakeup()
     test_pose_preletterbox_equivalence()
+    test_start_camera_wired_sync_start_fallback()
     test_python36_ast_safety()
     print("\nALL PHASE 1 NODE & PROTOCOL TESTS PASSED")

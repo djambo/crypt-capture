@@ -281,42 +281,48 @@ def _build_config(cfg, sync, sub_delay_us):
 
 def _start_camera(cfg, sync_state, sensor_id, sync_timeout):
     """Open + start the Kinect, falling back to STANDALONE if a wired-sync mode
-    can't actually produce frames.
+    can't start (missing 3.5 mm sync cable jack) or can't produce frames.
 
-    A subordinate camera's `get_capture()` BLOCKS until it receives the
-    master's hardware sync pulse, and a master with `synchronized_images_only`
-    needs its own captures to line up — so if you power on only ONE camera of a
-    synced rig (a common single-camera bench test), the node starts the sensor
-    but then hangs forever on the first capture and "nothing turns on". Here we
-    probe the first capture with a timeout; if no synced frame arrives (the rest
-    of the rig isn't up), we tear the sensor down and re-open it STANDALONE so
-    the lone camera still streams. The fallback is latched into `sync_state`
-    (mutated in place) so a later live reconfig/restart stays standalone too.
+    In libk4a, `k4a_device_start_cameras()` checks the physical jack-sense
+    switch on SYNC IN (subordinate) / SYNC OUT (master) and fails immediately
+    inside `k4a.start()` when no 3.5 mm cable is plugged in; and when the cable
+    IS plugged in without the master running, `get_capture()` blocks forever.
+    Wrapping BOTH `k4a.start()` and the first `get_capture()` probe in the
+    fallback lets any lone camera of a synced rig stream standalone without
+    reconfiguring `/etc/default/kinect-node`. The fallback is latched into
+    `sync_state` (mutated in place) so later live restarts stay standalone too.
 
     `sync_state` = {"mode": <standalone|master|sub>, "delay": sub_delay_us}.
-    Returns the started PyK4A. STANDALONE opens directly (the common path, no
-    probe cost).
+    Returns the started PyK4A. STANDALONE opens directly (no probe cost).
     """
     mode = sync_state["mode"]
-    k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
-    k4a.start()
     if mode == "standalone":
+        k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
+        k4a.start()
         return k4a
-    # Probe: does a hardware-synced frame actually arrive? get_capture blocks
-    # on the master's trigger, so a timeout here means the rig isn't synced up.
+
+    k4a = None
     try:
+        k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
+        k4a.start()
+        # Probe: does a hardware-synced frame actually arrive? get_capture
+        # blocks on the master's trigger, so a timeout means no master pulse.
         k4a.get_capture(timeout=int(sync_timeout * 1000))
         print("sensor %d: wired sync '%s' streaming" % (sensor_id, mode))
         return k4a
-    except Exception:
-        print("sensor %d: no synced frames in %.1fs (wired sync '%s') — the "
-              "rest of the sync rig isn't up; falling back to STANDALONE so "
-              "this camera streams alone" % (sensor_id, sync_timeout, mode))
-    try:
-        k4a.stop()
-        k4a.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        print("sensor %d: wired sync '%s' unavailable (%s) -- falling back "
+              "to STANDALONE so this camera streams alone"
+              % (sensor_id, mode, exc))
+    if k4a is not None:
+        try:
+            k4a.stop()
+        except Exception:
+            pass
+        try:
+            k4a.close()
+        except Exception:
+            pass
     sync_state["mode"] = "standalone"       # latch: restarts stay standalone
     sync_state["delay"] = 0
     k4a = PyK4A(_build_config(cfg, "standalone", 0))
