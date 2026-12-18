@@ -60,11 +60,45 @@ toward WebRTC/WebTransport over WebSocket eventually; the *prerecorded-in-VR*
 path has no such constraint (local playback). Near-term order: **embedded
 Kinects streaming + trigger-record → WebXR → remote-location streaming.**
 
-Two repos:
-- **`crypt`** — the three.js (r148) creative renderer + rendering R&D (the
-  front-end / "how it looks" layer).
-- **`crypt-capture`** (this repo) — capture → clean → reconstruct → compress →
-  deliver pipeline (the "how the data is made" layer).
+Two repos (now unified on branch `modernize-webgl2`):
+- **`crypt-capture`** (this repo) now includes both the capture/relay backend
+  and the modernized zero-build pure WebGL2 HDR + WebXR viewer in **`web/`**
+  (served directly by `central/preview_server.py` on the same HTTP/WS/TLS port).
+- **`crypt`** (legacy Three.js r148 renderer) is superseded by `web/`.
+
+## Modernization status (branch `modernize-webgl2`)
+
+- **Central relay refactored into focused modules** (`central/preview_server.py`
+  slimmed from 2,540 lines to a coordinator with full backwards-compatible
+  re-exports): `central/geometry.py`, `central/wire_preview.py`,
+  `central/transport.py`, `central/calib_session.py`,
+  `central/skeleton_fusion.py` (cross-sensor weighted skeleton fusion), and
+  `central/recording.py` (atomic sidecar JSON storing `wire_formats`,
+  `calibrations`, and `rig_poses` for self-contained `CPV3` replay).
+- **Relay HTTP + protocol upgrades**: CLI `--wire` now defaults to `cpv3`
+  (`PreviewServer.__init__` keeps `wire="cpv1"` for test compatibility);
+  `sensor_calib` now includes `extrinsic` and rebroadcasts on `CCAL`/`CEXT`/
+  `CCLR`/`rig_poses`; `relay_state` replays latched settings; transient
+  `node_status` emits `connected`/`disconnected`; HTTP serves `web/` at `/`,
+  gitignored demo assets at `/data/*`, `/api/health`, and `/recordings/<id>/meta`
+  plus `Range` 206 support with explicit MIME types (no `Content-Encoding` on `.gz`).
+- **Hardware-free multi-cam `K4AS` live simulator**: `node/sim_node.py`
+  (Python 3.6-safe) adds `--k4as`, `--k4as-calib`, `--with-floor`, cropped JPEG
+  `CTEX` with RGB edge bleed, real `ir16` tone map + gamma, `NFOV_2X2BINNED`,
+  `CPOS` skeletons, and `node_admin` ack. Launch 3 cameras + relay via
+  `python3 scripts/run_k4as_live.py --ws-port 8795 --wire cpv3 --sensors 3 --fps 15 --skeleton --no-discovery`.
+- **Pure WebGL2 HDR + WebXR studio (`web/`)**: zero-build ES modules porting
+  all `crypt` features onto the `RGBA16F` 4x MSAA + Bloom + ACES studio engine:
+  Points, Textured Mesh + multi-cam seam fusion, Gaussian Splats, Voxels,
+  Persistent accumulator, GPU transform-feedback particles, 1:1 Azure Kinect DK
+  rigs/tripods/frustums, frozen `EnvironmentLayer` with rigid rig
+  re-registration, RANSAC+SVD floor snap, simultaneous live + `CPR1` overlay
+  playback, 2D camera feeds, WebXR stereo + 1-pt/2-pt room align, and offline
+  `K4AS` demo mode (`web/data/`, gitignored).
+- **Untouched Jetson-critical code**: `node/kinect_node.py`, `protocol/*`, and
+  `deploy/*` remain unchanged and Python 3.6-safe.
+- **Tests**: 29 Python tests (`tests/test_*.py`) + 6 Node JS suites
+  (`tests_js/test_{protocol,fx_env,rig_xr,renderers,engine,ui_static}.mjs`).
 
 ## Current status (what's DONE and validated)
 
@@ -527,8 +561,38 @@ Two repos:
   so it's per-device overrides only. Profiles being in-repo means new default
   flags roll out via the auto-update; the unit change itself needs ONE
   `sudo deploy/install-node-service.sh` re-run per device. ⏳ remaining:
-  hands→particle attractors in the viewer; relay-side skeleton fusion across
-  sensors.
+  hands→particle attractors in the viewer.
+- ✅ **Cross-sensor skeleton fusion (2026-07-19, `central/skeleton_fusion.py`;
+  detail in `docs/skeleton_pose.md` "Cross-sensor skeleton fusion")** — the
+  fix for "skeleton is messy with 1 camera and doesn't improve with 3": each
+  camera's skeleton was an independent noisy estimate broadcast side by side,
+  nothing combined them. The relay now merges the freshest per-sensor
+  world-frame joints into ONE fused skeleton, broadcast as
+  `{"type":"skeleton","sensor":"fused","joints":{…},"n":<sensors>}` alongside
+  the unchanged per-sensor messages (emitted from `_on_pose` on every
+  per-sensor update). Per-joint robust merge (`fuse_joint`): ≥3 estimates →
+  component-wise median consensus + drop outliers >0.25 m (kills the
+  *flying-joint* failure — a keypoint whose depth pixel hit the background
+  unprojects metres off-body WITH high confidence, undetectable from one
+  view) then confidence-weighted average (the frontal camera dominates each
+  joint); 2 estimates → agree: weighted mean, disagree: higher confidence
+  wins; a joint seen by any one camera survives (occlusion completion).
+  **Registration gate (correctness-critical):** multi-sensor fusion only
+  engages for sensors with a rig transform loaded — uncalibrated multi-camera
+  "world" frames don't align, and mixing them would snap the skeleton between
+  frames; several fresh sensors with NO rig → no fused output (viewer falls
+  back to per-sensor). Single fresh sensor → passthrough always. Freshness
+  window 0.4 s; `drop_sensor` unused for now (samples age out). Viewer side:
+  fused renders as WHITE `SkeletonMarkers` in the captureGroup; per-sensor
+  skeletons auto-hide while fused flows (back within 1.5 s if it stops;
+  `#debug` Scene → "per-camera skeletons" shows them for A/B); XR-align still
+  pairs against per-sensor `_rawJoints` only. Unit-tested
+  (`tests/test_skeleton_fusion.py`: measured noise reduction 48→28 mm @3
+  cams, highest-confidence flier rejected, registration gate, the real
+  `_on_pose` wiring) + full-socket E2E (2 posed sim skeletons: uncalibrated →
+  NO fused; after `calibrate-rough` → all fused `n=2`, joints within 5 cm of
+  the registered per-sensor stream). Relay-only — restart the relay to
+  deploy; no node/wire change (a TEXT message was added downstream).
 - ✅ **CPV1 grid block → viewer textured mesh (2026-07-03)**: the relay now
   attaches each point's **depth-grid position** to every `CPV1` frame as an
   additive trailing block (new `FLAG_GRID = 0x8`, after gravity: `u16 grid_w`,

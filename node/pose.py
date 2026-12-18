@@ -59,6 +59,26 @@ def letterbox(rgb, size):
     return out, scale, pad_x, pad_y
 
 
+def letterbox_to_rgb(img, size):
+    """Resize an (H, W, 4) BGRA or (H, W, 3) RGB image into a contiguous
+    (size, size, 3) uint8 RGB letterboxed square WITHOUT converting the full
+    frame from BGRA->RGB first (19x-160x less memory bandwidth & IPC)."""
+    h, w = img.shape[:2]
+    scale = float(size) / float(max(h, w))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    xi = np.minimum((np.arange(nw) / scale).astype(np.int64), w - 1)
+    yi = np.minimum((np.arange(nh) / scale).astype(np.int64), h - 1)
+    resized = img[yi][:, xi]
+    if resized.shape[2] >= 4:
+        resized = resized[..., 2::-1]
+    pad_x = (size - nw) // 2
+    pad_y = (size - nh) // 2
+    out = np.zeros((size, size, 3), dtype=np.uint8)
+    out[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized
+    return out, scale, pad_x, pad_y
+
+
 def decode_movenet(raw, scale, pad_x, pad_y, size):
     """MoveNet output (17 x (y, x, score), normalized to the letterboxed
     square) -> [(joint_id, u, v, conf)] in ORIGINAL image pixel coords."""
@@ -248,6 +268,23 @@ class MoveNetEstimator(object):
         attributable (CPU preprocessing vs the model session itself)."""
         t0 = time.time()
         square, scale, px, py = letterbox(rgb, self.size)
+        return self._run_square(square, scale, px, py, t0)
+
+    def infer_preletterboxed(self, square_rgb, scale, px, py):
+        """Run inference on an already-letterboxed (S, S, 3) uint8 RGB square.
+        If `S != self.size` (e.g. first frame before the parent learns a
+        Thunder model wants 256), rescales and composes the coord transform."""
+        t0 = time.time()
+        src_size = int(square_rgb.shape[0])
+        if src_size != self.size or int(square_rgb.shape[1]) != self.size:
+            sq2, s2, px2, py2 = letterbox(square_rgb, self.size)
+            square_rgb = sq2
+            scale = scale * s2
+            px = px * s2 + px2
+            py = py * s2 + py2
+        return self._run_square(square_rgb, scale, px, py, t0)
+
+    def _run_square(self, square, scale, px, py, t0):
         x = square.astype(self.dtype)
         if self.nchw:
             x = np.transpose(x, (2, 0, 1))
@@ -308,9 +345,9 @@ class PoseWorker(object):
         self._thread.daemon = True
         self._thread.start()
 
-    def submit(self, color, depth):
+    def submit(self, color, depth, preletterboxed=None):
         with self._cond:
-            self._latest = (color, depth)
+            self._latest = (color, depth, preletterboxed)
             self._cond.notify()
 
     def stop(self):
@@ -326,15 +363,19 @@ class PoseWorker(object):
                     self._cond.wait(0.5)
                 if self._stop:
                     return
-                color, depth = self._latest
+                color, depth, pre = self._latest
                 self._latest = None
             t0 = time.time()
             try:
-                if color.shape[2] >= 4:                # BGRA from pyk4a
-                    rgb = np.ascontiguousarray(color[..., 2::-1])
+                if pre is not None and hasattr(
+                        self.estimator, "infer_preletterboxed"):
+                    kps = self.estimator.infer_preletterboxed(*pre)
                 else:
-                    rgb = color
-                kps = self.estimator.infer(rgb)
+                    if color.shape[2] >= 4:                # BGRA from pyk4a
+                        rgb = np.ascontiguousarray(color[..., 2::-1])
+                    else:
+                        rgb = color
+                    kps = self.estimator.infer(rgb)
             except Exception as exc:
                 print("%s: inference failed (%s) — pose worker stopped"
                       % (self.label, exc))
@@ -399,6 +440,12 @@ class PoseWorker(object):
                 self.gated = 0
 
 
+try:
+    from multiprocessing import shared_memory as _shared_memory
+except ImportError:
+    _shared_memory = None
+
+
 class PoseProcess(object):
     """PoseWorker in its own PROCESS — the hard-won lesson of this codebase
     (see kinect_node's worker pool): next to pyk4a's capture loop, a thread
@@ -406,10 +453,12 @@ class PoseProcess(object):
     benchmarks at 3 ms standalone. A child process has its own interpreter
     and GIL, so the model runs at its true speed.
 
-    Parent API mirrors PoseWorker: submit(color, depth) stashes the newest
-    frame (drops when the child is busy — latest-only), set_emit(fn) starts
-    forwarding the child's keypoints. IMPORTANT: construct BEFORE the camera
-    / sockets exist (fork must not inherit them); CUDA/TensorRT initialise in
+    Parent API mirrors PoseWorker: submit(color, depth) pre-letterboxes color
+    to the model's input square (192x192 RGB = ~110 KB vs 1.5-12.6 MB full
+    BGRA), keeps full 1x depth (via SharedMemory on Python 3.8+/Orin to avoid
+    pickle copies, or plain queue fallback on Python 3.6), and drops when the
+    child is busy (latest-only). IMPORTANT: construct BEFORE the camera /
+    sockets exist (fork must not inherit them); CUDA/TensorRT initialise in
     the child only.
     """
 
@@ -418,6 +467,10 @@ class PoseProcess(object):
         import multiprocessing as mp
         self._in_q = mp.Queue(1)               # newest frame only
         self._out_q = mp.Queue(64)             # keypoint results + status
+        self._input_size = 192                 # updated when child loads model
+        self._shm_slots = [None, None]         # ping-pong depth SharedMemory
+        self._shm_slot_idx = 0
+        self._shm_shape = None
         self._proc = mp.Process(
             target=_pose_child_main,
             args=(model_path, int(threads), bool(trt), float(min_conf),
@@ -448,15 +501,70 @@ class PoseProcess(object):
                 except Exception as exc:
                     print("pose: emit failed (%s) — forwarder stopped" % exc)
                     return
+            elif kind == "size":
+                try:
+                    self._input_size = max(32, int(payload))
+                except (TypeError, ValueError):
+                    pass
             elif kind == "info":
                 print(payload)
 
-    def submit(self, color, depth):
-        """Capture thread: hand the newest frame to the child if it's ready
-        for one; otherwise drop (another is 33 ms away). The put pickles
-        ~1.4 MB on the queue's feeder thread, off the capture path."""
+    def _release_shm(self):
+        for i in range(len(self._shm_slots)):
+            shm = self._shm_slots[i]
+            if shm is not None:
+                try:
+                    shm.close()
+                except Exception:
+                    pass
+                try:
+                    shm.unlink()
+                except Exception:
+                    pass
+                self._shm_slots[i] = None
+        self._shm_shape = None
+
+    def _pack_depth_shm(self, depth):
+        """Copy full-res 1x uint16 depth into a ping-pong SharedMemory slot
+        (Python 3.8+/Orin) so we avoid pickling 0.7-6.3 MB over a pipe.
+        Returns ('shm', name, shape) or None to fall back to queue pickle."""
+        if _shared_memory is None:
+            return None
+        d = np.ascontiguousarray(depth, dtype=np.uint16)
+        shape = (int(d.shape[0]), int(d.shape[1]))
+        nbytes = int(d.nbytes)
+        if nbytes <= 0:
+            return None
         try:
-            self._in_q.put_nowait((color, depth))
+            if self._shm_shape != shape or self._shm_slots[0] is None:
+                self._release_shm()
+                self._shm_slots = [
+                    _shared_memory.SharedMemory(create=True, size=nbytes),
+                    _shared_memory.SharedMemory(create=True, size=nbytes),
+                ]
+                self._shm_shape = shape
+            idx = self._shm_slot_idx
+            self._shm_slot_idx = 1 - idx
+            shm = self._shm_slots[idx]
+            view = np.ndarray(shape, dtype=np.uint16, buffer=shm.buf)
+            view[:] = d
+            return ("shm", shm.name, shape)
+        except Exception:
+            self._release_shm()
+            return None
+
+    def submit(self, color, depth):
+        """Capture thread: pre-letterbox color to input_size x input_size RGB
+        (~110 KB) and hand off with 1x depth if the child is ready; otherwise
+        drop immediately with zero work."""
+        if self._in_q.full():
+            return
+        pre = letterbox_to_rgb(color, self._input_size)
+        depth_ref = self._pack_depth_shm(depth)
+        if depth_ref is None:
+            depth_ref = ("raw", depth)
+        try:
+            self._in_q.put_nowait((pre, depth_ref))
         except Exception:
             pass                                # child busy: keep freshest
 
@@ -468,6 +576,7 @@ class PoseProcess(object):
         self._proc.join(timeout=3.0)
         if self._proc.is_alive():
             self._proc.terminate()
+        self._release_shm()
         try:
             self._out_q.put(None)
         except Exception:
@@ -485,6 +594,7 @@ def _pose_child_main(model_path, threads, trt, min_conf, gate_conf, smooth,
         out_q.put(("info", "%s: model load failed (%s) — pose disabled"
                    % (label, exc)))
         return
+    out_q.put(("size", est.size))
     out_q.put(("info", "%s: model %s (input %dx%d %s, %s) on %s" % (
         label, model_path, est.size, est.size,
         "NCHW" if est.nchw else "NHWC", np.dtype(est.dtype).name,
@@ -492,13 +602,43 @@ def _pose_child_main(model_path, threads, trt, min_conf, gate_conf, smooth,
     worker = PoseWorker(est, lambda kps: out_q.put(("kps", kps)),
                         min_conf=min_conf, gate_conf=gate_conf, smooth=smooth,
                         joints=joints, label=label)
-    while True:
-        item = in_q.get()
-        if item is None:
-            break
-        color, depth = item
-        worker.submit(color, depth)
-    worker.stop()
+    shm_cache = {}
+    try:
+        while True:
+            item = in_q.get()
+            if item is None:
+                break
+            first, second = item
+            if isinstance(second, tuple) and len(second) >= 2 and \
+                    second[0] in ("shm", "raw"):
+                pre = first
+                if second[0] == "shm" and _shared_memory is not None:
+                    name, shape = second[1], second[2]
+                    shm = shm_cache.get(name)
+                    if shm is None:
+                        try:
+                            shm = _shared_memory.SharedMemory(name=name)
+                            shm_cache[name] = shm
+                        except Exception:
+                            continue
+                    # Copy from ping-pong shm slot into local u16 buffer so
+                    # parent's next write never races with worker thread.
+                    depth = np.array(
+                        np.ndarray(shape, dtype=np.uint16, buffer=shm.buf),
+                        copy=True)
+                else:
+                    depth = second[1]
+                worker.submit(None, depth, preletterboxed=pre)
+            else:
+                # Backward-compatible raw (color, depth) tuple
+                worker.submit(first, second)
+    finally:
+        worker.stop()
+        for shm in shm_cache.values():
+            try:
+                shm.close()
+            except Exception:
+                pass
 
 
 def _bench():

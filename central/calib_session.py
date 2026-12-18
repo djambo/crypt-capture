@@ -1,0 +1,311 @@
+"""
+Viewer-driven rig calibration sessions (fine wand, rough/skeleton, floor level)
+for PreviewServer.
+
+Session state lives directly on `server._calib_session` (guarded by
+`server._calib_lock`) so callers and tests inspecting or assigning
+`server._calib_session` continue to work without indirection.
+"""
+
+import threading
+import time
+
+import numpy as np
+
+from central import calibration
+
+CALIB_STATUS_EVERY_S = 1.0    # progress broadcast cadence during collection
+
+_CMD_TO_TIER = {
+    "calibrate_fine": "fine",
+    "calibrate_rough": "rough",
+    "calibrate_floor": "floor",
+}
+
+
+def build_session(cmd):
+    """Construct a calibration session dict and its tracker from a browser cmd."""
+    tier = _CMD_TO_TIER[cmd.get("cmd")]
+    # Fine defaults to stationary (stop-and-go) mode for unsynced/slow rigs;
+    # "continuous" stays available for hardware-synced rigs.
+    mode = cmd.get("mode", "stationary")
+    default_seconds = {"fine": 60.0 if mode == "stationary" else 30.0,
+                       "rough": 10.0, "floor": 3.0}[tier]
+    seconds = float(cmd.get("seconds", default_seconds))
+    radius = None
+    min_pairs = 0
+    status_every = CALIB_STATUS_EVERY_S
+    if tier == "fine":
+        radius = float(cmd.get("ball_radius", 0.05))
+        common = dict(
+            min_points=int(cmd.get("min_points", 40)),
+            max_points=int(cmd.get("max_points", 8000)),
+            max_fit_rms=float(cmd.get("max_fit_rms", 0.012)),
+            min_aspect=float(cmd.get("min_aspect", 0.5)))
+        if mode == "continuous":
+            tracker = calibration.BallTracker(radius, **common)
+            min_pairs = int(cmd.get("min_pairs", 30))
+        else:
+            tracker = calibration.StationaryBallSampler(
+                radius,
+                still_window=float(cmd.get("still_window", 0.8)),
+                min_still_time=float(cmd.get("min_still_time", 0.5)),
+                max_still_speed=float(cmd.get("max_still_speed", 0.015)),
+                still_radius=float(cmd.get("still_radius", 0.010)),
+                move_dist=float(cmd.get("move_dist", 0.08)),
+                min_still_sensors=int(cmd.get("min_still_sensors", 2)),
+                late_join_window=float(cmd.get("late_join_window", 2.5)),
+                **common)
+            min_pairs = int(cmd.get("min_pairs", 6))
+        status_every = float(cmd.get("status_every", 0.25))
+    elif tier == "rough":
+        tracker = calibration.CentroidTracker(
+            min_points=int(cmd.get("min_points", 300)))
+        min_pairs = int(cmd.get("min_pairs", 15))
+    else:
+        tracker = calibration.FloorSampler()
+    session = {
+        "tier": tier, "tracker": tracker, "seconds": seconds,
+        "deadline": time.time() + seconds,
+        "ball_radius": radius, "min_pairs": min_pairs,
+        "mode": mode, "status_every": status_every,
+        "target_captures": int(cmd.get("target_captures", 14)),
+    }
+    if tier == "rough":
+        # Rough auto-upgrades to the skeleton solve when nodes stream pose
+        # keypoints; collect both and prefer named joints.
+        session["joints"] = calibration.JointTracker(
+            min_conf=float(cmd.get("min_conf", 0.35)))
+        session["min_joint_pairs"] = int(cmd.get("min_joint_pairs", 60))
+    return session
+
+
+def start_calibration(server, cmd):
+    """Start a calibration collection session on `server` (or broadcast busy)."""
+    with server._calib_lock:
+        if server._calib_session is not None:
+            server._broadcast_text({
+                "type": "calib_status", "state": "busy",
+                "tier": server._calib_session["tier"]})
+            return
+        session = build_session(cmd)
+        server._calib_session = session
+    radius = session["ball_radius"]
+    print("[preview] %s calibration: collecting for %.0f s%s" % (
+        session["tier"], session["seconds"],
+        " (ball r=%.3f m)" % radius if radius else ""))
+    threading.Thread(target=server._calibration_loop, args=(session,),
+                     daemon=True).start()
+
+
+def cancel_calibration(server):
+    """Cancel any active calibration session on `server` and return it."""
+    with server._calib_lock:
+        session = server._calib_session
+        if session is not None:
+            session["cancelled"] = True
+            server._calib_session = None
+        return session
+
+
+def calibration_loop(server, session):
+    """Broadcast collection progress, then solve when time is up (or once a
+    stationary fine pass reaches its target capture count)."""
+    tracker = session["tracker"]
+    every = session.get("status_every", CALIB_STATUS_EVERY_S)
+    while True:
+        if session.get("cancelled"):
+            return
+        left = session["deadline"] - time.time()
+        captures = getattr(tracker, "captures", None)
+        if left <= 0 or (captures is not None and
+                         captures >= session.get("target_captures", 14)):
+            break
+        msg = {
+            "type": "calib_status", "state": "collecting",
+            "tier": session["tier"], "seconds_left": round(left, 1),
+            "centers": {str(s): n for s, n in tracker.counts().items()},
+        }
+        if session.get("mode"):
+            msg["mode"] = session["mode"]
+        if captures is not None:
+            msg["captures"] = captures
+            msg["target_captures"] = session.get("target_captures", 14)
+            msg["capturing"] = getattr(tracker, "state", None) == "captured"
+        if session.get("joints") is not None:
+            msg["joints"] = {str(s): n for s, n
+                             in session["joints"].counts().items()}
+        balls = session.get("balls")
+        if balls:
+            members = set()
+            get_members = getattr(tracker, "capture_members", None)
+            if get_members is not None:
+                members = get_members()
+            now = time.time()
+            fresh = {str(s): {"c": v["c"], "rms": v["rms"], "n": v["n"],
+                              "still": v.get("still", False),
+                              "cap": s in members}
+                     for s, v in list(balls.items()) if now - v["t"] < 1.5}
+            if fresh:
+                msg["balls"] = fresh
+        server._broadcast_text(msg)
+        time.sleep(min(every, max(left, 0.02)))
+    server._finish_calibration(session)
+
+
+def feed_calibration(server, sensor_id, xyz):
+    """Feed a RAW (pre-rig-transform) view-frame cloud into the active session.
+    For fine passes, also stash the latest detected ball centre in the current
+    wire (post-rig) frame for the viewer's LOCK marker."""
+    session = server._calib_session
+    if session is None or time.time() > session["deadline"]:
+        return
+    status = session["tracker"].add(sensor_id, time.time(), xyz)
+    if status == "ok" and session["tier"] == "fine":
+        c, rms, n = session["tracker"].last[sensor_id]
+        rig = server._rig.get(sensor_id)
+        if rig is not None:
+            R, t = rig
+            c = (np.asarray(c, dtype=np.float64).dot(
+                np.asarray(R, dtype=np.float64).T)
+                + np.asarray(t, dtype=np.float64))
+        still = bool(getattr(session["tracker"], "still", {}).get(
+            sensor_id, False))
+        session.setdefault("balls", {})[sensor_id] = {
+            "c": [float(c[0]), float(c[1]), float(c[2])],
+            "rms": float(rms), "n": int(n), "still": still,
+            "t": time.time(),
+        }
+
+
+def feed_joints(server, sensor_id, now, joints):
+    """Feed RAW (pre-rig) view-frame 3D joints into an active rough session."""
+    session = server._calib_session
+    if (session is not None and session.get("joints") is not None
+            and now <= session["deadline"]):
+        session["joints"].add(sensor_id, now, joints)
+
+
+def _solve_session(session, sensor_gravity, current_rig, rig_meta):
+    """Solve a completed session. Returns (tier, rig, kept, unsolved, reason)."""
+    tracker = session["tracker"]
+    tier = session["tier"]
+    tracked_sensors = None
+    samples = None
+    prev = None
+    gravities = {sid: g for sid, g in list(sensor_gravity.items())
+                 if g is not None}
+    if tier == "fine":
+        rig = calibration.solve_rig(tracker.tracks,
+                                    min_pairs=session["min_pairs"],
+                                    gravities=gravities or None)
+    elif tier == "rough":
+        rig = {}
+        joint_tracker = session.get("joints")
+        if joint_tracker is not None and joint_tracker.tracks:
+            rig_sk = calibration.solve_skeleton(
+                joint_tracker.tracks,
+                min_pairs=session["min_joint_pairs"])
+            # Upgrade only if the joint solve covered every sensor seen so a
+            # mixed rig (one node without pose) falls back to centroid solve.
+            seen = set(tracker.tracks) | set(joint_tracker.tracks)
+            if rig_sk and set(rig_sk) >= seen:
+                rig = rig_sk
+                tier = "skeleton"
+                tracked_sensors = set(joint_tracker.tracks)
+        if not rig:
+            rig = calibration.solve_rough(tracker.tracks, gravities,
+                                          min_pairs=session["min_pairs"])
+    else:
+        samples = tracker.stacked()
+        hints = {}
+        for sid in samples:
+            g = sensor_gravity.get(sid) or (0.0, -1.0, 0.0)
+            rig_i = current_rig.get(sid)
+            up = -np.asarray(g, dtype=np.float64)
+            if rig_i is not None:
+                up = np.asarray(rig_i[0], dtype=np.float64).dot(up)
+            hints[sid] = up
+        meta_sensors = (rig_meta or {}).get("sensors", {})
+        prev = {sid: {"R": R, "t": t,
+                      "rms": meta_sensors.get(sid, {}).get("rms", 0.0),
+                      "pairs": meta_sensors.get(sid, {}).get("pairs", 0)}
+                for sid, (R, t) in list(current_rig.items())}
+        rig = calibration.solve_floor_level(
+            samples, hints, rig=prev, ref=(rig_meta or {}).get("ref"))
+
+    if not rig:
+        fine_reason = (
+            "too few held positions: hold the ball STILL at several spots "
+            "(each seen by >=2 cameras) so captures accumulate"
+            if session.get("mode") == "stationary" else
+            "no ball detections passed the gates: background captured on "
+            "every sensor, ball (only) in frame?")
+        reason = {
+            "fine": fine_reason,
+            "rough": "no usable centroid tracks: is a subject in frame?",
+            "floor": "no credible floor plane on any sensor: is the "
+                     "floor in view (clear the background subtraction)?",
+        }[tier]
+        return tier, {}, [], [], reason
+
+    # Keep a prior transform for any sensor this pass could not register when
+    # the reference sensor matches, so a partial pass never drops it to raw.
+    kept = []
+    if tier in ("fine", "rough", "skeleton") and current_rig:
+        old_ref = (rig_meta or {}).get("ref")
+        if old_ref is not None and old_ref == min(rig):
+            meta_sensors = (rig_meta or {}).get("sensors", {})
+            for sid, (R, t) in list(current_rig.items()):
+                if sid not in rig:
+                    m = meta_sensors.get(sid, {})
+                    rig[sid] = {"R": R, "t": t,
+                                "rms": float(m.get("rms", 0.0)),
+                                "pairs": int(m.get("pairs", 0))}
+                    kept.append(sid)
+
+    if tier == "floor":
+        unsolved = sorted(sid for sid in samples
+                          if rig.get(sid) is prev.get(sid))
+    else:
+        unsolved = sorted((tracked_sensors or set(tracker.tracks)) - set(rig))
+    return tier, rig, kept, unsolved, None
+
+
+def finish_calibration(server, session):
+    """Finalize and persist a completed calibration session, then announce."""
+    with server._calib_lock:
+        if server._calib_session is not session:
+            return
+        server._calib_session = None
+    tracker = session["tracker"]
+    tier, rig, kept, unsolved, reason = _solve_session(
+        session, server._sensor_gravity, server._rig, server._rig_meta)
+    if not rig:
+        print("[preview] %s calibration failed: %s" % (tier, reason))
+        server._broadcast_text({
+            "type": "calib_status", "state": "failed", "tier": tier,
+            "reason": reason,
+            "centers": {str(s): n for s, n in tracker.counts().items()}})
+        return
+
+    path = server.rig_calib_path or "rig_calib.json"
+    ref = (server._rig_meta or {}).get("ref")
+    if ref is None or ref not in rig:
+        ref = min(rig)
+    calibration.save_rig_calib(path, rig, tier=tier, ref=ref,
+                               ball_radius=session["ball_radius"])
+    for sid in sorted(rig):
+        print("[preview] %s calibration sensor %d: rms %.1f mm over %d pairs"
+              % (tier, sid, rig[sid]["rms"] * 1000, rig[sid]["pairs"]))
+    if server.rig_calib_path:
+        server._load_rig_calib(announce=True, force=True)
+    else:
+        server._rig, server._rig_meta = calibration.load_rig_calib(path)
+        server._announce_rig_change()
+    server._broadcast_text({
+        "type": "calib_status", "state": "done", "tier": tier,
+        "sensors": {str(sid): {"rms": s["rms"], "pairs": s["pairs"]}
+                    for sid, s in rig.items()},
+        "kept": [str(s) for s in kept],
+        "unsolved": [str(s) for s in unsolved]})

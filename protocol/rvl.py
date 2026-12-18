@@ -31,12 +31,121 @@ Public API:
 """
 
 from array import array
+import ctypes
+import hashlib
+import os
+import platform
+import shutil
 import struct
+import subprocess
+import tempfile
+import threading
 
 try:
     import numpy as _np
 except ImportError:                                   # keep the spine dep-free
     _np = None
+
+# Optional C fast-path (`protocol/_fast_rvl.c`): compiled once on demand into
+# a content-hashed cache (~/.cache/crypt-capture or /tmp) and loaded via
+# ctypes.CDLL (which releases the GIL for the entire call). 100% silent
+# fallback to Numba/NumPy/Python when gcc is absent or disabled.
+_FAST_LIB = None
+_FAST_LIB_TRIED = False
+_FAST_LIB_LOCK = threading.Lock()
+
+
+def _cache_dir():
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        cand = os.path.join(home, ".cache", "crypt-capture")
+        try:
+            if not os.path.isdir(cand):
+                os.makedirs(cand)
+            if os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            pass
+    return tempfile.gettempdir()
+
+
+def _load_fast_lib():
+    global _FAST_LIB, _FAST_LIB_TRIED
+    if _FAST_LIB_TRIED:
+        return _FAST_LIB
+    with _FAST_LIB_LOCK:
+        if _FAST_LIB_TRIED:
+            return _FAST_LIB
+        _FAST_LIB_TRIED = True
+        if os.environ.get("CRYPT_NO_C_FASTPATH") == "1":
+            return None
+        src = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "_fast_rvl.c")
+        if not os.path.isfile(src):
+            return None
+        try:
+            with open(src, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:12]
+        except OSError:
+            return None
+        arch = platform.machine() or "unknown"
+        so_path = os.path.join(
+            _cache_dir(), "fast_rvl_%s_%s.so" % (arch, digest))
+        if not os.path.isfile(so_path):
+            cc = shutil.which("gcc") or shutil.which("cc")
+            if not cc:
+                return None
+            tmp_so = "%s.%d.%d.tmp" % (
+                so_path, os.getpid(), threading.get_ident())
+            try:
+                proc = subprocess.run(
+                    [cc, "-O3", "-shared", "-fPIC", src, "-o", tmp_so],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0 or not os.path.isfile(tmp_so):
+                    try:
+                        os.remove(tmp_so)
+                    except OSError:
+                        pass
+                    return None
+                os.replace(tmp_so, so_path)
+            except Exception:
+                try:
+                    os.remove(tmp_so)
+                except OSError:
+                    pass
+                return None
+        try:
+            lib = ctypes.CDLL(so_path)
+            lib.rvl_compress_c.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            lib.rvl_compress_c.restype = ctypes.c_int
+            lib.rvl_decompress_c.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            lib.rvl_decompress_c.restype = ctypes.c_int
+            lib.fused_mask_c.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+            lib.fused_mask_c.restype = ctypes.c_int
+            lib.bleed_mean_fill_c.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p]
+            lib.bleed_mean_fill_c.restype = ctypes.c_int
+            _FAST_LIB = lib
+        except Exception:
+            _FAST_LIB = None
+        return _FAST_LIB
+
+
+def get_fast_lib():
+    """Return the compiled C fast-path CDLL, or None if unavailable."""
+    return _load_fast_lib()
+
+
+def has_c_fastpath():
+    """True when both NumPy and the compiled C fast-path are active."""
+    return _np is not None and _load_fast_lib() is not None
 
 # Optional Numba JIT for the DECODE hot path on the relay. RVL decode is
 # inherently SEQUENTIAL (variable-length bit codes — a pointer chase the NumPy
@@ -386,22 +495,67 @@ if _HAVE_NUMBA:
 
 
 # ---------------------------------------------------------------------------
-# Public dispatch: Numba (decode) / NumPy when available, else pure Python.
+# C fast-path (ctypes, releases GIL). Bit-identical to reference & NumPy.
 # ---------------------------------------------------------------------------
+
+def _compress_c(depth):
+    lib = _load_fast_lib()
+    if lib is None or _np is None:
+        return None
+    d = _np.ascontiguousarray(depth, dtype=_np.uint16).ravel()
+    n = int(d.size)
+    if n == 0:
+        return b""
+    out = _np.empty(max(64, n * 4 + 16), dtype=_np.uint8)
+    sz = lib.rvl_compress_c(d.ctypes.data, n, out.ctypes.data)
+    if sz <= 0:
+        return b""
+    return out[:sz].tobytes()
+
+
+def _decompress_c_into(data, out_u16):
+    lib = _load_fast_lib()
+    if lib is None or _np is None:
+        return False
+    n = int(out_u16.size)
+    if n == 0:
+        return True
+    src = _np.frombuffer(data, dtype=_np.uint8)
+    rc = lib.rvl_decompress_c(
+        src.ctypes.data, int(src.size), out_u16.ctypes.data, n)
+    return rc >= 0
+
+
+# ---------------------------------------------------------------------------
+# Public dispatch: C fast-path -> Numba (decode) -> NumPy -> pure Python.
+# ---------------------------------------------------------------------------
+
+def encoder_name():
+    """Which compress() implementation THIS process will use ('c', 'numpy' or
+    'python')."""
+    if has_c_fastpath():
+        return "c"
+    if _np is not None:
+        return "numpy"
+    return "python"
+
 
 def compress(depth):
     """Compress a row-major unsigned-16-bit depth sequence to RVL bytes."""
+    if has_c_fastpath():
+        res = _compress_c(depth)
+        if res is not None:
+            return res
     if _np is not None:
         return _compress_np(depth)
     return _compress_py(depth)
 
 
 def decoder_name():
-    """Which decompress() implementation THIS process will use ('numba',
-    'numpy' or 'python') — for the relay's startup log. The numba path is an
-    import-guarded optional dep, so "installed on the machine" is not the same
-    as "active in this process" (wrong venv / a failed import falls back
-    silently); the relay prints this so a 10x-slower decode is visible."""
+    """Which decompress() implementation THIS process will use ('c', 'numba',
+    'numpy' or 'python') — for the relay's startup log."""
+    if has_c_fastpath():
+        return "c"
     if _HAVE_NUMBA and _np is not None:
         return "numba"
     if _np is not None:
@@ -409,12 +563,40 @@ def decoder_name():
     return "python"
 
 
+def decompress_into(data, out_u16):
+    """Decode RVL bytes directly into a contiguous uint16 NumPy array `out_u16`
+    with zero intermediate array/bytes copies on the C fast-path (releases GIL).
+    Returns `out_u16`. Works with 1-D or 2-D contiguous uint16 arrays."""
+    if _np is None:
+        raise RuntimeError("decompress_into requires numpy")
+    if out_u16.dtype != _np.uint16 or not out_u16.flags.c_contiguous:
+        raise ValueError("out_u16 must be a C-contiguous uint16 numpy array")
+    n = int(out_u16.size)
+    if n == 0:
+        return out_u16
+    if has_c_fastpath() and _decompress_c_into(data, out_u16):
+        return out_u16
+    if _HAVE_NUMBA:
+        words = _np.frombuffer(data, dtype=_np.uint32)
+        out_u16.ravel()[:] = _decompress_numba(words, n)
+        return out_u16
+    dec = _decompress_np(data, n)
+    out_u16.ravel()[:] = _np.frombuffer(dec, dtype=_np.uint16)
+    return out_u16
+
+
 def decompress(data, num_pixels):
     """Inverse of compress(); returns an array('H') of length num_pixels.
 
-    Prefers the Numba JIT path (near-C sequential decode) on the relay, else the
-    vectorized NumPy path, else the pure-Python reference — all bit-identical."""
-    if _HAVE_NUMBA and num_pixels and _np is not None:
+    Prefers the C fast-path (GIL-releasing near-C decode), else Numba JIT,
+    else vectorized NumPy, else pure-Python reference — all bit-identical."""
+    if num_pixels == 0:
+        return array("H")
+    if has_c_fastpath():
+        out = _np.empty(num_pixels, dtype=_np.uint16)
+        if _decompress_c_into(data, out):
+            return array("H", out.tobytes())
+    if _HAVE_NUMBA and _np is not None:
         words = _np.frombuffer(data, dtype=_np.uint32)
         return array("H", _decompress_numba(words, num_pixels).tobytes())
     if _np is not None:

@@ -51,9 +51,14 @@ def _parse_cpv3(buf):
     indices = np.flatnonzero(np.unpackbits(bits, bitorder="little")[:grid_w * grid_h])
     texture = None
     if flags & ps.FLAG_TEXTURE:
-        fmt, tw, th, tlen = struct.unpack_from("<BHHI", buf, o); o += 9
+        fmt, tw, th, tlen, u0, v0, u1, v1 = struct.unpack_from(
+            "<BHHI4f", buf, o)
+        o += 25
         texture = {"format": fmt, "width": tw, "height": th,
+                   "crop": (u0, v0, u1, v1),
                    "data": buf[o:o + tlen]}
+        o += tlen
+    assert o == len(buf), "trailing/short CPV3 bytes: %d != %d" % (o, len(buf))
     return {"count": count, "step_u": step_u, "step_v": step_v, "depth": depth,
             "grid_w": grid_w, "grid_h": grid_h, "indices": indices,
             "rgb": rgb, "gravity": gravity, "texture": texture}
@@ -158,12 +163,151 @@ def test_cpv3_size_vs_cpv1():
           % (len(cpv1), len(cpv3), ratio * 100, xyz.shape[0]))
 
 
+def test_cpv3_texture_and_crop():
+    w, h = 64, 48
+    depth = _blob_depth(w, h)
+    dvals, gw, gh, idx, su, sv, _rgb = ps.extract_depth_grid(
+        depth.tobytes(), w, h, 1)
+    jpeg = b"\xff\xd8\xff\xe0" + bytes(range(120)) + b"\xff\xd9"
+    crop = (0.125, 0.25, 0.75, 0.875)
+    tex = {"format": 0, "width": 40, "height": 30, "crop": crop, "data": jpeg}
+    buf = ps.build_message_v3(0, 5, dvals, gw, gh, idx, su, sv,
+                              gravity=(0.0, -0.8, -0.6), texture=tex)
+    f = _parse_cpv3(buf)
+    assert f["texture"] is not None
+    assert f["texture"]["format"] == 0
+    assert (f["texture"]["width"], f["texture"]["height"]) == (40, 30)
+    assert np.allclose(f["texture"]["crop"], crop, atol=1e-6)
+    assert f["texture"]["data"] == jpeg
+    # Default crop when omitted or None is the full frame (0, 0, 1, 1).
+    for omit in ({"format": 0, "width": 8, "height": 8, "data": jpeg},
+                 {"format": 0, "width": 8, "height": 8, "crop": None, "data": jpeg}):
+        f2 = _parse_cpv3(ps.build_message_v3(
+            0, 6, dvals, gw, gh, idx, su, sv, texture=omit))
+        assert f2["texture"]["crop"] == (0.0, 0.0, 1.0, 1.0)
+        assert f2["texture"]["data"] == jpeg
+
+
+def test_cpv3_gravity_is_pre_rig():
+    from protocol.frame import Frame
+    w, h = 16, 16
+    rx, ry = _rays(w, h, 12.0, 12.0, 8.0, 8.0)
+    depth = np.full((h, w), 1500, dtype=np.uint16).tobytes()
+    srv = ps.PreviewServer(rig_calib="", wire="cpv3", scene_sync=False)
+    # 90 deg rotation about Z: would rotate (0, -1, 0) -> (1, 0, 0) if applied.
+    R = np.array([[0.0, -1.0, 0.0],
+                  [1.0, 0.0, 0.0],
+                  [0.0, 0.0, 1.0]], dtype=np.float32)
+    t = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    fr = Frame(0, 1, 0, w, h, b"", b"")
+    out, _n, xyz_raw = srv._finish_frame(
+        fr, depth, 1, rx, ry, None, None, (R, t), (0.0, -1.0, 0.0))
+    assert xyz_raw is None
+    parsed = _parse_cpv3(out)
+    assert np.allclose(parsed["gravity"], (0.0, -1.0, 0.0), atol=1e-6)
+
+
+def test_sensor_calib_extrinsic_and_rebroadcast():
+    srv = ps.PreviewServer(rig_calib="", wire="cpv3", scene_sync=False)
+    msgs = []
+    srv._broadcast_text = msgs.append
+    srv._handle_node_control("calib", {
+        "sensor_id": 1, "width": 640, "height": 576,
+        "fx": 500.0, "fy": 501.0, "cx": 320.0, "cy": 288.0,
+        "dist": (0.1, -0.2, 0.001, -0.002, 0.03, 0.0, 0.0, 0.0),
+    })
+    assert len(msgs) == 1 and msgs[0]["type"] == "sensor_calib"
+    assert msgs[0]["extrinsic"] is None
+
+    # Non-identity CEXT triggers a sensor_calib rebroadcast with row-major R, t.
+    R = (1.0, 0.0, 0.0, 0.0, 0.99, -0.14, 0.0, 0.14, 0.99)
+    t = (0.032, 0.002, -0.004)
+    srv._handle_node_control("extrinsic", {"sensor_id": 1, "R": R, "t": t})
+    assert len(msgs) == 2 and msgs[1]["type"] == "sensor_calib"
+    ext = msgs[1]["extrinsic"]
+    assert ext is not None
+    assert np.allclose(ext["R"], R, atol=1e-6)
+    assert np.allclose(ext["t"], t, atol=1e-6)
+
+    # Identity CEXT resets extrinsic back to None and rebroadcasts.
+    srv._handle_node_control("extrinsic", {
+        "sensor_id": 1, "R": (1, 0, 0, 0, 1, 0, 0, 0, 1), "t": (0, 0, 0),
+    })
+    assert len(msgs) == 3 and msgs[2]["extrinsic"] is None
+
+
+def test_cpv3_fast_path_parity_and_workers_default():
+    """CPV3 fast-path (direct boolean mask packbits, raw_rgb zero-scatter, and
+    jpeg_color_bbox direct crop-indexing) must be byte-for-byte identical to
+    the legacy scatter-gather path."""
+    import io
+    from PIL import Image
+    from central.geometry import (
+        aligned_color_grid,
+        extract_depth_grid_mask,
+        jpeg_color_bbox,
+        jpeg_color_grid,
+    )
+
+    w, h = 64, 48
+    depth = _blob_depth(w, h)
+    valid = depth != 0
+    yy, xx = np.mgrid[0:h, 0:w]
+    cgrid = np.stack([(xx * 3) & 0xFF, (yy * 5) & 0xFF, (xx + yy) & 0xFF],
+                     axis=-1).astype(np.uint8)
+    raw_rgb = cgrid[valid].tobytes()
+
+    # 1. Raw RGB fast-path vs legacy aligned_color_grid + extract_depth_grid
+    cgrid_ref = aligned_color_grid(raw_rgb, depth.tobytes(), w, h)
+    d1, gw1, gh1, idx1, su1, sv1, rgb1 = ps.extract_depth_grid(
+        depth.tobytes(), w, h, 1, color_grid=cgrid_ref)
+    ref_raw = ps.build_message_v3(0, 7, d1, gw1, gh1, idx1, su1, sv1,
+                                  gravity=(0.0, -1.0, 0.0), rgb=rgb1)
+
+    d2, gw2, gh2, mask2, su2, sv2, rgb2 = extract_depth_grid_mask(
+        depth.tobytes(), w, h, 1, raw_rgb=raw_rgb)
+    fast_raw = ps.build_message_v3(0, 7, d2, gw2, gh2, None, su2, sv2,
+                                   gravity=(0.0, -1.0, 0.0), rgb=rgb2,
+                                   mask=mask2)
+    assert fast_raw == ref_raw, "CPV3 raw_rgb fast-path diverged from legacy"
+
+    # 2. JPEG bbox fast-path vs legacy jpeg_color_grid + extract_depth_grid
+    ys, xs = np.where(valid)
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    buf = io.BytesIO()
+    Image.fromarray(cgrid[y0:y1, x0:x1]).save(buf, format="JPEG", quality=85)
+    jpg_payload = struct.pack("<HHHH", x0, y0, x1 - x0, y1 - y0) + buf.getvalue()
+
+    cgrid_jpg_ref = jpeg_color_grid(jpg_payload, w, h)
+    dj1, gwj1, ghj1, idxj1, suj1, svj1, rgbj1 = ps.extract_depth_grid(
+        depth.tobytes(), w, h, 1, color_grid=cgrid_jpg_ref)
+    ref_jpg = ps.build_message_v3(1, 8, dj1, gwj1, ghj1, idxj1, suj1, svj1,
+                                  rgb=rgbj1)
+
+    bbox = jpeg_color_bbox(jpg_payload, w, h)
+    assert bbox is not None
+    dj2, gwj2, ghj2, maskj2, suj2, svj2, rgbj2 = extract_depth_grid_mask(
+        depth.tobytes(), w, h, 1, color_bbox=bbox)
+    fast_jpg = ps.build_message_v3(1, 8, dj2, gwj2, ghj2, None, suj2, svj2,
+                                   rgb=rgbj2, mask=maskj2)
+    assert fast_jpg == ref_jpg, "CPV3 jpeg_color_bbox fast-path diverged"
+
+    # 3. _resolve_workers defaults to 1 for CPV3 auto.
+    assert ps._resolve_workers("auto", wire="cpv3") == 1
+    assert ps._resolve_workers("4", wire="cpv3") == 4
+
+
 def run():
     test_extract_matches_unproject()
     test_cpv3_reconstructs_cpv1_points()
     test_cpv3_reconstructs_with_stride_and_rig()
     test_cpv3_carries_rgb()
     test_cpv3_size_vs_cpv1()
+    test_cpv3_texture_and_crop()
+    test_cpv3_gravity_is_pre_rig()
+    test_sensor_calib_extrinsic_and_rebroadcast()
+    test_cpv3_fast_path_parity_and_workers_default()
     print("cpv3 tests: OK")
 
 

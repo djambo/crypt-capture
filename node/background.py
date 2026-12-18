@@ -12,6 +12,8 @@ flicker back in. NumPy only (runs on the node, which already needs NumPy).
 
 import numpy as np
 
+from protocol import rvl
+
 
 class BackgroundSubtractor:
     def __init__(self, margin_mm=50):
@@ -20,6 +22,8 @@ class BackgroundSubtractor:
         self._sum = None
         self._cnt = None
         self._remaining = 0
+        self._thresh_cache_key = None
+        self._thresh_cache = None
 
     @property
     def capturing(self):
@@ -36,12 +40,29 @@ class BackgroundSubtractor:
         self._cnt = None
         self._remaining = int(frames)
         self.plate = None
+        self._thresh_cache_key = None
+        self._thresh_cache = None
 
     def clear(self):
         self.plate = None
         self._sum = None
         self._cnt = None
         self._remaining = 0
+        self._thresh_cache_key = None
+        self._thresh_cache = None
+
+    def threshold_u16(self):
+        """Cached uint16 foreground threshold array for the current plate and
+        margin (recomputed only when plate or margin changes), or None if no
+        plate is active."""
+        plate = self.plate
+        if plate is None:
+            return None
+        key = (id(plate), float(self.margin))
+        if self._thresh_cache_key != key or self._thresh_cache is None:
+            self._thresh_cache = plate_threshold_u16(plate, self.margin)
+            self._thresh_cache_key = key
+        return self._thresh_cache
 
     def feed(self, depth):
         """Accumulate one frame during capture. Returns True when the plate is
@@ -100,6 +121,25 @@ class BackgroundSubtractor:
         return True
 
 
+def plate_threshold_u16(plate, margin):
+    """Convert a float32 background plate + margin (mm) into a uint16
+    per-pixel threshold array `T` such that for any uint16 depth `d > 0`:
+        (T == 0) | (d < T)  <==>  (plate == 0) | (float32(d) < plate - margin)
+
+    Exact integer semantics:
+      - plate == 0 or (plate - margin) > 65535 -> T = 0 (keep any valid depth)
+      - plate > 0 and (plate - margin) <= 0    -> T = 1 (no valid d >= 1 < 1)
+      - otherwise                              -> T = ceil(plate - margin)
+    """
+    if plate is None:
+        return None
+    diff = plate.astype(np.float32, copy=False) - np.float32(margin)
+    unknown = (plate == 0) | (diff > 65535.0)
+    t = np.ceil(np.clip(diff, 1.0, 65535.0)).astype(np.uint16)
+    t[unknown] = 0
+    return np.ascontiguousarray(t)
+
+
 def foreground_mask(plate, depth, margin):
     """Foreground mask against a *snapshotted* plate (see foreground()). Module-
     level so worker threads can pass a plate captured once per frame — a live
@@ -107,6 +147,50 @@ def foreground_mask(plate, depth, margin):
     if plate is None:
         return None
     return (plate == 0) | (depth.astype(np.float32) < plate - margin)
+
+
+def fused_mask_depth(depth, plate_thresh=None, min_neighbors=2, erode_px=0):
+    """Apply foreground threshold + speckle denoise + silhouette erosion to a
+    2-D uint16 depth image, returning `(masked_u16, pts, bbox)` where `bbox` is
+    `(x0, y0, bw, bh)` (all zeros if `pts == 0`).
+
+    Uses the GIL-releasing C fast-path (`protocol._fast_rvl.c:fused_mask_c`)
+    when available, falling back to bit-identical NumPy ops otherwise.
+    """
+    d = np.ascontiguousarray(depth, dtype=np.uint16)
+    h, w = int(d.shape[0]), int(d.shape[1])
+    lib = rvl.get_fast_lib()
+    if lib is not None:
+        pt = None
+        pt_ptr = 0
+        if plate_thresh is not None:
+            pt = np.ascontiguousarray(plate_thresh, dtype=np.uint16)
+            pt_ptr = pt.ctypes.data
+        out = np.empty((h, w), dtype=np.uint16)
+        bbox = np.zeros(4, dtype=np.int32)
+        pts = int(lib.fused_mask_c(
+            d.ctypes.data, pt_ptr, w, h,
+            int(min_neighbors), int(erode_px),
+            out.ctypes.data, bbox.ctypes.data))
+        if pts >= 0:
+            return out, pts, (int(bbox[0]), int(bbox[1]),
+                              int(bbox[2]), int(bbox[3]))
+
+    keep = d > 0
+    if plate_thresh is not None:
+        keep &= (plate_thresh == 0) | (d < plate_thresh)
+    keep = denoise_mask(keep, min_neighbors)
+    if erode_px > 0:
+        keep = erode_mask(keep, erode_px)
+    masked = np.where(keep, d, 0).astype(np.uint16)
+    pts = int(keep.sum())
+    if pts == 0:
+        return masked, 0, (0, 0, 0, 0)
+    rows = np.flatnonzero(keep.any(axis=1))
+    cols = np.flatnonzero(keep.any(axis=0))
+    x0, x1 = int(cols[0]), int(cols[-1]) + 1
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    return masked, pts, (x0, y0, x1 - x0, y1 - y0)
 
 
 def erode_mask(mask, px=1):
@@ -140,7 +224,7 @@ def denoise_mask(mask, min_neighbors=2):
     if min_neighbors <= 0:
         return mask
     m = mask.astype(np.uint8)
-    c = np.zeros(mask.shape, np.uint16)
+    c = np.zeros(mask.shape, np.uint8)
     c[1:, :] += m[:-1, :]; c[:-1, :] += m[1:, :]
     c[:, 1:] += m[:, :-1]; c[:, :-1] += m[:, 1:]
     c[1:, 1:] += m[:-1, :-1]; c[:-1, :-1] += m[1:, 1:]

@@ -1,0 +1,1187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#06090d">
+  <title>Crypt Studio</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAACPUlEQVR42mPg5hdjQMOcQBwCxNVA3EAlXA01kxPdPnTLQQq/APF/GuEvUDuwOmARDS1Gx4vQHVBNR8thuBrmAE4aBzu+6OBkgCYOghqkHMz/Wy2t+e9ydNJ/0+lF/4XV1anhiBCigl/Cwuh/4Nu1/4M+bYBj93Mz/vOKSFEcDQzQbIJXoemUAhTLYdimKee/nqntf019i//yqrr/hcRkSXVAA1EOsFndgNUB+o3JcDVi0kr/VbWN/6toGf3nFZSgrgP0qxKwOkDe3xFDLcghoFAhMjQIOwDkG5CBtmsaUSw37svBqUdAVAash4iQIOwAUJCCfAViy/k4/FfPDAbnCEK+A+kB6aXIAaBgBMUruakcpJdAVOB3AChlw3xPDvaw0f1fEGH939pAiTwHgLIXLrmY5Jz/F+88A2MQG11+UanN//9bQuB4ep4V6Q4AJSRcciCLH737AcYgNrJcpp8eiuUwHOWiRR8HLC6zxeqAydmW9ImCvgxzrA6ojzWmTyI00JD//3VdEIrlr5b6/1eSlyE/GwooaAJrQEOiHWFvpPx/R4fn/5uzvf+vrrb/b6qjSH5BZDl703+fB//B2G7Tmf/iJg70KYhA2LhnEdxyGHbYcRmvwVQtij0ufcBwAAhLmDvj9DlVKyP382+xOkDc1AHDYppUx/otMzAsd9p6HpxFQT6lRoOEYJPMsGv+f++7f8CWWy7Z819Y05hqLWOiG6U8wGDlk1Cgdss4ZFA0ywe8YzIoumaDonM6IN1zAIxdMo1HY9+ZAAAAAElFTkSuQmCC">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="stage">
+    <canvas id="viewport" aria-label="Interactive 3D volumetric capture studio"></canvas>
+    <div id="sensorLabels" class="sensor-labels"></div>
+  </main>
+
+  <header class="hud-top">
+    <div class="hud-brand hud-surface">
+      <h1 class="hud-title">Crypt</h1>
+      <div class="seg-strip source-switch" role="group" aria-label="Capture source">
+        <button type="button" id="btnSourceDemo" class="seg-btn" data-source="demo" aria-pressed="true" title="Offline 3-camera K4AS demo">Demo</button>
+        <button type="button" id="btnSourceLive" class="seg-btn" data-source="live" aria-pressed="false" title="Live WebSocket relay stream">Live</button>
+      </div>
+      <span id="hudMeta" class="hud-meta">
+        <span class="hud-sep hud-mode-part" aria-hidden="true">&middot;</span>
+        <span id="hudConnDot" class="status-dot hud-conn-dot" data-state="disconnected" aria-hidden="true" hidden></span>
+        <span id="hudModeReadout" class="hud-mode hud-mode-part">NFOV 640&times;576</span>
+        <span class="hud-sep hud-pts-part" aria-hidden="true">&middot;</span>
+        <span id="hudPointsReadout" class="hud-pts hud-pts-part">-- pts</span>
+        <span class="hud-sep hud-fps-part" aria-hidden="true">&middot;</span>
+        <span id="hudFpsReadout" class="hud-fps hud-fps-part">-- fps</span>
+      </span>
+    </div>
+
+    <div class="hud-actions">
+      <div id="sensorToggles" class="hud-surface sensor-toggles" role="group" aria-label="Active sensors" hidden></div>
+
+      <div class="hud-surface panel-toggles">
+        <button type="button" id="btnEnterVr" class="hud-btn panel-btn" aria-pressed="false" aria-label="Enter VR" title="Enter WebXR VR session" hidden>
+          <svg class="btn-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M2.5 5h11a1.25 1.25 0 0 1 1.25 1.25v3.5A1.25 1.25 0 0 1 13.5 11h-2.6a1 1 0 0 1-.8-.4L9 9.2a1.25 1.25 0 0 0-2 0L5.9 10.6a1 1 0 0 1-.8.4H2.5a1.25 1.25 0 0 1-1.25-1.25v-3.5A1.25 1.25 0 0 1 2.5 5Z"></path>
+            <circle cx="5" cy="7.8" r="1"></circle>
+            <circle cx="11" cy="7.8" r="1"></circle>
+          </svg>
+          <span id="btnEnterVrLabel" class="btn-label">Enter VR</span>
+        </button>
+        <button type="button" id="btnFeeds" class="hud-btn panel-btn" aria-expanded="false" aria-controls="feedsTray" aria-label="Feeds" title="Sensor feeds (F)">
+          <svg class="btn-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <rect x="1.75" y="3.25" width="3.5" height="9.5" rx="0.8"></rect>
+            <rect x="6.25" y="3.25" width="3.5" height="9.5" rx="0.8"></rect>
+            <rect x="10.75" y="3.25" width="3.5" height="9.5" rx="0.8"></rect>
+          </svg>
+          <span class="btn-label">Feeds</span>
+        </button>
+        <button type="button" id="btnControls" class="hud-btn panel-btn" aria-expanded="false" aria-controls="controlsDrawer" aria-label="Controls" title="Controls (C)">
+          <svg class="btn-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <line x1="2" y1="4.5" x2="14" y2="4.5"></line>
+            <line x1="2" y1="8" x2="14" y2="8"></line>
+            <line x1="2" y1="11.5" x2="14" y2="11.5"></line>
+            <circle cx="5.5" cy="4.5" r="1.4" fill="#0b0f16"></circle>
+            <circle cx="10.5" cy="8" r="1.4" fill="#0b0f16"></circle>
+            <circle cx="6.5" cy="11.5" r="1.4" fill="#0b0f16"></circle>
+          </svg>
+          <span class="btn-label">Controls</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="errorBanner" class="error-banner" role="alert" hidden>
+    <span id="errorMessage" class="error-banner__text"></span>
+    <button type="button" id="btnDismissError" class="icon-btn icon-btn--sm" aria-label="Dismiss error">
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false">
+        <line x1="4" y1="4" x2="12" y2="12"></line>
+        <line x1="12" y1="4" x2="4" y2="12"></line>
+      </svg>
+    </button>
+  </div>
+
+  <div id="liveStatusToast" class="status-toast hud-surface" role="status" aria-live="polite" hidden></div>
+
+  <aside id="feedsTray" class="feeds-tray hud-surface" data-cols="3" aria-labelledby="feedsTrayTitle" hidden>
+    <div class="feeds-tray__header">
+      <h2 id="feedsTrayTitle" class="panel-title">Sensor Feeds</h2>
+      <div class="feeds-tray__actions">
+        <div class="seg-strip" role="group" aria-label="Feed channel">
+          <button type="button" id="btnFeedDepth" class="seg-btn" data-channel="depth" aria-pressed="true">Depth</button>
+          <button type="button" id="btnFeedIr" class="seg-btn" data-channel="ir" aria-pressed="false">IR</button>
+          <button type="button" id="btnFeedRgb" class="seg-btn" data-channel="rgb" aria-pressed="false">RGB</button>
+        </div>
+        <button type="button" id="btnCloseFeeds" class="icon-btn icon-btn--sm" aria-label="Close sensor feeds" title="Close (Esc)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false">
+            <line x1="4" y1="4" x2="12" y2="12"></line>
+            <line x1="12" y1="4" x2="4" y2="12"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+    <p id="feedsNote" class="feeds-note" hidden></p>
+    <p id="feedsEmpty" class="hint-text" hidden>No active sensors.</p>
+    <div id="feedsGrid" class="feeds-grid" data-cols="3"></div>
+  </aside>
+
+  <aside id="controlsDrawer" class="controls-drawer" aria-labelledby="controlsDrawerTitle" hidden>
+    <div id="sheetDragHeader" class="sheet-drag-header">
+      <div class="sheet-handle" aria-hidden="true"><span></span></div>
+      <div class="drawer-header-row">
+        <h2 id="controlsDrawerTitle" class="panel-title">Controls</h2>
+        <button type="button" id="btnCloseControls" class="icon-btn icon-btn--sm" aria-label="Close controls" title="Close (Esc)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false">
+            <line x1="4" y1="4" x2="12" y2="12"></line>
+            <line x1="12" y1="4" x2="4" y2="12"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="drawer-tabs" role="tablist" aria-label="Control sections">
+        <button type="button" id="tabScene" class="drawer-tab" role="tab" aria-selected="true" aria-controls="panelScene" data-tab="scene" tabindex="0">Scene</button>
+        <button type="button" id="tabRig" class="drawer-tab" role="tab" aria-selected="false" aria-controls="panelRig" data-tab="rig" tabindex="-1">Rig</button>
+        <button type="button" id="tabAlign" class="drawer-tab" role="tab" aria-selected="false" aria-controls="panelAlign" data-tab="align" tabindex="-1">Align</button>
+        <button type="button" id="tabTakes" class="drawer-tab" role="tab" aria-selected="false" aria-controls="panelTakes" data-tab="takes" tabindex="-1">Takes</button>
+        <button type="button" id="tabView" class="drawer-tab" role="tab" aria-selected="false" aria-controls="panelView" data-tab="view" tabindex="-1">View</button>
+      </div>
+    </div>
+
+    <div id="sheetScrollBody" class="sheet-scroll-body">
+      <!-- ==================== SCENE TAB ==================== -->
+      <div id="panelScene" class="tab-panel" role="tabpanel" aria-labelledby="tabScene">
+        <section class="ctrl-section">
+          <div id="lblRenderMode" class="ctrl-label">Render</div>
+          <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblRenderMode">
+            <button type="button" class="opt-btn" data-render-mode="points" aria-pressed="true" title="Point cloud impostors (M to cycle)">Points</button>
+            <button type="button" class="opt-btn" data-render-mode="mesh" aria-pressed="false" title="Depth-grid triangulated surface (M to cycle)">Mesh</button>
+            <button type="button" class="opt-btn" data-render-mode="splats" aria-pressed="false" title="Gaussian surfels sized to local spacing (M to cycle)">Splats</button>
+            <button type="button" class="opt-btn" data-render-mode="voxels" aria-pressed="false" title="Uniform world-space cube lattice (M to cycle)">Voxels</button>
+            <button type="button" class="opt-btn" data-render-mode="persist" aria-pressed="false" title="Temporally smoothed grid accumulator (M to cycle)">Persist</button>
+          </div>
+          <p id="renderFallbackNote" class="status-note status-note--warn" hidden></p>
+        </section>
+
+        <section class="ctrl-section">
+          <div id="lblColorMode" class="ctrl-label">Color</div>
+          <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblColorMode">
+            <button type="button" class="opt-btn" data-color-mode="sensor" aria-pressed="true">Sensor</button>
+            <button type="button" class="opt-btn" data-color-mode="hologram" aria-pressed="false">Hologram</button>
+            <button type="button" class="opt-btn" data-color-mode="rgb" aria-pressed="false">RGB</button>
+            <button type="button" class="opt-btn" data-color-mode="depth" aria-pressed="false">Depth</button>
+            <button type="button" class="opt-btn" data-color-mode="ir" aria-pressed="false">IR</button>
+          </div>
+          <p id="colorIrNote" class="status-note" hidden>Showing RGB luminance. Enable Active IR in Rig to switch node output.</p>
+        </section>
+
+        <section class="ctrl-section ctrl-stack">
+          <div id="fieldPointSize" class="slider-field">
+            <div class="slider-head">
+              <label for="sliderPointSize" class="slider-label">Point Size</label>
+              <span id="valPointSize" class="slider-val">1.00</span>
+            </div>
+            <input type="range" id="sliderPointSize" class="range-input" min="0.25" max="3" step="0.05" value="1">
+          </div>
+
+          <div id="fieldMeshTexture" hidden>
+            <button type="button" id="btnToggleMeshTexScene" class="opt-btn toggle-btn toggle-btn--full" data-toggle="meshTextureEnabled" aria-pressed="true" title="Request cropped full-resolution JPEG color textures in live mesh mode. Turn off on slow links to use frame-locked per-point RGB.">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Mesh Full-Res Texture</span>
+            </button>
+          </div>
+
+          <div id="fieldSplatScale" class="slider-field" hidden>
+            <div class="slider-head">
+              <label for="sliderSplatScale" class="slider-label">Splat Scale</label>
+              <span id="valSplatScale" class="slider-val">2.00&times;</span>
+            </div>
+            <input type="range" id="sliderSplatScale" class="range-input" min="0.8" max="4" step="0.05" value="2">
+          </div>
+
+          <div id="fieldVoxelSize" class="slider-field" hidden>
+            <div class="slider-head">
+              <label for="sliderVoxelSize" class="slider-label">Voxel Size</label>
+              <span id="valVoxelSize" class="slider-val">12 mm</span>
+            </div>
+            <input type="range" id="sliderVoxelSize" class="range-input" min="0.004" max="0.05" step="0.001" value="0.012">
+          </div>
+
+          <div class="slider-field">
+            <div class="slider-head">
+              <label for="sliderShellSep" class="slider-label">Shell Separation</label>
+              <span id="valShellSep" class="slider-val">0.00 m</span>
+            </div>
+            <input type="range" id="sliderShellSep" class="range-input" min="0" max="0.8" step="0.01" value="0">
+          </div>
+        </section>
+
+        <section class="ctrl-section ctrl-stack">
+          <div class="ctrl-group">
+            <div id="lblBeamStyle" class="ctrl-label">Beams</div>
+            <div class="opt-grid opt-grid--4" role="group" aria-labelledby="lblBeamStyle">
+              <button type="button" class="opt-btn" data-beam-style="both" aria-pressed="true">Both</button>
+              <button type="button" class="opt-btn" data-beam-style="points" aria-pressed="false">Points</button>
+              <button type="button" class="opt-btn" data-beam-style="rays" aria-pressed="false">Rays</button>
+              <button type="button" class="opt-btn" data-beam-style="off" aria-pressed="false">Off</button>
+            </div>
+          </div>
+          <div class="slider-field">
+            <div class="slider-head">
+              <label for="sliderBeamIntensity" class="slider-label">Beam Intensity</label>
+              <span id="valBeamIntensity" class="slider-val">1.00</span>
+            </div>
+            <input type="range" id="sliderBeamIntensity" class="range-input" min="0" max="2" step="0.05" value="1">
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <div id="lblLayers" class="ctrl-label">Layers</div>
+          <div class="opt-grid opt-grid--2" role="group" aria-labelledby="lblLayers">
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showSubject" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Subject</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showEnvironment" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Environment</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showFloor" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Floor</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showGrid" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Grid</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showFrustums" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Frustums</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showSkeleton" aria-pressed="false">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Skeleton</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showLabels" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Labels</span>
+            </button>
+            <button type="button" id="btnToggleFloorCloud" class="opt-btn toggle-btn" data-toggle="showFloorCloud" aria-pressed="false">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Floor Cloud</span>
+            </button>
+          </div>
+          <div id="envRenderRow" class="ctrl-group ctrl-group--spaced" hidden>
+            <div id="lblEnvRender" class="ctrl-label">Env Render</div>
+            <div class="opt-grid opt-grid--2" role="group" aria-labelledby="lblEnvRender">
+              <button type="button" class="opt-btn" data-env-render="points" aria-pressed="true" title="Render frozen environment plate as points">Points</button>
+              <button type="button" class="opt-btn" data-env-render="mesh" aria-pressed="false" title="Render frozen environment plate as per-camera depth-grid meshes">Mesh</button>
+            </div>
+            <p id="envRenderNote" class="status-note status-note--warn" hidden>Captured plate has no grid data; showing points.</p>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnParticlesToggle" class="disclosure-btn" aria-expanded="false" aria-controls="particlesBody">
+            <span class="disclosure-btn__title">Particles</span>
+            <span id="particlesMeta" class="disclosure-btn__meta">Off</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="particlesBody" class="disclosure-body" hidden>
+            <p id="particlesUnsupportedNote" class="status-note status-note--warn" hidden>GPU float render targets are unavailable; particle simulation is disabled.</p>
+            <div class="opt-grid opt-grid--2">
+              <button type="button" id="btnSubjectParticles" class="opt-btn toggle-btn" aria-pressed="false" title="Emit GPU particles tracking the active subject cloud">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Subject Particles</span>
+              </button>
+              <button type="button" id="btnEnvParticles" class="opt-btn toggle-btn" aria-pressed="false" title="Emit ambient GPU particles seeded from the frozen environment plate">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Env Particles</span>
+              </button>
+            </div>
+            <div class="slider-field" title="Particles per subject cloud point (100% = one per point, capped by GPU texture size)">
+              <div class="slider-head">
+                <label for="sliderSubjectDensity" class="slider-label">Subject Density</label>
+                <span id="valSubjectDensity" class="slider-val">100%</span>
+              </div>
+              <input type="range" id="sliderSubjectDensity" class="range-input" min="1" max="300" step="1" value="100">
+            </div>
+            <div class="slider-field" title="Particles per environment cloud point (100% = one per point, capped by GPU texture size)">
+              <div class="slider-head">
+                <label for="sliderEnvDensity" class="slider-label">Env Density</label>
+                <span id="valEnvDensity" class="slider-val">100%</span>
+              </div>
+              <input type="range" id="sliderEnvDensity" class="range-input" min="1" max="300" step="1" value="100">
+            </div>
+            <div class="btn-row">
+              <button type="button" class="opt-btn toggle-btn btn-row__grow" data-toggle="cloudAsParticles" aria-pressed="false" title="Draw the base point cloud as particle-style dots matching the particle field">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Cloud as Particles</span>
+              </button>
+              <button type="button" id="btnParticlePulse" class="opt-btn action-btn" title="Fire an outward impulse from the subject centroid">Pulse</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnParticleTuningToggle" class="disclosure-btn" aria-expanded="false" aria-controls="particleTuningBody">
+            <span class="disclosure-btn__title">Particle Tuning</span>
+            <span id="particleTuningMeta" class="disclosure-btn__meta">Subject</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="particleTuningBody" class="disclosure-body" hidden>
+            <div class="opt-grid opt-grid--2" role="group" aria-label="Particle field target">
+              <button type="button" class="opt-btn" data-particle-target="subject" aria-pressed="true">Subject</button>
+              <button type="button" class="opt-btn" data-particle-target="env" aria-pressed="false">Env</button>
+            </div>
+            <div class="ctrl-group">
+              <div id="lblParticleBlend" class="ctrl-label">Blend</div>
+              <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblParticleBlend">
+                <button type="button" class="opt-btn" data-particle-blend="additive" aria-pressed="true">Additive</button>
+                <button type="button" class="opt-btn" data-particle-blend="normal" aria-pressed="false">Normal</button>
+                <button type="button" class="opt-btn" data-particle-blend="multiply" aria-pressed="false">Multiply</button>
+              </div>
+            </div>
+            <div class="opt-grid opt-grid--2">
+              <button type="button" id="btnPtColorFromCloud" class="opt-btn toggle-btn" aria-pressed="true" title="Inherit each particle's color from its source cloud point">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Cloud Color</span>
+              </button>
+              <button type="button" id="btnPtLighting" class="opt-btn toggle-btn" aria-pressed="true" title="Apply spotlight and VR flashlight lighting to particles">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Lighting</span>
+              </button>
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtSize" class="slider-label">Size</label>
+                <span id="valPtSize" class="slider-val">0.04</span>
+              </div>
+              <input type="range" id="sliderPtSize" class="range-input" min="0.01" max="1" step="0.01" value="0.04">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtLifetime" class="slider-label">Lifetime</label>
+                <span id="valPtLifetime" class="slider-val">1.4 s</span>
+              </div>
+              <input type="range" id="sliderPtLifetime" class="range-input" min="0.2" max="6" step="0.1" value="1.4">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtGravity" class="slider-label">Gravity</label>
+                <span id="valPtGravity" class="slider-val">0.70</span>
+              </div>
+              <input type="range" id="sliderPtGravity" class="range-input" min="-3" max="3" step="0.05" value="0.7">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtSpread" class="slider-label">Spread</label>
+                <span id="valPtSpread" class="slider-val">0.45</span>
+              </div>
+              <input type="range" id="sliderPtSpread" class="range-input" min="0" max="2" step="0.01" value="0.45">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtFlow" class="slider-label">Flow</label>
+                <span id="valPtFlow" class="slider-val">0.00</span>
+              </div>
+              <input type="range" id="sliderPtFlow" class="range-input" min="0" max="2" step="0.01" value="0">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtDamping" class="slider-label">Damping</label>
+                <span id="valPtDamping" class="slider-val">0.990</span>
+              </div>
+              <input type="range" id="sliderPtDamping" class="range-input" min="0.8" max="0.999" step="0.001" value="0.99">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtReturnHome" class="slider-label">Return Home</label>
+                <span id="valPtReturnHome" class="slider-val">2.0</span>
+              </div>
+              <input type="range" id="sliderPtReturnHome" class="range-input" min="0" max="12" step="0.1" value="2">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtRepelRadius" class="slider-label">Repel Radius</label>
+                <span id="valPtRepelRadius" class="slider-val">0.18 m</span>
+              </div>
+              <input type="range" id="sliderPtRepelRadius" class="range-input" min="0.02" max="1" step="0.01" value="0.18">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderPtRepelStrength" class="slider-label">Repel Strength</label>
+                <span id="valPtRepelStrength" class="slider-val">6.0</span>
+              </div>
+              <input type="range" id="sliderPtRepelStrength" class="range-input" min="0" max="30" step="0.5" value="6">
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnRenderTuningToggle" class="disclosure-btn" aria-expanded="false" aria-controls="renderTuningBody">
+            <span class="disclosure-btn__title">Render Tuning</span>
+            <span id="renderTuningMeta" class="disclosure-btn__meta">Points</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="renderTuningBody" class="disclosure-body" hidden>
+            <div id="tuningPoints" class="ctrl-stack">
+              <button type="button" class="opt-btn toggle-btn toggle-btn--full" data-toggle="shaded" aria-pressed="false" title="Apply sphere-impostor directional shading instead of flat albedo">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Shaded Impostors</span>
+              </button>
+            </div>
+
+            <div id="tuningMesh" class="ctrl-stack" hidden>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderMeshMaxEdge" class="slider-label">Max Edge</label>
+                  <span id="valMeshMaxEdge" class="slider-val">8.0 cm</span>
+                </div>
+                <input type="range" id="sliderMeshMaxEdge" class="range-input" min="0.02" max="0.25" step="0.005" value="0.08">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderMeshSmoothing" class="slider-label">Smoothing</label>
+                  <span id="valMeshSmoothing" class="slider-val">1</span>
+                </div>
+                <input type="range" id="sliderMeshSmoothing" class="range-input" min="0" max="4" step="1" value="1">
+              </div>
+              <div class="opt-grid opt-grid--2">
+                <button type="button" class="opt-btn toggle-btn" data-toggle="fusionEnabled" aria-pressed="false" title="Cross-fade overlapping multi-camera mesh seams (adds a second transparent pass)">
+                  <span class="toggle-pip" aria-hidden="true"></span>
+                  <span>Seam Fusion</span>
+                </button>
+                <button type="button" class="opt-btn toggle-btn" data-toggle="fusionDebug" aria-pressed="false" title="Show seam-fusion blend weights as a diagnostic heatmap">
+                  <span class="toggle-pip" aria-hidden="true"></span>
+                  <span>Fusion Debug</span>
+                </button>
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderFusionEps" class="slider-label">Merge Eps</label>
+                  <span id="valFusionEps" class="slider-val">15 mm</span>
+                </div>
+                <input type="range" id="sliderFusionEps" class="range-input" min="0.002" max="0.06" step="0.001" value="0.015">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderFusionFeather" class="slider-label">Edge Feather</label>
+                  <span id="valFusionFeather" class="slider-val">6 rings</span>
+                </div>
+                <input type="range" id="sliderFusionFeather" class="range-input" min="1" max="16" step="1" value="6">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderFusionAnglePow" class="slider-label">Angle Falloff</label>
+                  <span id="valFusionAnglePow" class="slider-val">2.0</span>
+                </div>
+                <input type="range" id="sliderFusionAnglePow" class="range-input" min="0.5" max="6" step="0.1" value="2">
+              </div>
+            </div>
+
+            <div id="tuningSplats" class="ctrl-stack" hidden>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderSplatEps" class="slider-label">Merge Eps</label>
+                  <span id="valSplatEps" class="slider-val">15 mm</span>
+                </div>
+                <input type="range" id="sliderSplatEps" class="range-input" min="0.002" max="0.06" step="0.001" value="0.015">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderSplatSharp" class="slider-label">Falloff</label>
+                  <span id="valSplatSharp" class="slider-val">3.5</span>
+                </div>
+                <input type="range" id="sliderSplatSharp" class="range-input" min="1" max="8" step="0.1" value="3.5">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderSplatCore" class="slider-label">Core Disc</label>
+                  <span id="valSplatCore" class="slider-val">0.55</span>
+                </div>
+                <input type="range" id="sliderSplatCore" class="range-input" min="0.1" max="1" step="0.05" value="0.55">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderSplatMaxEdge" class="slider-label">Max Edge</label>
+                  <span id="valSplatMaxEdge" class="slider-val">8.0 cm</span>
+                </div>
+                <input type="range" id="sliderSplatMaxEdge" class="range-input" min="0.02" max="0.25" step="0.005" value="0.08">
+              </div>
+              <button type="button" class="opt-btn toggle-btn toggle-btn--full" data-toggle="splatBlend" aria-pressed="true">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Gaussian Blend</span>
+              </button>
+            </div>
+
+            <div id="tuningVoxels" class="ctrl-stack" hidden>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderVoxelFill" class="slider-label">Fill Overlap</label>
+                  <span id="valVoxelFill" class="slider-val">1.50&times;</span>
+                </div>
+                <input type="range" id="sliderVoxelFill" class="range-input" min="0.8" max="2.2" step="0.05" value="1.5">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderVoxelFaceShade" class="slider-label">Face Shade</label>
+                  <span id="valVoxelFaceShade" class="slider-val">0.50</span>
+                </div>
+                <input type="range" id="sliderVoxelFaceShade" class="range-input" min="0" max="1" step="0.05" value="0.5">
+              </div>
+            </div>
+
+            <div id="tuningPersist" class="ctrl-stack" hidden>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderPersistPosEase" class="slider-label">Pos Ease</label>
+                  <span id="valPersistPosEase" class="slider-val">12.0</span>
+                </div>
+                <input type="range" id="sliderPersistPosEase" class="range-input" min="1" max="30" step="0.5" value="12">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderPersistColorEase" class="slider-label">Color Ease</label>
+                  <span id="valPersistColorEase" class="slider-val">10.0</span>
+                </div>
+                <input type="range" id="sliderPersistColorEase" class="range-input" min="1" max="30" step="0.5" value="10">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderPersistSnap" class="slider-label">Snap Dist</label>
+                  <span id="valPersistSnap" class="slider-val">0.12 m</span>
+                </div>
+                <input type="range" id="sliderPersistSnap" class="range-input" min="0.02" max="0.5" step="0.01" value="0.12">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderPersistAcquire" class="slider-label">Acquire</label>
+                  <span id="valPersistAcquire" class="slider-val">14.0</span>
+                </div>
+                <input type="range" id="sliderPersistAcquire" class="range-input" min="1" max="30" step="0.5" value="14">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderPersistFade" class="slider-label">Fade</label>
+                  <span id="valPersistFade" class="slider-val">2.5</span>
+                </div>
+                <input type="range" id="sliderPersistFade" class="range-input" min="0.2" max="10" step="0.1" value="2.5">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderPersistMinConf" class="slider-label">Min Conf</label>
+                  <span id="valPersistMinConf" class="slider-val">0.05</span>
+                </div>
+                <input type="range" id="sliderPersistMinConf" class="range-input" min="0.01" max="0.5" step="0.01" value="0.05">
+              </div>
+              <div class="ctrl-group">
+                <div id="lblPersistBlend" class="ctrl-label">Blend</div>
+                <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblPersistBlend">
+                  <button type="button" class="opt-btn" data-persist-blend="normal" aria-pressed="true">Normal</button>
+                  <button type="button" class="opt-btn" data-persist-blend="additive" aria-pressed="false">Additive</button>
+                  <button type="button" class="opt-btn" data-persist-blend="multiply" aria-pressed="false">Multiply</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="tuningDepthRamp" class="ctrl-stack" hidden>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderDepthMin" class="slider-label">Depth Ramp Min</label>
+                  <span id="valDepthMin" class="slider-val">1.55 m</span>
+                </div>
+                <input type="range" id="sliderDepthMin" class="range-input" min="0.2" max="6" step="0.05" value="1.55">
+              </div>
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="sliderDepthMax" class="slider-label">Depth Ramp Max</label>
+                  <span id="valDepthMax" class="slider-val">2.75 m</span>
+                </div>
+                <input type="range" id="sliderDepthMax" class="range-input" min="0.5" max="10" step="0.05" value="2.75">
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnLightingToggle" class="disclosure-btn" aria-expanded="false" aria-controls="lightingBody">
+            <span class="disclosure-btn__title">Lighting &amp; Post</span>
+            <span id="lightingMeta" class="disclosure-btn__meta">Default</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="lightingBody" class="disclosure-body" hidden>
+            <div class="opt-grid opt-grid--2">
+              <button type="button" class="opt-btn toggle-btn" data-toggle="spotlight" aria-pressed="false" title="Toggle desktop cursor spotlight (S)">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Cursor Spotlight</span>
+              </button>
+              <button type="button" class="opt-btn toggle-btn" data-toggle="shaded" aria-pressed="false" title="Apply directional surface shading">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Shaded</span>
+              </button>
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderExposure" class="slider-label">Exposure</label>
+                <span id="valExposure" class="slider-val">1.00</span>
+              </div>
+              <input type="range" id="sliderExposure" class="range-input" min="0.4" max="2.5" step="0.05" value="1">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderBloom" class="slider-label">Bloom</label>
+                <span id="valBloom" class="slider-val">1.00</span>
+              </div>
+              <input type="range" id="sliderBloom" class="range-input" min="0" max="2" step="0.05" value="1">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderVignette" class="slider-label">Vignette</label>
+                <span id="valVignette" class="slider-val">1.00</span>
+              </div>
+              <input type="range" id="sliderVignette" class="range-input" min="0" max="1.5" step="0.05" value="1">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderRoomBrightness" class="slider-label">Room Brightness</label>
+                <span id="valRoomBrightness" class="slider-val">1.00</span>
+              </div>
+              <input type="range" id="sliderRoomBrightness" class="range-input" min="0" max="2.5" step="0.05" value="1">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderAmbient" class="slider-label">Ambient</label>
+                <span id="valAmbient" class="slider-val">0.45</span>
+              </div>
+              <input type="range" id="sliderAmbient" class="range-input" min="0" max="1.5" step="0.05" value="0.45">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderBaseLight" class="slider-label">Base Light</label>
+                <span id="valBaseLight" class="slider-val">0.55</span>
+              </div>
+              <input type="range" id="sliderBaseLight" class="range-input" min="0" max="1.5" step="0.05" value="0.55">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderSpotIntensity" class="slider-label">Spot Intensity</label>
+                <span id="valSpotIntensity" class="slider-val">1.80</span>
+              </div>
+              <input type="range" id="sliderSpotIntensity" class="range-input" min="0" max="5" step="0.1" value="1.8">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderSpotRoom" class="slider-label">Spot Room Dim</label>
+                <span id="valSpotRoom" class="slider-val">0.28</span>
+              </div>
+              <input type="range" id="sliderSpotRoom" class="range-input" min="0" max="1" step="0.02" value="0.28">
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== RIG TAB ==================== -->
+      <div id="panelRig" class="tab-panel" role="tabpanel" aria-labelledby="tabRig" hidden>
+        <section class="ctrl-section">
+          <label for="inputRelayUrl" class="ctrl-label">Relay</label>
+          <div class="input-row">
+            <input type="text" id="inputRelayUrl" class="text-input text-input--mono" placeholder="ws://localhost:8080" spellcheck="false" autocomplete="off" autocapitalize="off">
+            <button type="button" id="btnRelayConnect" class="opt-btn action-btn">Connect</button>
+          </div>
+          <div class="status-line">
+            <span id="relayStatusDot" class="status-dot" data-state="disconnected" aria-hidden="true"></span>
+            <span id="relayStatusText" class="status-line__text">Disconnected</span>
+          </div>
+          <p id="rigDemoNote" class="hint-text" hidden>Viewing offline demo. Connect to switch to live capture.</p>
+        </section>
+
+        <section class="ctrl-section">
+          <div id="lblCameras" class="ctrl-label">Cameras</div>
+          <p id="camerasEmpty" class="hint-text" hidden>Waiting for sensors...</p>
+          <div id="camerasList" class="entity-list" aria-labelledby="lblCameras"></div>
+        </section>
+
+        <section id="sectionBackground" class="ctrl-section ctrl-stack" hidden>
+          <div class="ctrl-label">Background</div>
+          <div class="btn-row">
+            <button type="button" id="btnCaptureBg" class="opt-btn action-btn btn-row__grow" title="Step out during the 3 s countdown. Freezes the empty room and sets each node's 60-frame background plate.">Capture Background</button>
+            <button type="button" id="btnClearBg" class="opt-btn" title="Disable background subtraction and clear the frozen environment plate.">Clear</button>
+          </div>
+          <p id="bgStatusText" class="status-note">No background plate set.</p>
+          <p id="envStatusText" class="status-note" hidden></p>
+
+          <div class="slider-field" title="Distance in mm a point must be closer than the background plate to be kept. Applies live.">
+            <div class="slider-head">
+              <label for="sliderBgMargin" class="slider-label">Threshold</label>
+              <span id="valBgMargin" class="slider-val">60 mm</span>
+            </div>
+            <input type="range" id="sliderBgMargin" class="range-input" min="0" max="600" step="5" value="60">
+          </div>
+          <div class="slider-field" title="Drop isolated stray points with fewer than N kept neighbors (0 = off).">
+            <div class="slider-head">
+              <label for="sliderDenoise" class="slider-label">Denoise</label>
+              <span id="valDenoise" class="slider-val">2</span>
+            </div>
+            <input type="range" id="sliderDenoise" class="range-input" min="0" max="8" step="1" value="2">
+          </div>
+          <div class="slider-field" title="Trim N pixels off the subject silhouette to remove mixed-depth wall fringe (0 = off; above 2 trims fine detail).">
+            <div class="slider-head">
+              <label for="sliderErode" class="slider-label">Edge Trim</label>
+              <span id="valErode" class="slider-val">1 px</span>
+            </div>
+            <input type="range" id="sliderErode" class="range-input" min="0" max="4" step="1" value="1">
+          </div>
+        </section>
+
+        <section class="ctrl-section ctrl-stack">
+          <div class="ctrl-label">Sensor Mode</div>
+
+          <div id="rigLiveSensorMode" class="ctrl-stack" hidden>
+            <div class="field-row">
+              <label for="selectDepthFov" class="field-label">Depth FOV</label>
+              <div class="select-wrap">
+                <select id="selectDepthFov" class="select-input">
+                  <option value="NFOV_UNBINNED">NFOV 640&times;576</option>
+                  <option value="NFOV_2X2BINNED">NFOV binned 320&times;288</option>
+                  <option value="WFOV_2X2BINNED">WFOV binned 512&times;512</option>
+                  <option value="WFOV_UNBINNED">WFOV 1024&times;1024 (15 fps)</option>
+                </select>
+                <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <polyline points="4 6 8 10 12 6"></polyline>
+                </svg>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <label for="selectAlign" class="field-label">Alignment</label>
+              <div class="select-wrap">
+                <select id="selectAlign" class="select-input">
+                  <option value="color_to_depth">Color to depth (30 fps)</option>
+                  <option value="depth_to_color">Depth to color (denser)</option>
+                </select>
+                <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <polyline points="4 6 8 10 12 6"></polyline>
+                </svg>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <label for="selectColorRes" class="field-label">Color Res</label>
+              <div class="select-wrap">
+                <select id="selectColorRes" class="select-input" title="Adds color detail in depth-to-color and textured mesh modes. Node default leaves each node's configured profile untouched.">
+                  <option value="">Node default</option>
+                  <option value="720P">720p (1280&times;720, 16:9)</option>
+                  <option value="1080P">1080p (1920&times;1080)</option>
+                  <option value="1440P">1440p (2560&times;1440)</option>
+                  <option value="1536P">1536p (2048&times;1536, 4:3)</option>
+                  <option value="2160P">2160p (3840&times;2160)</option>
+                  <option value="3072P">3072p (4096&times;3072, 15 fps)</option>
+                </select>
+                <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <polyline points="4 6 8 10 12 6"></polyline>
+                </svg>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <label for="selectFps" class="field-label">FPS</label>
+              <div class="select-wrap">
+                <select id="selectFps" class="select-input" title="Capture frame rate. WFOV unbinned and 3072p cap at 15 fps.">
+                  <option value="">Node default</option>
+                  <option value="30">30 fps</option>
+                  <option value="15">15 fps</option>
+                  <option value="5">5 fps</option>
+                </select>
+                <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <polyline points="4 6 8 10 12 6"></polyline>
+                </svg>
+              </div>
+            </div>
+
+            <div class="opt-grid opt-grid--2">
+              <button type="button" id="btnToggleIrMode" class="opt-btn toggle-btn" aria-pressed="false" title="Stream tone-mapped active-IR grey from the node instead of RGB color. Affects all viewers and pauses JPEG mesh textures.">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Active IR</span>
+              </button>
+              <button type="button" id="btnToggleMeshTexRig" class="opt-btn toggle-btn" data-toggle="meshTextureEnabled" aria-pressed="true" title="Request cropped full-resolution JPEG color textures in mesh mode. Turn off on slow links.">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Mesh Texture</span>
+              </button>
+            </div>
+
+            <div class="slider-field" title="Node-side active-IR tone curve. Lower lifts shadows, 1.00 is linear, higher deepens midtones.">
+              <div class="slider-head">
+                <label for="sliderIrGamma" class="slider-label">IR Gamma</label>
+                <span id="valIrGamma" class="slider-val">0.70</span>
+              </div>
+              <input type="range" id="sliderIrGamma" class="range-input" min="0.2" max="2" step="0.05" value="0.7">
+            </div>
+            <p class="hint-text">Active IR replaces RGB at the node for all viewers and pauses mesh JPEG textures.</p>
+          </div>
+
+          <div id="rigDemoSensorMode" class="ctrl-stack">
+            <div class="ctrl-group">
+              <div id="lblDepthMode" class="ctrl-sublabel">Depth Mode</div>
+              <div class="opt-grid opt-grid--2" role="group" aria-labelledby="lblDepthMode">
+                <button type="button" class="opt-btn" data-depth-mode="NFOV_UNBINNED" aria-pressed="true">640&times;576</button>
+                <button type="button" class="opt-btn" data-depth-mode="NFOV_2X2BINNED" aria-pressed="false">320&times;288</button>
+              </div>
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderNoiseScale" class="slider-label">ToF Noise</label>
+                <span id="valNoiseScale" class="slider-val">1.00&times;</span>
+              </div>
+              <input type="range" id="sliderNoiseScale" class="range-input" min="0" max="2.5" step="0.05" value="1">
+            </div>
+
+            <button type="button" class="opt-btn toggle-btn toggle-btn--full" data-toggle="flyingPixels" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Flying Pixels</span>
+            </button>
+          </div>
+
+          <div class="ctrl-group">
+            <div id="lblUnprojection" class="ctrl-sublabel">Unprojection</div>
+            <div class="opt-grid opt-grid--2" role="group" aria-labelledby="lblUnprojection">
+              <button type="button" class="opt-btn" data-unprojection="brown-conrady" aria-pressed="true">Brown-Conrady</button>
+              <button type="button" class="opt-btn" data-unprojection="pinhole" aria-pressed="false">Pinhole</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="sectionDemoAccuracy" class="ctrl-section" aria-labelledby="lblAccuracy">
+          <div id="lblAccuracy" class="ctrl-label">Accuracy</div>
+          <dl class="kv-list">
+            <div class="kv-row">
+              <dt>Surface RMS</dt>
+              <dd id="statSurfaceRms">--</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Max Error</dt>
+              <dd id="statMaxErr">--</dd>
+            </div>
+            <div class="kv-row">
+              <dt>LUT Reproj</dt>
+              <dd id="statLutReproj">--</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Sync Delay</dt>
+              <dd id="statSyncDelay">0 / 160 / 320 &micro;s</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Optical Tilt</dt>
+              <dd id="statOpticalTilt">6.0&deg; down</dd>
+            </div>
+            <div class="kv-row">
+              <dt>RGB Baseline</dt>
+              <dd id="statRgbBaseline">31.9 mm</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+
+      <!-- ==================== ALIGN TAB ==================== -->
+      <div id="panelAlign" class="tab-panel" role="tabpanel" aria-labelledby="tabAlign" hidden>
+        <section class="ctrl-section ctrl-stack">
+          <div class="ctrl-label">Rig Alignment</div>
+          <p id="alignDemoNote" class="status-note" hidden>Switch to Live mode and connect to a relay to calibrate cameras.</p>
+          <div class="opt-grid opt-grid--2">
+            <button type="button" id="btnRoughAlign" class="opt-btn action-btn" title="10 s rough alignment (no props). Capture background first, then have one person walk a slow L visible to every camera. Auto-upgrades to skeleton joints when streamed.">Rough Align</button>
+            <button type="button" id="btnFineAlign" class="opt-btn action-btn" title="30 s stop-and-go wand pass with a marker ball. Capture background first and set the measured ball radius below.">Fine Align</button>
+            <button type="button" id="btnDetectFloor" class="opt-btn" title="Fit the floor plane and snap it flat onto y = 0 using IMU gravity as the up hint. Levels each camera at the relay on uncalibrated or rough multi-camera rigs.">Detect Floor</button>
+            <button type="button" id="btnResetAlign" class="opt-btn opt-btn--danger" title="Cancel any running pass and clear the applied rig calibration back to raw camera frames.">Reset</button>
+          </div>
+
+          <div class="field-row">
+            <label for="inputBallRadius" class="field-label">Ball Radius (cm)</label>
+            <input type="number" id="inputBallRadius" class="text-input text-input--num" min="1" max="50" step="0.5" value="10" title="Measured physical radius of the calibration sphere in centimeters.">
+          </div>
+
+          <button type="button" id="btnResetFloorSnap" class="opt-btn toggle-btn--full" hidden>Reset Floor Snap</button>
+
+          <div id="calibStatusBox" class="status-block" aria-live="polite">
+            <p id="calibStatusText" class="status-note">No rig calibration active.</p>
+            <p id="floorStatusText" class="status-note" hidden></p>
+            <div id="calibSensorList" class="calib-sensor-list" hidden></div>
+            <p id="calibUnsolvedNote" class="status-note status-note--warn" hidden></p>
+          </div>
+
+          <p class="hint-text">For Fine Align, capture background first and hold each spot until every visible camera shows Captured.</p>
+        </section>
+
+        <section class="ctrl-section">
+          <div id="lblAlignOverlays" class="ctrl-label">Overlays</div>
+          <div class="opt-grid opt-grid--2" role="group" aria-labelledby="lblAlignOverlays">
+            <button type="button" class="opt-btn toggle-btn" data-toggle="perCameraSkeletons" aria-pressed="false" title="Show individual per-camera skeletons even when a fused skeleton is active">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Cam Skeletons</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showGravity" aria-pressed="false" title="Show per-sensor IMU gravity down vectors">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Gravity Vectors</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnIntrinsicsToggle" class="disclosure-btn" aria-expanded="false" aria-controls="intrinsicsBody">
+            <span class="disclosure-btn__title">Intrinsics</span>
+            <span id="intrinsicsMeta" class="disclosure-btn__meta">--</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="intrinsicsBody" class="disclosure-body" hidden>
+            <div id="intrinsicsCamGrid" class="opt-grid opt-grid--3" role="group" aria-label="Calibration sensor unit"></div>
+            <p id="intrinsicsEmpty" class="hint-text" hidden>No calibration data received yet.</p>
+            <dl id="intrinsicsList" class="kv-list kv-list--mono"></dl>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <div class="ctrl-label">Export</div>
+          <div class="opt-grid opt-grid--2">
+            <button type="button" id="btnExportPly" class="opt-btn export-btn">Export PLY</button>
+            <button type="button" id="btnExportCalib" class="opt-btn export-btn">Calibration JSON</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== TAKES TAB ==================== -->
+      <div id="panelTakes" class="tab-panel" role="tabpanel" aria-labelledby="tabTakes" hidden>
+        <section class="ctrl-section ctrl-stack">
+          <label for="inputTakeName" class="ctrl-label">Record</label>
+          <input type="text" id="inputTakeName" class="text-input" placeholder="Take name (optional)" maxlength="80" autocomplete="off">
+          <button type="button" id="btnDrawerRecord" class="opt-btn record-btn toggle-btn--full" data-recording="false" title="Start or stop recording the live stream at the relay without stalling viewers.">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="btnDrawerRecordLabel">Start Recording</span>
+          </button>
+          <p id="recordStatusText" class="status-note" aria-live="polite" hidden></p>
+          <div class="opt-grid opt-grid--2">
+            <button type="button" id="btnToggleLoop" class="opt-btn toggle-btn" aria-pressed="true">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Loop Playback</span>
+            </button>
+            <button type="button" id="btnToggleOverlayLive" class="opt-btn toggle-btn" aria-pressed="false" title="Keep the live camera stream visible alongside the playing take">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Overlay Live</span>
+            </button>
+          </div>
+          <p class="hint-text">Playing a take hides the live stream until stopped. Enable Overlay Live to view both together in the same world frame.</p>
+        </section>
+
+        <section class="ctrl-section">
+          <div class="section-head-row">
+            <span id="lblSavedTakes" class="ctrl-label">Saved Takes</span>
+            <button type="button" id="btnRefreshTakes" class="hud-btn hud-btn--xs" title="Refresh saved recordings from relay">Refresh</button>
+          </div>
+          <p id="takesEmpty" class="hint-text">No recordings yet.</p>
+          <div id="takesList" class="entity-list" aria-labelledby="lblSavedTakes"></div>
+        </section>
+      </div>
+
+      <!-- ==================== VIEW TAB ==================== -->
+      <div id="panelView" class="tab-panel" role="tabpanel" aria-labelledby="tabView" hidden>
+        <section class="ctrl-section">
+          <div id="lblCameraPresets" class="ctrl-label">Camera Presets</div>
+          <div id="cameraPresetGrid" class="opt-grid opt-grid--2" role="group" aria-labelledby="lblCameraPresets"></div>
+          <div class="opt-grid opt-grid--2">
+            <button type="button" class="opt-btn toggle-btn" data-toggle="autoOrbit" aria-pressed="false">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Auto-Orbit</span>
+            </button>
+            <button type="button" id="btnResetCamera" class="opt-btn" title="Reset camera to default view (R)">Reset Camera</button>
+          </div>
+        </section>
+
+        <section class="ctrl-section ctrl-stack">
+          <div class="ctrl-label">WebXR / VR</div>
+          <button type="button" id="btnDrawerVr" class="opt-btn action-btn toggle-btn--full" aria-pressed="false">Enter VR</button>
+          <p id="xrUnsupportedNote" class="hint-text" hidden>WebXR requires HTTPS or localhost and a VR headset.</p>
+
+          <div class="btn-row">
+            <button type="button" id="btnXrAlign" class="opt-btn btn-row__grow" title="Stop-and-go VR alignment: enter VR with background captured, hold still until the gizmo turns green, and pull a trigger at 6 spots. Click again to finish early.">XR Rough Align</button>
+            <button type="button" id="btnXrAlignCancel" class="opt-btn" hidden>Cancel</button>
+          </div>
+          <p id="xrAlignStatus" class="status-note" aria-live="polite">In VR, capture background first, then hold still at 6 spots.</p>
+
+          <div class="opt-grid opt-grid--2">
+            <button type="button" class="opt-btn toggle-btn" data-toggle="showXrGizmo" aria-pressed="false" title="Draw the VR play-area boundary, headset, and controllers in the scene">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Show VR Space</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="xrDesktopMirror" aria-pressed="false" title="Render a desktop mirror view while presenting in VR (uses extra GPU budget)">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Desktop Mirror</span>
+            </button>
+          </div>
+
+          <button type="button" class="opt-btn toggle-btn toggle-btn--full" data-toggle="xrUseSkeleton" aria-pressed="false" title="Pair the headset with the pose model's head keypoint instead of the depth centroid. Enable only in good lighting when skeletons are steady.">
+            <span class="toggle-pip" aria-hidden="true"></span>
+            <span>Use Skeleton Head</span>
+          </button>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnXrOffsetToggle" class="disclosure-btn" aria-expanded="false" aria-controls="xrOffsetBody">
+            <span class="disclosure-btn__title">VR Space Offset</span>
+            <span id="xrOffsetMeta" class="disclosure-btn__meta">0.00, 0.00 m &middot; 0&deg;</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="xrOffsetBody" class="disclosure-body" hidden>
+            <div class="slider-field">
+              <div class="slider-head slider-head--input">
+                <label for="sliderXrX" class="slider-label">X (m)</label>
+                <input type="number" id="inputXrX" class="text-input text-input--compact" min="-10" max="10" step="0.05" value="0" aria-label="VR offset X in meters">
+              </div>
+              <input type="range" id="sliderXrX" class="range-input" min="-10" max="10" step="0.05" value="0">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head slider-head--input">
+                <label for="sliderXrZ" class="slider-label">Z (m)</label>
+                <input type="number" id="inputXrZ" class="text-input text-input--compact" min="-10" max="10" step="0.05" value="0" aria-label="VR offset Z in meters">
+              </div>
+              <input type="range" id="sliderXrZ" class="range-input" min="-10" max="10" step="0.05" value="0">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head slider-head--input">
+                <label for="sliderXrYaw" class="slider-label">Yaw (deg)</label>
+                <input type="number" id="inputXrYaw" class="text-input text-input--compact" min="-180" max="180" step="1" value="0" aria-label="VR offset yaw in degrees">
+              </div>
+              <input type="range" id="sliderXrYaw" class="range-input" min="-180" max="180" step="1" value="0">
+            </div>
+            <button type="button" id="btnXrOffsetReset" class="opt-btn toggle-btn--full">Reset Offset</button>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnFlashlightToggle" class="disclosure-btn" aria-expanded="false" aria-controls="flashlightBody">
+            <span class="disclosure-btn__title">VR Flashlight</span>
+            <span id="flashlightMeta" class="disclosure-btn__meta">Off</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="flashlightBody" class="disclosure-body" hidden>
+            <button type="button" id="btnToggleFlashlight" class="opt-btn toggle-btn toggle-btn--full" aria-pressed="false" title="Toggle VR flashlight (also right-controller B button in VR)">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Flashlight (Right B)</span>
+            </button>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderFlashIntensity" class="slider-label">Intensity</label>
+                <span id="valFlashIntensity" class="slider-val">2.4</span>
+              </div>
+              <input type="range" id="sliderFlashIntensity" class="range-input" min="0" max="6" step="0.1" value="2.4">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderFlashRange" class="slider-label">Range</label>
+                <span id="valFlashRange" class="slider-val">4.0 m</span>
+              </div>
+              <input type="range" id="sliderFlashRange" class="range-input" min="0.5" max="12" step="0.5" value="4">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderFlashInner" class="slider-label">Inner Cone</label>
+                <span id="valFlashInner" class="slider-val">12&deg;</span>
+              </div>
+              <input type="range" id="sliderFlashInner" class="range-input" min="1" max="45" step="1" value="12">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderFlashOuter" class="slider-label">Outer Cone</label>
+                <span id="valFlashOuter" class="slider-val">20&deg;</span>
+              </div>
+              <input type="range" id="sliderFlashOuter" class="range-input" min="1" max="60" step="1" value="20">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderFlashRoom" class="slider-label">Room Dim</label>
+                <span id="valFlashRoom" class="slider-val">0.06</span>
+              </div>
+              <input type="range" id="sliderFlashRoom" class="range-input" min="0" max="1" step="0.01" value="0.06">
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <p class="hint-text">Drag orbit, right-drag pan, scroll zoom, WASD move. Space play, 1-8 sensors, M mode, S spotlight, F feeds, C controls, R reset.</p>
+        </section>
+      </div>
+    </div>
+  </aside>
+
+  <div id="playbackBar" class="playback-bar hud-surface" role="region" aria-label="Playback controls">
+    <div id="transportLiveGroup" class="transport-group transport-group--live" hidden>
+      <span id="transportLiveStatus" class="transport-status">
+        <span id="transportConnDot" class="status-dot" data-state="disconnected" aria-hidden="true"></span>
+        <span id="transportLiveLabel">Live</span>
+      </span>
+      <button type="button" id="btnTransportRecord" class="hud-btn record-btn" data-recording="false" title="Start or stop recording at the relay">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span id="btnTransportRecordLabel">Record</span>
+      </button>
+      <span id="transportRecReadout" class="transport-rec-readout" hidden></span>
+    </div>
+
+    <span id="transportLiveDivider" class="bar-divider" aria-hidden="true" hidden></span>
+
+    <div id="transportPlayGroup" class="transport-group transport-group--play">
+      <button type="button" id="btnPlayPause" class="icon-btn" data-playing="true" aria-label="Pause" title="Pause (Space)">
+        <span class="icon-stack" aria-hidden="true">
+          <svg class="icon-pause" viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false">
+            <rect x="3.5" y="3" width="3" height="10" rx="0.8"></rect>
+            <rect x="9.5" y="3" width="3" height="10" rx="0.8"></rect>
+          </svg>
+          <svg class="icon-play" viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false">
+            <path d="M4.5 3.1a.6.6 0 0 1 .9-.52l7.6 4.9a.6.6 0 0 1 0 1.04l-7.6 4.9a.6.6 0 0 1-.9-.52V3.1Z"></path>
+          </svg>
+        </span>
+      </button>
+
+      <button type="button" id="btnStopTake" class="icon-btn icon-btn--sm" aria-label="Stop take" title="Stop take playback" hidden>
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true" focusable="false">
+          <rect x="3" y="3" width="10" height="10" rx="1.4"></rect>
+        </svg>
+      </button>
+
+      <button type="button" id="btnPrevFrame" class="icon-btn icon-btn--sm" aria-label="Previous frame" title="Previous frame (Left arrow)">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <line x1="4" y1="3.5" x2="4" y2="12.5"></line>
+          <polyline points="11.5 4 6.5 8 11.5 12"></polyline>
+        </svg>
+      </button>
+
+      <label for="frameScrubber" class="sr-only">Playback position</label>
+      <input type="range" id="frameScrubber" class="range-input scrubber" min="0" max="31" step="1" value="0">
+
+      <span id="frameReadout" class="frame-readout">01 / 32</span>
+
+      <button type="button" id="btnNextFrame" class="icon-btn icon-btn--sm" aria-label="Next frame" title="Next frame (Right arrow)">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <polyline points="4.5 4 9.5 8 4.5 12"></polyline>
+          <line x1="12" y1="3.5" x2="12" y2="12.5"></line>
+        </svg>
+      </button>
+
+      <button type="button" id="btnTransportLoop" class="icon-btn icon-btn--sm" aria-pressed="true" aria-label="Loop playback" title="Toggle loop playback" hidden>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M11.5 2.5 13.5 4.5 11.5 6.5"></path>
+          <path d="M2.5 7.5V6.5a2 2 0 0 1 2-2h9"></path>
+          <path d="M4.5 13.5 2.5 11.5 4.5 9.5"></path>
+          <path d="M13.5 8.5v1a2 2 0 0 1-2 2h-9"></path>
+        </svg>
+      </button>
+
+      <span id="transportSpeedDivider" class="bar-divider" aria-hidden="true"></span>
+
+      <button type="button" id="btnSpeed" class="hud-btn speed-btn" aria-label="Playback speed 1&times;" title="Cycle playback speed">1&times;</button>
+    </div>
+
+    <span id="transportEndDivider" class="bar-divider" aria-hidden="true" hidden></span>
+
+    <button type="button" id="btnRebeam" class="hud-btn rebeam-btn" title="Replay sensor beam-in sweep">Re-beam</button>
+  </div>
+
+  <div id="loadingOverlay" class="loading-overlay" role="status" aria-live="polite">
+    <div class="loading-box">
+      <p class="loading-title">Crypt Studio</p>
+      <div class="loading-track" aria-hidden="true">
+        <div id="loadingBarFill" class="loading-fill"></div>
+      </div>
+      <p id="loadingText" class="loading-text">Initializing WebGL2...</p>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -101,9 +101,9 @@ def test_reader_rejects_garbage_and_survives_truncation():
             assert False, "bad magic accepted"
         except ValueError:
             pass
-        # A crash mid-write leaves a truncated tail: reader yields the intact
-        # prefix and stops (no exception).
-        rec = recording.TakeRecorder(d)
+        # A crash mid-write on CPR1 leaves a truncated tail: reader yields the
+        # intact prefix and stops (no exception).
+        rec = recording.TakeRecorder(d, fmt="CPR1")
         meta = rec.start()
         p = _payload(0, 0, 64)
         rec.add_frame(p)
@@ -248,6 +248,38 @@ def test_http_endpoint():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_hardware_timestamp_ns_removes_arrival_jitter():
+    """Smooth hardware timestamp_ns values produce smooth CPR1 timestamps even
+    when frames arrive with bursty wall-clock jitter; bogus/unsynced timestamps
+    fall back cleanly to wall clock."""
+    d = tempfile.mkdtemp()
+    try:
+        rec = recording.TakeRecorder(d)
+        rec.start(name="hw-ts")
+        base_ns = int(time.time() * 1e9)
+        p = _payload(0, 0, 32)
+        # Feed 4 frames with exact 33.333 ms hardware cadence but irregular sleeps
+        for i, delay in enumerate((0.0, 0.005, 0.055, 0.010)):
+            if delay:
+                time.sleep(delay)
+            rec.add_frame(p, timestamp_ns=base_ns + i * 33_333_333)
+        # Feed one unsynced frame 10 hours in the future -> must fall back to wall
+        rec.add_frame(p, timestamp_ns=base_ns + 36_000_000_000_000)
+        final = rec.stop()
+        frames = list(recording.read_take(
+            os.path.join(d, final["id"] + ".cpr")))
+        ts = [t for t, _ in frames]
+        assert len(ts) == 5
+        for i in range(1, 4):
+            dt = ts[i] - ts[i - 1]
+            assert abs(dt - 0.033333333) < 1e-4, (i, dt, ts)
+        # 5th frame fell back to wall clock (~0.07s), not +36000s!
+        assert ts[4] < 1.0, ts
+        print("hardware timestamp_ns normalization: OK")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_round_trip()
     test_tee_never_blocks_and_drops_over_cap()
@@ -255,4 +287,5 @@ if __name__ == "__main__":
     test_id_safety()
     test_server_commands()
     test_http_endpoint()
+    test_hardware_timestamp_ns_removes_arrival_jitter()
     print("all recording tests passed")

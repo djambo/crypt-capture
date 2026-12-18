@@ -126,10 +126,87 @@ def test_dead_sensor_leaves_barrier():
         b.close()
 
 
+def test_frame_id_prevents_phase_lock_after_late_sensor():
+    """A single delayed sensor frame past timeout must be dropped when it
+    arrives late instead of permanently phase-locking subsequent bundles to a
+    1-frame cross-camera skew."""
+    got = _Collector()
+    b = SceneBundler(got, timeout=0.04)
+    try:
+        # Synchronized start on fid=10.
+        for sid in (0, 1, 2):
+            b.add(sid, 10, 10_000_000_000, frame_id=10)
+        assert got.wait(1)
+        assert {s: p for s, p in got.bundles[0]} == {0: 10, 1: 10, 2: 10}
+
+        # fid=11: sensor 2 misses timeout -> {0, 1} flush on timeout.
+        b.add(0, 11, 10_033_333_333, frame_id=11)
+        b.add(1, 11, 10_033_333_333, frame_id=11)
+        assert got.wait(2)
+        assert {s: p for s, p in got.bundles[1]} == {0: 11, 1: 11}
+
+        # Sensor 2's late fid=11 arrives AFTER bundle 11 flushed -> must drop!
+        b.add(2, 11, 10_033_333_333, frame_id=11)
+        time.sleep(0.005)
+
+        # fid=12..15 arrive normally -> every bundle must be perfectly aligned!
+        for fid in range(12, 16):
+            cap = 10_000_000_000 + (fid - 10) * 33_333_333
+            b.add(0, fid, cap, frame_id=fid)
+            b.add(1, fid, cap, frame_id=fid)
+            b.add(2, fid, cap, frame_id=fid)
+            assert got.wait(len(got.bundles) + 1)
+            fids = {s: p for s, p in got.bundles[-1]}
+            assert fids == {0: fid, 1: fid, 2: fid}, \
+                "phase-lock skew on fid=%d: %r" % (fid, fids)
+    finally:
+        b.close()
+
+
+def test_capture_ns_fallback_when_frame_ids_diverge():
+    """Un-updated/mixed nodes with independent local frame_id counters
+    (e.g. 5000 vs 10) must fall back to +/-16 ms capture_ns bucketing and
+    still prevent permanent 1-frame phase lock."""
+    got = _Collector()
+    b = SceneBundler(got, timeout=0.04)
+    try:
+        base_ns = 1_700_000_000_000_000_000
+        # Bundle 0: divergent frame_ids (5000, 10, 800), synced capture_ns.
+        b.add(0, "t0", base_ns, frame_id=5000)
+        b.add(1, "t0", base_ns + 2_000_000, frame_id=10)
+        b.add(2, "t0", base_ns + 4_000_000, frame_id=800)
+        assert got.wait(1)
+        assert {s: p for s, p in got.bundles[0]} == {0: "t0", 1: "t0", 2: "t0"}
+
+        # Bundle 1 (t + 33.3ms): sensor 2 misses timeout.
+        t1 = base_ns + 33_333_333
+        b.add(0, "t1", t1, frame_id=5001)
+        b.add(1, "t1", t1 + 1_000_000, frame_id=11)
+        assert got.wait(2)
+        assert {s: p for s, p in got.bundles[1]} == {0: "t1", 1: "t1"}
+
+        # Late t1 from sensor 2 arrives after bundle 1 flushed -> dropped!
+        b.add(2, "t1", t1 + 3_000_000, frame_id=801)
+        time.sleep(0.005)
+
+        # Bundle 2 (t + 66.6ms): all 3 arrive -> must match t2 with zero skew!
+        t2 = base_ns + 66_666_666
+        b.add(0, "t2", t2, frame_id=5002)
+        b.add(1, "t2", t2 + 2_000_000, frame_id=12)
+        b.add(2, "t2", t2 + 4_000_000, frame_id=802)
+        assert got.wait(3)
+        assert {s: p for s, p in got.bundles[2]} == {0: "t2", 1: "t2", 2: "t2"}, \
+            got.bundles[2]
+    finally:
+        b.close()
+
+
 if __name__ == "__main__":
     test_complete_bundle_flushes_before_timeout()
     test_missing_sensor_flushes_at_timeout()
     test_newer_frame_overwrites_pending()
     test_single_sensor_flushes_immediately()
     test_dead_sensor_leaves_barrier()
+    test_frame_id_prevents_phase_lock_after_late_sensor()
+    test_capture_ns_fallback_when_frame_ids_diverge()
     print("scene sync OK")

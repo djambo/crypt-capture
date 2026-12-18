@@ -42,6 +42,21 @@ def _check_case(depth, name):
     assert list(rvl._decompress_np(ref_bytes, n)) == list(depth), name
     assert list(rvl._decompress_py(np_bytes, n)) == list(depth), name
 
+    # C fast-path (ctypes, releases GIL): bit-identical encode & decode, plus
+    # zero-copy decompress_into into both 1-D and 2-D uint16 buffers.
+    if rvl.has_c_fastpath():
+        c_bytes = rvl._compress_c(depth)
+        assert c_bytes == ref_bytes, (
+            "C compress bytes differ from reference: %s (%d vs %d bytes)"
+            % (name, len(c_bytes), len(ref_bytes)))
+        c_back = rvl.decompress(c_bytes, n)
+        assert isinstance(c_back, array) and c_back.typecode == "H"
+        assert list(c_back) == list(depth), "C decompress not lossless: %s" % name
+        out_u16 = np.full(n, 0xBEEF, dtype=np.uint16)
+        ret = rvl.decompress_into(ref_bytes, out_u16)
+        assert ret is out_u16
+        assert list(out_u16) == list(depth), "decompress_into mismatch: %s" % name
+
     # Numba decode path (relay hot path): bit-identical to the reference/numpy,
     # on both reference- and numpy-encoded bytes. Only when numba is installed.
     if rvl._HAVE_NUMBA and n:
@@ -98,12 +113,18 @@ def test_realistic_masked_frame():
     ref_bytes = rvl._compress_py(depth.tolist())
     np_bytes = rvl._compress_np(depth)
     assert np_bytes == ref_bytes, "masked frame bytes differ from reference"
+    if rvl.has_c_fastpath():
+        c_bytes = rvl._compress_c(depth)
+        assert c_bytes == ref_bytes, "C masked frame bytes differ from reference"
+        out2d = np.empty((h, w), dtype=np.uint16)
+        rvl.decompress_into(c_bytes, out2d)
+        assert np.array_equal(out2d.ravel(), depth), "2D decompress_into mismatch"
     back = rvl._decompress_np(np_bytes, depth.size)
     assert np.array_equal(np.frombuffer(back, dtype=np.uint16), depth)
     ratio = depth.nbytes / max(1, len(np_bytes))
     valid = int((depth != 0).sum())
-    print("realistic frame: OK  %d valid px, %.1fx compression"
-          % (valid, ratio))
+    print("realistic frame: OK  %d valid px, %.1fx compression (enc=%s, dec=%s)"
+          % (valid, ratio, rvl.encoder_name(), rvl.decoder_name()))
 
 
 if __name__ == "__main__":

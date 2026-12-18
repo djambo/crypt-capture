@@ -1,7 +1,8 @@
 # Live preview protocol (central → browser)
 
 The contract between **crypt-capture** (producer: `central/preview_server.py`)
-and the **crypt** viewer (consumer, separate repo). The server relays a
+and the browser viewer (consumer: `web/`, served by the relay on the same port,
+or any external viewer). The server relays a
 downsampled point cloud per captured frame to every connected browser over a
 **WebSocket**; the viewer renders it. Keeping this written down is what lets the
 two repos evolve independently — change the wire format here, bump the version,
@@ -95,7 +96,8 @@ gravity is present).
 
 ## Message: `CPV2` (compact wire format, little-endian)
 
-Selected with `preview_server --wire cpv2` (default is `cpv1`). It carries the
+Selected with `preview_server --wire cpv2` (CLI default is `cpv3`; the Python
+`PreviewServer` constructor keeps `wire="cpv1"` for test compatibility). It carries the
 **same cloud** as `CPV1` — same header, same flag bits, same block order — but
 positions are **uint16-quantised** and the grid is a **valid-mask bitmap**, so a
 full-resolution frame is ~52 % smaller on the wire (19 B/pt → ~9 B/pt). The
@@ -136,7 +138,7 @@ frames carry the quant block (scale = 1) and no position bytes.
 
 ## Message: `CPV3` (browser-GPU unproject, little-endian)
 
-Selected with `preview_server --wire cpv3` (default `cpv1`). The relay ships
+Selected with `preview_server --wire cpv3` (CLI default). The relay ships
 **depth + per-point rgb + a valid-mask bitmap + per-sensor calibration** and the
 **browser unprojects on the GPU** (approach A, `docs/gpu_unproject.md`) — positions
 (~2 B/pt) and UV are derived in-shader from depth + the `sensor_calib` message
@@ -177,22 +179,67 @@ rgb (points) or the texture sampled at the in-shader UV from `sensor_calib.color
 (mesh). Geometry is **lossless** — it reconstructs the exact XYZ CPV1 emits
 (`tests/test_cpv3.py`).
 
-### `sensor_calib` (server → browser JSON, for CPV3)
+## Message: `CPV4` (zero-copy pass-through, little-endian, 4-byte aligned)
 
-Sent to each client on connect and whenever the depth/colour intrinsics arrive or
-change. Everything the GPU needs to unproject:
+Selected with `preview_server --wire cpv4` (Phase 2 default). The relay forwards
+the node's already-compressed **RVL depth** and **cropped bbox JPEG color** (plus
+optional `CTEX`) verbatim without decoding or re-encoding on the live hot path
+(~6.1x less WebSocket and recording bandwidth than `CPV3`, ~0.05 ms/frame relay
+CPU). Every payload section is padded with `0..3` zero bytes to a 4-byte boundary
+(`pad4(n) = (4 - (n & 3)) & 3`) so browser TypedArray views require zero unaligned
+copies. The browser decodes RVL + JPEG off-thread in a Web Worker and uploads
+`R16UI` depth + `RGBA8` color textures directly to its GPU unproject/denoise
+pipeline (reusing `sensor_calib` below).
+
+### Header (28 bytes)
+
+| offset | type | field | meaning |
+|---|---|---|---|
+| `0..4` | `4s` | `magic` | `CPV4` (`0x43505634` big-endian u32) |
+| `4..6` | `u16` | `version` | `4` |
+| `6..8` | `u16` | `flags` | bitmask: `0x01` `FLAG_HAS_RGB` (color payload present); `0x02` `FLAG_HAS_GRAVITY` (12 B `f32` `gx,gy,gz` follows header); `0x04` `FLAG_COLOR_JPEG` (color is cropped bbox JPEG; else raw RGB triples); `0x08` `FLAG_HAS_TEXTURE` (full-res `CTEX` crop follows color); `0x10` `FLAG_IR_GRAY` (color is IR grayscale); `0x20` `FLAG_DEPTH_RVL` (depth is Wilson RVL; else raw `u16` depth) |
+| `8..12` | `u32` | `sensor_id` | source sensor (`0..N-1`) |
+| `12..16` | `u32` | `frame_id` | capture frame index (low 32 bits) |
+| `16..20` | `u32` | `count` | valid non-zero depth count, or `0` when pass-through did not count |
+| `20..22` | `u16` | `grid_w` | depth grid width (e.g. `640`) |
+| `22..24` | `u16` | `grid_h` | depth grid height (e.g. `576`) |
+| `24` | `u8` | `step_u` | horizontal grid step (default `1`) |
+| `25` | `u8` | `step_v` | vertical grid step (default `1`) |
+| `26..28` | `u16` | `reserved` | `0` |
+
+### Following Blocks (all 4-byte aligned)
+
+1. **Optional Gravity** *(12 bytes, only if `FLAG_HAS_GRAVITY`)*: `<3f>` `(gx, gy, gz)` in view space.
+2. **Payload Descriptors** *(16 bytes, always present)*: `<IIHHHH>` `depth_len`, `color_len`, `color_x0`, `color_y0`, `color_bw`, `color_bh`.
+3. **Depth Payload** *(always present)*: `depth_bytes` (`depth_len` bytes) + `pad4(depth_len)` zero bytes.
+   - If `FLAG_DEPTH_RVL`: Andrew Wilson RVL encoding of `grid_w * grid_h` `u16` mm values (`0` = invalid).
+   - Else: raw little-endian `u16` array of `grid_w * grid_h` values.
+4. **Color Payload** *(omitted when `color_len == 0`)*: `color_bytes` (`color_len` bytes) + `pad4(color_len)` zero bytes.
+   - If `FLAG_COLOR_JPEG`: cropped JPEG covering rect `[color_x0 .. color_x0 + color_bw, color_y0 .. color_y0 + color_bh]` in depth pixel coordinates.
+   - Else: `count * 3` raw RGB bytes in valid-pixel raster order.
+5. **Optional `CTEX` Texture** *(only if `FLAG_HAS_TEXTURE`)*: `<HHHHI>` `tex_x0`, `tex_y0`, `tex_w`, `tex_h`, `tex_len`, followed by `tex_jpeg_bytes` (`tex_len` bytes) + `pad4(tex_len)` zero bytes.
+
+### `sensor_calib` (server → browser JSON, for CPV3 / CPV4)
+
+Sent to each client on connect and whenever depth intrinsics (`CCAL`), the
+grid-to-depth extrinsic (`CEXT`), colour calibration (`CCLR`), or `rig_poses`
+arrive, change, or clear. Everything the GPU needs to unproject:
 
 ```json
 {"type":"sensor_calib","sensor":0,
  "depth":{"fx","fy","cx","cy","dist":[8],"w","h"},
+ "extrinsic":{"R":[9],"t":[3]}|null,
  "rig":{"R":[9],"t":[3]}|null,
  "color":{"fx","fy","cx","cy","dist":[8],"w","h","R":[9],"t":[3]}|null}
 ```
 
-`depth` = full-res depth intrinsics + Brown-Conrady distortion (build the ray
-table). `rig` = view→world (also delivered live via `rig_poses`; null = identity).
-`color` = colour intrinsics + DEPTH→COLOR extrinsic for in-shader UV projection
-(null until the node sends colour calib). Unknown to CPV1/CPV2 viewers — ignored.
+`depth` = full-res depth (or colour, in `depth_to_color`) intrinsics + OpenCV-order
+Brown-Conrady distortion `[k1,k2,p1,p2,k3,k4,k5,k6]` (build the ray table).
+`extrinsic` = grid-optical to depth-optical rigid transform from `CEXT` (row-major
+`R`, `t` in metres; `null` = identity, used by `color_to_depth`).
+`rig` = view to world (also delivered live via `rig_poses`; `null` = identity).
+`color` = colour intrinsics + DEPTH to COLOR extrinsic for in-shader UV projection
+(`null` until the node sends colour calib). Unknown to CPV1/CPV2 viewers and ignored.
 
 ## Viewer side (sketch, lives in `crypt`)
 
@@ -245,13 +292,13 @@ change**). Fields:
   (320×288), `WFOV_2X2BINNED` (512×512), `WFOV_UNBINNED` (1024×1024, 15 fps).
   Restarts the sensor.
 - `align` — alignment direction (free, per-frame, no restart):
-  `depth_to_color` (**default**) streams **one point per color pixel** (depth
-  warped into the color grid) → much more color detail / a denser cloud, at more
-  points and some depth holes; `color_to_depth` streams **one point per depth
-  pixel** (color warped into the depth grid) — fewer, cleaner points. Both
-  alignments are registered to the same (depth) frame relay-side via a node-sent
-  grid→depth extrinsic, so switching doesn't tilt/shift the cloud — no viewer
-  impact.
+  `color_to_depth` (**default** on `kinect_node`) streams **one point per depth
+  pixel** (color warped into the depth grid), with fewer, cleaner points;
+  `depth_to_color` streams **one point per color pixel** (depth warped into the
+  color grid), giving denser color detail at more points and some depth holes.
+  Both alignments register to the same depth frame via the node-sent
+  grid-to-depth extrinsic (applied on the relay for `CPV1`/`CPV2`, and sent in
+  `sensor_calib.extrinsic` for `CPV3`).
 - `color_resolution` — `720P`/`1080P`/`1440P`/`1536P`/`2160P`/`3072P` (restart).
   **Where it adds real face-color detail:** only in `depth_to_color` (there the
   point grid **is** the color image, so more resolution = more colored points =
@@ -313,12 +360,15 @@ the additive-extension mechanism for this channel).
 | `{"type":"calib_status","state":"done","tier":…,"sensors":{"<id>":{"rms":<m>,"pairs":<n>}},"unsolved":[…]}` | the solve finished and was applied; per-sensor residuals (mm-scale rms = good wand pass). `unsolved` lists sensors that had tracks but too few matched pairs. |
 | `{"type":"calib_status","state":"failed","reason":…}` / `{"state":"busy"}` / `{"state":"cancelled"}` | nothing usable was collected / a session is already running / a running session was cancelled by `clear_rig_calib` (sent after the clear, so it supersedes any in-flight `collecting`). |
 | `{"type":"skeleton","sensor":<id>,"joints":{"<joint_id>":[x,y,z,conf]}}` | **live 3D pose joints** for one sensor (docs/skeleton_pose.md), sent whenever that node ships pose keypoints (`CPOS`) — up to ~frame rate. COCO-17 joint ids; coordinates in the SAME frame as that sensor's `CPV1` points (view frame, or the shared world frame once a rig calibration is applied), so the viewer can draw them straight onto the cloud. |
+| `{"type":"skeleton","sensor":"fused","joints":{…},"n":<sensors>}` | the **cross-sensor FUSED skeleton** (docs/skeleton_pose.md, `central/skeleton_fusion.py`) — per-joint robust confidence-weighted merge of the fresh per-sensor skeletons, emitted alongside them on every per-sensor update. `n` = cameras that contributed. Multi-sensor fusion only engages once a rig calibration registers the sensors into one frame (single camera passes through regardless); on a multi-camera rig with NO calibration this message is absent — viewers fall back to the per-sensor skeletons. Same `joints` layout as the per-sensor message; world frame. |
 | `{"type":"record_status","state":"recording","id":…,"name":…,"seconds":<s>,"frames":<n>,"bytes":<n>,"dropped":<n>}` | **scene recording is running** — broadcast on `record_start` and ~1 Hz while active (and sent to each client on connect if a take is running), so every viewer's Record button/status stays in sync. `dropped` > 0 means the relay's disk can't keep up (frames were skipped rather than stalling the live stream). |
 | `{"type":"record_status","state":"saved","recording":{…meta…}}` / `{"state":"idle"}` | a take finished and was written (meta = the recordings-index entry, below) / a `record_stop` arrived with nothing running (resets a stale panel). |
 | `{"type":"recordings","items":[{"id","name","created","duration","frames","bytes","sensors":[…],"max_count","dropped","format":"CPR1","version":1}, …]}` | the **saved-takes index**, newest first — sent to each client on connect, after every stop/delete, and on request (`list_recordings`). `max_count` is the densest frame's point count (viewers size playback buffers from it). |
 | `{"type":"cmd_error","cmd":…,"error":"unknown command"}` | the relay received a browser command it doesn't recognise (sent only to that client). The usual cause is a **viewer newer than the relay** — the viewer should tell the operator to update/restart the relay instead of hanging on an optimistic status. |
 | `{"type":"node_status","sensor":<id>,"event":"bg_captured"}` | a **node status event** (the node's `CSTA` message rebroadcast, 2026-07-10). `bg_captured` = that node's background plate finished averaging (or was reloaded from disk after a node restart — plates persist now) and **subtraction is now live** on its stream — the truthful signal the viewer's background status line uses per camera (the old UI could only guess with a timer, which lied whenever the plate ran slower than assumed). The relay caches the last event per sensor and **replays it to each new viewer on connect** (cleared by `clear_bg`), so a reloaded page shows the true state. Old nodes never send it; viewers keep a timer fallback. NB the node can OPT IN to a low `--setup-fps` throttle until subtraction is active (default 0 = no throttle — a default-on 2 fps setup view read as "the Kinects broke" on first deployment). |
 | `{"type":"node_status","sensor":<id>,"event":"restarting"\|"rebooting"}` | **node_admin ack** (2026-07-11): that node received `restart`/`reboot` and is going down now. Broadcast-only — unlike `bg_captured` these are transient and are **never cached/replayed** to new viewers (a cached one would both stomp the replayed bg state and tell a late joiner the node is "restarting" long after it's back). Recovery has no event: the node simply streams again (and re-acks `bg_captured` when its persisted plate reloads). |
+| `{"type":"node_status","sensor":<id>,"event":"connected"\|"disconnected"}` | **node socket lifecycle**: transient broadcast when a sensor connects or disconnects. Never cached over `bg_captured`. |
+| `{"type":"relay_state","wire":"cpv3","sensors":[0,1,2],"settings":{…}}` | **latched relay state**: sent on viewer connect and broadcast when a sensor connects/disconnects or a latched command (`set_ir`, `set_camera`, `set_bg_margin`, `set_denoise`, `set_erode`, `set_texture`) is forwarded. `settings` includes only keys observed from commands so new viewers do not overwrite node defaults. |
 
 ## Scene recording (record the live stream, replay it in the scene)
 
@@ -342,21 +392,69 @@ frame:  f64 t (seconds since recording start) | u32 len | one CPV1 message
 ```
 
 A JSON sidecar `<id>.json` next to the `.cpr` holds the meta (the
-recordings-index entry). Frames are chronological; `t` drives playback pacing.
+recordings-index entry), written atomically on stop. Alongside the base fields,
+it stores `wire_formats` (sorted frame magics seen, such as `["CPV3"]`),
+`calibrations` (per-sensor `sensor_calib` snapshots keyed by sensor ID string),
+and `rig_poses` (start-of-take rig snapshot, or `null`) so `CPV3` takes replay
+standalone after a restart or recalibration. Frames are chronological; `t` drives playback pacing.
 A truncated tail (crash mid-write) is valid — readers stop at the last intact
 frame. Bump the magic (`CPR2`, …) for breaking changes.
 
+### Take container: `CPR2` (seekable GOP container, little-endian)
+
+Uses the same `.cpr` extension; readers dispatch on the leading 4-byte magic
+(`CPR2` vs `CPR1`). Groups bundle-aligned multi-sensor frames into ~1.0 s GOPs
+with optional `zlib` level-1 compression (decoded natively in browsers via
+`DecompressionStream('deflate')`) and a trailing Seek Index so viewers can start
+playback in <150 ms and scrub via HTTP `Range` requests without downloading the
+entire take.
+
+```
+Header (32 B):    <4sHHIIQII>
+                  magic="CPR2", version=2, flags (bit0 = zlib_gops),
+                  gop_ms=1000, n_sensors, calib_off=32, calib_len, reserved=0
+
+Calib JSON (@32): UTF-8 JSON {"calibrations":{...}, "rig_poses":{...},
+                  "sensors":[...], "wire_formats":[...]} + pad4(calib_len)
+
+GOP 0..K-1:       Each GOP starts 4-byte aligned (~1.0 s of bundle-aligned frames).
+                  If gop_flags & 1: zlib-1 compressed GOP body.
+                  Uncompressed GOP body = sequence of 4-byte-aligned records:
+                    <dII> t_s (f64 seconds), payload_len (u32), reserved (u32=0) [16 B]
+                    + payload_bytes (verbatim CPV4/CPV3/CPV2/CPV1 frame) + pad4(payload_len)
+
+Seek Index:       K entries x 24 B:
+                    <dQIHH> t_start_s, byte_offset, byte_len, n_frames, gop_flags
+
+Footer (24 B):    <QII4sI>
+                  index_offset, index_len, num_gops, magic="2RPC", crc32(Seek Index)
+```
+
+The `/recordings/<id>/meta` JSON sidecar mirrors `"format": "CPR2"`,
+`"calib_offset"`, `"calib_len"`, and `"seek_index": [{"t", "offset", "len",
+"frames", "flags"}, ...]` so a browser fetches `/recordings/<id>/meta` and
+immediately issues an HTTP `Range` fetch for GOP 0 over Keep-Alive. Completed
+takes are served with `Cache-Control: public, max-age=31536000, immutable` and
+`ETag` (`304 Not Modified`).
+
 ### HTTP endpoints (same port as the WebSocket)
 
-The relay answers **plain HTTP** on the ws port (it already speaks HTTP for
-the upgrade handshake), CORS-open (`Access-Control-Allow-Origin: *`) so any
-origin — the Vite dev viewer today, the recording-playback web app later —
-can fetch:
+The relay answers **plain HTTP** (or HTTPS with `--tls-cert` and `--tls-key`) on
+the WebSocket port for `GET`, `HEAD`, and `OPTIONS`, with
+`Access-Control-Allow-Origin: *`:
 
-- `GET /recordings` → the saved-takes index as JSON (same items as the
+- `GET /` and `GET /*` -> static viewer files from `--web-dir` (default: `web/`
+  when present; pass `""` to disable). Missing `/favicon.ico` returns `204`.
+  Path traversal and symlink escapes return `403`.
+- `GET /data/*` -> optional offline demo dataset from `--demo-dir` (default:
+  `<web-dir>/data` when present). `.gz` files are served as `application/gzip`
+  without `Content-Encoding: gzip` so the browser decompresses explicitly.
+- `GET /api/health` -> JSON `{"ok": true, "wire": ..., "sensors": [...], "has_demo": bool}`.
+- `GET /recordings` -> the saved-takes index as JSON (same items as the
   `recordings` WS message).
-- `GET /recordings/<id>` → that take's `CPR1` file
-  (`application/octet-stream`).
+- `GET /recordings/<id>/meta` -> the take's JSON sidecar (`404` if missing).
+- `GET /recordings/<id>` -> that take's `CPR1` file (`application/octet-stream`,
+  supports `Range: bytes=start-end` with `206 Partial Content`).
 
 ```js
 // viewer: derive the HTTP base from the ws URL, fetch + play a take

@@ -49,8 +49,8 @@ def _wait_until(pred, timeout=2.0):
 
 
 def test_latest_frame_wins_per_sensor():
-    """While the socket is wedged, newer cloud frames replace unsent ones —
-    per sensor — and only the freshest goes out when the socket drains."""
+    """While the socket is wedged, newer cloud frames replace unsent ones --
+    per sensor -- and only the freshest goes out when the socket drains."""
     conn = FakeConn()
     sender = ClientSender(conn, on_error=lambda c: None)
     try:
@@ -64,10 +64,14 @@ def test_latest_frame_wins_per_sensor():
         sender.put_frame(1, b"s1-f0")
         sender.put_frame(1, b"s1-f1")               # overwrites s1-f0
         conn.unblock.set()
-        assert _wait_until(lambda: len(conn.sent) >= 3)
-        # The wedged first frame, then exactly ONE (the newest) per sensor.
+        want_len = len(b"s0-f0") + len(b"s0-f5") + len(b"s1-f1")
+        assert _wait_until(lambda: sum(len(x) for x in conn.sent) >= want_len)
+        # First frame went before wedge; remaining two frames are coalesced
+        # into one sendall batch containing only the newest per sensor.
         assert conn.sent[0] == b"s0-f0", conn.sent
-        assert set(conn.sent[1:]) == {b"s0-f5", b"s1-f1"}, conn.sent
+        rest = b"".join(conn.sent[1:])
+        assert rest == b"s0-f5s1-f1", (rest, conn.sent)
+        assert len(conn.sent) == 2, "expected coalesced sendall, got %r" % (conn.sent,)
         assert sender.dropped == 5, sender.dropped   # s0-f1..f4 + s1-f0 skipped
         print("latest frame wins per sensor: OK")
     finally:
@@ -84,9 +88,49 @@ def test_text_is_ordered_and_lossless():
         for i in range(1, 20):
             sender.put_text(b"t%d" % i)
         conn.unblock.set()
-        assert _wait_until(lambda: len(conn.sent) == 20)
-        assert conn.sent == [b"t%d" % i for i in range(20)], conn.sent
+        expected = b"".join(b"t%d" % i for i in range(20))
+        assert _wait_until(lambda: sum(len(x) for x in conn.sent) >= len(expected))
+        assert b"".join(conn.sent) == expected, conn.sent
         print("text ordered + lossless: OK")
+    finally:
+        sender.close()
+
+
+def test_put_frames_coalesces_into_single_sendall():
+    """A multi-sensor bundle handed to put_frames goes out as one sendall."""
+    conn = FakeConn()
+    sender = ClientSender(conn, on_error=lambda c: None)
+    try:
+        sender.put_frames([(0, b"AAA"), (1, b"BBB"), (2, b"CCC")])
+        assert _wait_until(lambda: sum(len(x) for x in conn.sent) >= 9)
+        assert conn.sent == [b"AAABBBCCC"], conn.sent
+        print("put_frames single sendall coalescing: OK")
+    finally:
+        sender.close()
+
+
+def test_put_frames_replaces_bundle_atomically_no_tearing():
+    """When sendall is wedged, a newer incomplete put_frames bundle MUST
+    atomically replace the whole pending bundle instead of splicing a stale
+    sensor from the older bundle into the newer one."""
+    conn = FakeConn()
+    sender = ClientSender(conn, on_error=lambda c: None)
+    try:
+        conn.unblock.clear()
+        sender.put_frames([(0, b"c0-0"), (1, b"c1-0"), (2, b"c2-0")])
+        assert conn._first_send_seen.wait(2.0)
+        # Bundle 1 (all 3 sensors) arrives while sendall is wedged on bundle 0.
+        sender.put_frames([(0, b"c0-1"), (1, b"c1-1"), (2, b"c2-1")])
+        # Bundle 2 (only sensors 0 & 1) arrives before sendall unblocks ->
+        # must replace bundle 1 atomically; stale c2-1 MUST NOT leak into it!
+        sender.put_frames([(0, b"c0-2"), (1, b"c1-2")])
+        conn.unblock.set()
+        assert _wait_until(lambda: len(conn.sent) >= 2)
+        assert conn.sent[0] == b"c0-0c1-0c2-0", conn.sent
+        assert conn.sent[1] == b"c0-2c1-2", conn.sent
+        assert b"c2-1" not in b"".join(conn.sent), conn.sent
+        assert sender.dropped == 3, sender.dropped
+        print("put_frames atomic bundle replacement (no tearing): OK")
     finally:
         sender.close()
 
@@ -133,6 +177,8 @@ def test_dead_socket_reports_and_stops():
 if __name__ == "__main__":
     test_latest_frame_wins_per_sensor()
     test_text_is_ordered_and_lossless()
+    test_put_frames_coalesces_into_single_sendall()
+    test_put_frames_replaces_bundle_atomically_no_tearing()
     test_producer_never_blocks_on_wedged_client()
     test_dead_socket_reports_and_stops()
     print("all sender tests passed")

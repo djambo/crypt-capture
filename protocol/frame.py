@@ -25,6 +25,15 @@ Payload: depth_bytes ++ color_bytes
 
 import socket
 import struct
+import sys
+
+try:
+    import fcntl as _fcntl
+    import termios as _termios
+    _FIONREAD = _termios.FIONREAD if sys.platform.startswith("linux") else None
+except Exception:
+    _fcntl = None
+    _FIONREAD = None
 
 MAGIC = b"CVF1"
 _HEADER = struct.Struct("<4sBBHQQHHII")
@@ -283,21 +292,33 @@ _FIXED_MESSAGE_SIZE = {
 }
 
 
+def _sock_readable_bytes(sock):
+    """Return the byte count currently queued in `sock`'s kernel receive
+    buffer via Linux ioctl(FIONREAD) with zero payload copies, or None when
+    unavailable (non-Linux, mock sockets without a real fd, etc.)."""
+    if _fcntl is None or _FIONREAD is None:
+        return None
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return None
+        buf = bytearray(4)
+        _fcntl.ioctl(fd, _FIONREAD, buf)
+        avail = struct.unpack("=i", buf)[0]
+        return avail if avail >= 0 else None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
 def message_buffered(sock):
     """True iff a COMPLETE node->central message is already in `sock`'s local
     receive buffer — i.e. read_message() is guaranteed not to block. Peek-only
-    (MSG_PEEK consumes nothing). The caller must know at least one byte is
-    readable (e.g. via select) — on an idle blocking socket the peek itself
-    would block.
+    (consumes nothing). The caller must know at least one byte is readable
+    (e.g. via select) — on an idle blocking socket the header peek would block.
 
-    This is what the relay's drop-stale ingest gates on. Its original check
-    was select() alone — "any pending BYTES" — so a single early byte of a
-    PARTIALLY-arrived next frame made it discard the complete frame in hand
-    and then block inside read_message until the rest trickled in. Under
-    ordinary arrival jitter that threw away ~15-20%% of frames with the
-    reader mostly idle (measured: 3 subtracted-subject sensors stuck at
-    ~22-27 fps in with per-frame work of ~6 ms). Only a FULLY-buffered newer
-    message justifies skipping the one already read."""
+    Uses a 36-byte MSG_PEEK to parse the message header + Linux ioctl(FIONREAD)
+    to check whether all `need` bytes are queued without copying the payload
+    twice (falls back to full-length MSG_PEEK on non-Linux or mock sockets)."""
     try:
         head = sock.recv(_HEADER.size, socket.MSG_PEEK)
     except OSError:
@@ -328,6 +349,9 @@ def message_buffered(sock):
             return True
     if need <= len(head):
         return True
+    avail = _sock_readable_bytes(sock)
+    if avail is not None:
+        return avail >= need
     try:
         return len(sock.recv(need, socket.MSG_PEEK)) >= need
     except OSError:

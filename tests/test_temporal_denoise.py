@@ -182,6 +182,31 @@ def test_sensors_are_independent():
     print("ok: per-sensor filter state is independent")
 
 
+def test_c_and_numpy_parity_and_reusable_out_buffer():
+    """C fast-path and NumPy fallback must preserve exact valid/invalid masks
+    and agree within 1 mm across random depth sequences; optional `out=` writes
+    in-place cleanly."""
+    rng = np.random.RandomState(7)
+    w, h = 64, 48
+    f_c = TemporalDepthFilter(use_c=True)
+    f_np = TemporalDepthFilter(use_c=False)
+    out_buf = np.empty((h, w), dtype=np.uint16)
+    for i in range(25):
+        raw = np.zeros((h, w), dtype=np.uint16)
+        mask = rng.rand(24, 20) > 0.3
+        raw[10:34, 20:40] = np.where(
+            mask, rng.randint(800, 2800, (24, 20)), 0).astype(np.uint16)
+        t = i / 30.0
+        oc = f_c.filter(0, raw, w, h, now=t, out=out_buf)
+        assert oc is out_buf
+        on = f_np.filter(0, raw, w, h, now=t)
+        assert np.array_equal(oc != 0, raw != 0)
+        assert np.array_equal(oc != 0, on != 0)
+        max_diff = int(np.abs(oc.astype(np.int32) - on.astype(np.int32)).max())
+        assert max_diff <= 1, (i, max_diff)
+    print("ok: C (%s) vs NumPy parity <= 1 mm + reusable out buffer" % f_c.backend)
+
+
 if __name__ == "__main__":
     test_reduces_noise_on_static_signal()
     test_tracks_a_real_step_without_excessive_lag()
@@ -190,4 +215,5 @@ if __name__ == "__main__":
     test_short_dropout_does_not_reset_state()
     test_shape_change_resets_cleanly()
     test_sensors_are_independent()
+    test_c_and_numpy_parity_and_reusable_out_buffer()
     print("all temporal denoise tests passed")

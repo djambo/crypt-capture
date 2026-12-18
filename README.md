@@ -1,27 +1,24 @@
 # crypt-capture
 
-Distributed multi-Kinect volumetric capture → web library pipeline.
+Distributed multi-Kinect volumetric capture, live relay, and WebGL2/WebXR studio.
 
-Capture short volumetric clips of a single performer with **4 Azure Kinect DK**
-sensors (one per edge node), clean them, fuse them into a solid surface, and
-serve them from a web app that plays and creatively renders the library.
-
-This repo is the **capture + processing + delivery** system. The real-time
-*creative renderer* lives alongside in the `crypt` three.js project.
+Capture live and recorded volumetric video of a performer with up to **4 Azure
+Kinect DK** sensors (one per edge node), stream depth + RGB over Ethernet to
+the central relay, and render live + prerecorded takes side by side in the
+built-in WebGL2 HDR + WebXR viewer (`web/`).
 
 ---
 
 ## Architecture
 
 ```
-[4 Azure Kinect DK]  ── HW-synced via 3.5mm daisy-chain (frame-accurate) ──┐
-   │ each USB3 → its own edge node                                          │
-[Node ×4]  capture → AI matte (RVM/BGMv2) → RVL depth + NVENC color → stream┘
-   │                                  (only the masked human is sent)
-   │  TCP, one synced Frame per capture, grouped by frame_id
-[Central]  receive → record take → (offline) calibrate → TSDF fuse → mesh seq
-   │
-[Web app]  browse / preview the library  +  creative render (particles, FX)
+[Azure Kinect DK ×N] ── HW-synced via 3.5mm daisy-chain (frame-accurate) ──┐
+   │ each USB3 -> its own edge node (Jetson Orin / Nano / x86)             │
+[Node ×N]  capture -> background plate / denoise -> RVL depth + RGB/CTEX ──┘
+   │  TCP (FRM1 / CCAL / CEXT / CCLR / CIMU / CPOS / CTEX / CSTA + CTL1)
+[Central]  central/preview_server.py (modular relay + HTTP + CPR1 recorder)
+   │  same HTTP/WS/TLS port: CPV1/2/3 binary clouds + JSON control + /web
+[Web app]  web/ zero-build WebGL2 HDR + WebXR studio (live + replay + demo)
 ```
 
 **Why one sensor per node:** 4 Kinects on a single PC saturate USB3 controllers
@@ -70,22 +67,27 @@ with the same `frame_id` are simultaneous.
 
 | Piece | State |
 |---|---|
-| RVL depth codec (`protocol/rvl.py`) | ✅ implemented + tested (lossless, ~14×) |
-| Wire protocol (`protocol/frame.py`) | ✅ |
-| Simulated node (`node/sim_node.py`) | ✅ (no hardware needed) |
-| Central recorder (`central/recorder.py`) | ✅ records synced takes |
-| End-to-end spine (`scripts/run_demo.py`) | ✅ tested, 4 sensors → take |
-| Real Kinect node (pyk4a + matting + NVENC) | ⬜ next (needs hardware) |
-| Calibration + TSDF fusion (offline) | ⬜ |
-| Mesh-sequence export (glTF/meshopt) | ⬜ |
-| Web preview + creative renderer | ⬜ (reuse `crypt`) |
+| RVL depth codec (`protocol/rvl.py`) | Implemented + tested (vectorized NumPy + pure-Python fallback) |
+| Wire protocol (`protocol/frame.py`, `protocol/control.py`) | Implemented + tested (Python 3.6-safe for Jetson Nano) |
+| Real Kinect node (`node/kinect_node.py`) | Live-validated on Jetson Nano & Orin (30 fps Orin) |
+| Simulated node (`node/sim_node.py`) | Synthetic + multi-cam `K4AS` replay (`--k4as`, `--with-floor`, `CTEX`, `IR`, `CPOS`) |
+| Central live relay (`central/preview_server.py` + `geometry.py`, `wire_preview.py`, `transport.py`, `calib_session.py`, `skeleton_fusion.py`, `recording.py`) | Modular relay, `CPV1`/`CPV2`/`CPV3` (default `cpv3`), `CPR1` recording with calibration sidecars, HTTP + static serving |
+| WebGL2 HDR + WebXR Studio (`web/`) | Built-in zero-build viewer: 5 render modes, seam fusion, GPU particles, WebXR stereo + room align, live + take overlay, offline `K4AS` demo |
+| Offline TSDF fusion & glTF/meshopt export | Planned |
 
-The **hardware-independent half of Phase 1 is done and tested** — the real node
-drops into the same protocol when sensors are ready.
+## Run live studio (no hardware)
 
----
+Start the central relay + 3 simulated `K4AS` Azure Kinect cameras (requires
+`web/data/calibration.json` and `web/data/walk_nfov_unbinned.k4as.gz`):
 
-## Run the spine (no hardware)
+```bash
+python3 scripts/run_k4as_live.py --ws-port 8795 --wire cpv3 --sensors 3 --fps 15 --skeleton --no-discovery
+```
+
+Open `http://localhost:8795/` in a WebGL2 browser (append `?source=demo` for
+offline playback without live sensors).
+
+## Run the capture spine (no hardware)
 
 ```bash
 python3 scripts/run_demo.py --sensors 4 --frames 15
@@ -93,6 +95,16 @@ python3 scripts/run_demo.py --sensors 4 --frames 15
 
 Spins up the recorder + 4 simulated nodes on loopback, records a synchronized
 take to `takes/demo/`, and verifies depth decodes losslessly.
+
+## Tests
+
+```bash
+# Python backend & protocol tests
+for t in tests/test_*.py; do python3 -m "${t%.py}"; done
+
+# Browser JS protocol, shader/WebGL2, engine, and UI static tests (Node 22+)
+for t in tests_js/test_*.mjs; do node "$t"; done
+```
 
 Standalone:
 ```bash

@@ -50,13 +50,33 @@ the Jetson first (with the Kinect's barrel-jack power on), then connect/enumerat
 the camera — see §9 "Kinect won't enumerate on a cold boot". (No software reset
 substitutes for this on the Jetson.)
 
-## 5. Python
+## 5. Python, JPEG codec, C fast-path, and LAN clock sync (`chrony`)
 ```bash
-sudo apt-get install -y python3-pip
+# python3-pil (Pillow) enables bbox-cropped JPEG foreground colour on the wire
+# (~7x smaller than raw RGB triples; without cv2 or Pillow the node falls back
+# to raw RGB and saturates WiFi). gcc lets protocol/rvl.py auto-build the
+# optional C fast-path (~5-10x faster mask/RVL and threaded zero-IPC workers).
+sudo apt-get install -y python3-pip python3-pil gcc
 pip3 install --user numpy pyk4a
 ```
+If you prefer pip over apt for Pillow (or run inside a venv): `pip3 install --user Pillow`.
 If pyk4a can't find the lib, point it at it:
 `export K4A_DLL_DIR=/usr/lib/aarch64-linux-gnu` (or pass `module_path` in code).
+
+### Multi-camera clock sync (`chrony`)
+`kinect_node` anchors the Azure Kinect's hardware `depth_timestamp_usec`
+(subtracting `--sub-delay-us` on 3.5 mm sync-cable subordinates) onto the node's
+wall clock to produce cross-node `timestamp_ns` and deterministic `frame_id`
+values. Keeping all Jetsons and the central host within <1 ms via `chrony`
+prevents multi-camera phase drift across restarts or dropped frames:
+```bash
+sudo apt-get install -y chrony
+sudo systemctl enable --now chrony
+# Optional (isolated LAN without internet): on the central machine allow the
+# LAN subnet in /etc/chrony/chrony.conf (`allow 192.168.0.0/16` + `local stratum 10`),
+# and on each Jetson add:  server <CENTRAL_IP> iburst minpoll 2 maxpoll 4
+chronyc tracking      # verify System time offset is < 1 ms
+```
 
 ## 6. Get the code on the Nano
 ```bash
@@ -251,4 +271,5 @@ service.
   Orin NX / x86 node).
 - **Multi-sensor:** wire the 3.5mm sync cables, run one node `--sync master` and
   the rest `--sync sub --sub-delay-us <160*index>`, start subs before master.
-  Frame-id alignment across nodes (from device timestamps) is a Phase-2 item.
+  Install `chrony` (section 5) so `CaptureClock`'s hardware-anchored
+  `timestamp_ns` and deterministic `frame_id` stay aligned across nodes.
