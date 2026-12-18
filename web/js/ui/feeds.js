@@ -15,7 +15,7 @@ function chooseDesktopCols(count) {
   return 3;
 }
 
-export function createFeedsTray({ onClose, onChannelChange } = {}) {
+export function createFeedsTray({ onClose, onChannelChange, onColorControlsChange } = {}) {
   const $ = (id) => document.getElementById(id);
 
   const tray = $('feedsTray');
@@ -24,6 +24,166 @@ export function createFeedsTray({ onClose, onChannelChange } = {}) {
   const emptyEl = $('feedsEmpty');
   const btnClose = $('btnCloseFeeds');
   const channelButtons = Array.from(tray.querySelectorAll('[data-channel]'));
+
+  const expSection = $('feedsExposureSection');
+  const btnExpToggle = $('btnFeedExpToggle');
+  const expMetaEl = $('feedsExpMeta');
+  const expBody = $('feedsExpBody');
+  const btnExpAuto = $('btnFeedExpAuto');
+  const btnExpManual = $('btnFeedExpManual');
+  const btnBacklight = $('btnFeedBacklight');
+  const sliderExposure = $('sliderFeedExposure');
+  const valExposure = $('valFeedExposure');
+  const sliderGain = $('sliderFeedGain');
+  const valGain = $('valFeedGain');
+  const sliderBrightness = $('sliderFeedBrightness');
+  const valBrightness = $('valFeedBrightness');
+
+  const expState = {
+    auto: true,
+    exposureMs: 30,
+    gain: 128,
+    brightness: 128,
+    backlight: false,
+    expanded: true,
+  };
+
+  function syncExposureUi() {
+    if (!expSection) return;
+    if (btnExpToggle) btnExpToggle.setAttribute('aria-expanded', String(expState.expanded));
+    if (expBody) expBody.hidden = !expState.expanded;
+    if (btnExpAuto) btnExpAuto.setAttribute('aria-pressed', String(expState.auto));
+    if (btnExpManual) btnExpManual.setAttribute('aria-pressed', String(!expState.auto));
+    if (btnBacklight) btnBacklight.setAttribute('aria-pressed', String(expState.backlight));
+    if (sliderExposure) sliderExposure.value = String(expState.exposureMs);
+    if (valExposure) valExposure.textContent = `${expState.exposureMs} ms`;
+    if (sliderGain) sliderGain.value = String(expState.gain);
+    if (valGain) valGain.textContent = String(expState.gain);
+    if (sliderBrightness) sliderBrightness.value = String(expState.brightness);
+    if (valBrightness) valBrightness.textContent = String(expState.brightness);
+    if (expMetaEl) {
+      expMetaEl.textContent = expState.auto
+        ? (expState.backlight ? 'Auto · BL' : 'Auto')
+        : `${expState.exposureMs} ms · G${expState.gain}`;
+    }
+  }
+
+  function emitColorControls(payload, opts) {
+    if (typeof onColorControlsChange === 'function') {
+      onColorControlsChange(payload, opts);
+    }
+  }
+
+  if (btnExpToggle) {
+    btnExpToggle.addEventListener('click', () => {
+      expState.expanded = !expState.expanded;
+      syncExposureUi();
+    });
+  }
+  if (btnExpAuto) {
+    btnExpAuto.addEventListener('click', () => {
+      expState.auto = true;
+      syncExposureUi();
+      emitColorControls(
+        {
+          auto_exposure: true,
+          brightness: expState.brightness,
+          backlight_compensation: expState.backlight,
+        },
+        { immediate: true }
+      );
+    });
+  }
+  if (btnExpManual) {
+    btnExpManual.addEventListener('click', () => {
+      expState.auto = false;
+      syncExposureUi();
+      emitColorControls(
+        {
+          auto_exposure: false,
+          exposure_us: expState.exposureMs * 1000,
+          gain: expState.gain,
+          brightness: expState.brightness,
+          backlight_compensation: expState.backlight,
+        },
+        { immediate: true }
+      );
+    });
+  }
+  if (btnBacklight) {
+    btnBacklight.addEventListener('click', () => {
+      expState.backlight = !expState.backlight;
+      syncExposureUi();
+      emitColorControls(
+        { backlight_compensation: expState.backlight },
+        { immediate: true }
+      );
+    });
+  }
+  if (sliderExposure) {
+    sliderExposure.addEventListener('input', () => {
+      expState.exposureMs = Math.max(5, Math.min(100, Math.round(Number(sliderExposure.value) || 30)));
+      expState.auto = false;
+      syncExposureUi();
+      emitColorControls(
+        {
+          auto_exposure: false,
+          exposure_us: expState.exposureMs * 1000,
+          gain: expState.gain,
+        },
+        { immediate: false }
+      );
+    });
+  }
+  if (sliderGain) {
+    sliderGain.addEventListener('input', () => {
+      expState.gain = Math.max(0, Math.min(255, Math.round(Number(sliderGain.value) || 0)));
+      expState.auto = false;
+      syncExposureUi();
+      emitColorControls(
+        {
+          auto_exposure: false,
+          exposure_us: expState.exposureMs * 1000,
+          gain: expState.gain,
+        },
+        { immediate: false }
+      );
+    });
+  }
+  if (sliderBrightness) {
+    sliderBrightness.addEventListener('input', () => {
+      expState.brightness = Math.max(0, Math.min(255, Math.round(Number(sliderBrightness.value) || 0)));
+      syncExposureUi();
+      emitColorControls(
+        { brightness: expState.brightness },
+        { immediate: false }
+      );
+    });
+  }
+  syncExposureUi();
+
+  function setExposureVisible(visible) {
+    if (!expSection) return;
+    expSection.hidden = !visible;
+  }
+
+  function setColorControls(cc) {
+    if (!cc || typeof cc !== 'object') return;
+    if (typeof cc.auto_exposure === 'boolean') expState.auto = cc.auto_exposure;
+    if (Number.isFinite(cc.exposure_us)) {
+      expState.exposureMs = Math.max(5, Math.min(100, Math.round(cc.exposure_us / 1000)));
+    }
+    if (Number.isFinite(cc.gain)) {
+      expState.gain = Math.max(0, Math.min(255, Math.round(cc.gain)));
+    }
+    if (Number.isFinite(cc.brightness)) {
+      expState.brightness = Math.max(0, Math.min(255, Math.round(cc.brightness)));
+    }
+    if (typeof cc.backlight_compensation === 'boolean') {
+      expState.backlight = cc.backlight_compensation;
+    }
+    syncExposureUi();
+  }
 
   const tiles = new Map(); // sensorId -> { tile, labelEl, countEl, canvas, lastKey }
   let sensors = [];
@@ -316,6 +476,8 @@ export function createFeedsTray({ onClose, onChannelChange } = {}) {
     setChannel,
     getChannel,
     setSensors,
+    setExposureVisible,
+    setColorControls,
     invalidate,
     renderIfNeeded,
   };

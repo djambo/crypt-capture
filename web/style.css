@@ -777,6 +777,56 @@ body.is-drawer-open .feeds-tray {
   opacity: 0.42;
 }
 
+.feeds-exposure {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.feeds-exposure__toggle {
+  padding: 5px 8px;
+  font-size: 11px;
+}
+
+.feeds-exposure__body {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.feeds-exposure__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.feeds-exposure__bl {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.feeds-exposure__sliders {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.feeds-exposure__sliders .slider-head {
+  font-size: 11px;
+}
+
 .feed-tile__meta {
   display: flex;
   align-items: center;

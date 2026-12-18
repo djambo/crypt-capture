@@ -1179,6 +1179,12 @@ def run(host, port, sensor_id, frames, fps, width=DEFAULT_W, height=DEFAULT_H,
                         pass
             print("sensor %d: IR colour -> %s (gamma %.2f)"
                   % (sensor_id, ir_state["on"], ir_state["gamma"]))
+        elif c == "set_color_controls":
+            target = cmd.get("sensor")
+            if target is not None and int(target) != sensor_id:
+                return
+            print("sensor %d: set_color_controls %s (no-op in sim)"
+                  % (sensor_id, {k: v for k, v in cmd.items() if k != "cmd"}))
         elif c == "capture_bg":
             with cfg_lock:
                 state["bg_active"] = True

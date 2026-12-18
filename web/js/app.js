@@ -411,6 +411,7 @@ const hud = createHud({
 const feeds = createFeedsTray({
   onClose: () => setFeedsOpen(false, { restoreFocus: true }),
   onChannelChange: () => renderFeeds(true),
+  onColorControlsChange: (payload, opts) => handleColorControlsChange(payload, opts),
 });
 
 const transport = createTransport({
@@ -1293,6 +1294,7 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
     syncTransport();
     updateDemoLutReproj();
     updateDemoAccuracy({ force: true });
+    feeds.setExposureVisible(false);
     feeds.invalidate();
     renderFeeds(true);
     if (showOverlay) {
@@ -1337,6 +1339,7 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
   syncCameraPresets();
   syncHudMeta();
   syncTransport();
+  feeds.setExposureVisible(true);
   feeds.invalidate();
 
   if (connect && relay.getState() === 'disconnected') {
@@ -1451,6 +1454,33 @@ function handleUserIrGamma(gamma) {
   storageSet(STORAGE_IR_GAMMA, String(irGamma));
   if (state.irMode && relay.getState() === 'connected') {
     relay.setIr(true, irGamma);
+  }
+}
+
+let colorControlsTimer = null;
+let pendingColorControls = null;
+
+function flushColorControls() {
+  if (colorControlsTimer !== null) {
+    window.clearTimeout(colorControlsTimer);
+    colorControlsTimer = null;
+  }
+  const payload = pendingColorControls;
+  pendingColorControls = null;
+  if (payload && relay.getState() === 'connected') {
+    relay.setColorControls(payload);
+  }
+}
+
+function handleColorControlsChange(payload, { immediate = false } = {}) {
+  if (!payload || typeof payload !== 'object') return;
+  pendingColorControls = { ...(pendingColorControls || {}), ...payload };
+  if (immediate) {
+    flushColorControls();
+    return;
+  }
+  if (colorControlsTimer === null) {
+    colorControlsTimer = window.setTimeout(flushColorControls, 90);
   }
 }
 
@@ -2360,6 +2390,10 @@ function handleRelayStateMsg(msg) {
     if (nextIr && lastRelayTextureEnabled === true) {
       syncTexture({ force: true });
     }
+  }
+
+  if (settings.color_controls && typeof settings.color_controls === 'object') {
+    feeds.setColorControls(settings.color_controls);
   }
 
   drawer.setLiveSettings({ ...liveSettings, irGamma, irMode: state.irMode });

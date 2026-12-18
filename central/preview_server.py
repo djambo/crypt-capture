@@ -98,8 +98,8 @@ from protocol.frame import message_buffered, read_message
 # node_admin carries a `sensor` field and non-matching nodes ignore it.
 _FORWARDED_COMMANDS = (
     "capture_bg", "clear_bg", "set_bg_margin",
-    "set_denoise", "set_erode", "set_camera", "set_imu",
-    "set_texture", "set_ir", "node_admin",
+    "set_denoise", "set_erode", "set_camera", "set_color_controls",
+    "set_imu", "set_texture", "set_ir", "node_admin",
 )
 # Browser -> relay commands handled here (never forwarded to nodes).
 _RELAY_COMMANDS = (
@@ -456,6 +456,45 @@ class PreviewServer:
                         px = None
                     if px is not None and s.get("erode_px") != px:
                         s["erode_px"] = px
+                        changed = True
+            elif name == "set_color_controls":
+                if cmd.get("sensor") is None:
+                    prev = s.get("color_controls")
+                    cur = dict(prev) if isinstance(prev, dict) else {}
+                    if "powerline" in cmd and cmd["powerline"] is not None:
+                        try:
+                            pl = int(cmd["powerline"])
+                            if pl in (50, 60):
+                                cur["powerline"] = pl
+                        except (TypeError, ValueError):
+                            pass
+                    if "auto_exposure" in cmd and cmd["auto_exposure"] is not None:
+                        cur["auto_exposure"] = bool(cmd["auto_exposure"])
+                    if "exposure_us" in cmd and cmd["exposure_us"] is not None:
+                        try:
+                            cur["exposure_us"] = max(
+                                500, min(200000, int(cmd["exposure_us"])))
+                            if "auto_exposure" not in cmd:
+                                cur["auto_exposure"] = False
+                        except (TypeError, ValueError):
+                            pass
+                    if "gain" in cmd and cmd["gain"] is not None:
+                        try:
+                            cur["gain"] = max(0, min(255, int(cmd["gain"])))
+                        except (TypeError, ValueError):
+                            pass
+                    if "brightness" in cmd and cmd["brightness"] is not None:
+                        try:
+                            cur["brightness"] = max(
+                                0, min(255, int(cmd["brightness"])))
+                        except (TypeError, ValueError):
+                            pass
+                    if ("backlight_compensation" in cmd
+                            and cmd["backlight_compensation"] is not None):
+                        cur["backlight_compensation"] = bool(
+                            cmd["backlight_compensation"])
+                    if cur and cur != prev:
+                        s["color_controls"] = cur
                         changed = True
             elif name == "set_texture":
                 prev = s.get("texture")
@@ -1051,6 +1090,15 @@ class PreviewServer:
         with self._lock:
             self._nodes.append(conn)
             self._node_sensors[conn] = set()
+            latched_cc = copy.deepcopy(
+                self._latched_settings.get("color_controls"))
+        if isinstance(latched_cc, dict) and latched_cc:
+            try:
+                replay_cmd = dict(latched_cc)
+                replay_cmd["cmd"] = "set_color_controls"
+                conn.sendall(control.encode(replay_cmd))
+            except OSError:
+                pass
         seen_sids = set()
         win = dict(_WIN_ZERO, t=time.time())
         pool = self._pool

@@ -858,6 +858,37 @@ export class RelayClient {
     return this.send(cmd, opts);
   }
 
+  setColorControls(ctrlOpts = {}, opts) {
+    const cmd = { cmd: 'set_color_controls' };
+    if (ctrlOpts) {
+      if (ctrlOpts.sensor !== undefined && ctrlOpts.sensor !== null) {
+        cmd.sensor = ctrlOpts.sensor;
+      }
+      const autoExp = ctrlOpts.auto_exposure ?? ctrlOpts.autoExposure;
+      if (autoExp !== undefined && autoExp !== null) {
+        cmd.auto_exposure = Boolean(autoExp);
+      }
+      const expUs = ctrlOpts.exposure_us ?? ctrlOpts.exposureUs;
+      if (expUs !== undefined && expUs !== null) {
+        cmd.exposure_us = Math.round(Number(expUs));
+      }
+      if (ctrlOpts.gain !== undefined && ctrlOpts.gain !== null) {
+        cmd.gain = Math.round(Number(ctrlOpts.gain));
+      }
+      if (ctrlOpts.brightness !== undefined && ctrlOpts.brightness !== null) {
+        cmd.brightness = Math.round(Number(ctrlOpts.brightness));
+      }
+      const bl = ctrlOpts.backlight_compensation ?? ctrlOpts.backlightCompensation;
+      if (bl !== undefined && bl !== null) {
+        cmd.backlight_compensation = Boolean(bl);
+      }
+      if (ctrlOpts.powerline !== undefined && ctrlOpts.powerline !== null) {
+        cmd.powerline = Math.round(Number(ctrlOpts.powerline));
+      }
+    }
+    return this.send(cmd, opts);
+  }
+
   setImu(enabled, opts) {
     return this.send({ cmd: 'set_imu', enabled: Boolean(enabled) }, opts);
   }

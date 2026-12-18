@@ -100,6 +100,50 @@
     <p id="feedsNote" class="feeds-note" hidden></p>
     <p id="feedsEmpty" class="hint-text" hidden>No active sensors.</p>
     <div id="feedsGrid" class="feeds-grid" data-cols="3"></div>
+    <section id="feedsExposureSection" class="feeds-exposure" hidden>
+      <button type="button" id="btnFeedExpToggle" class="disclosure-btn feeds-exposure__toggle" aria-expanded="true" aria-controls="feedsExpBody">
+        <span class="disclosure-btn__title">Camera Exposure</span>
+        <span id="feedsExpMeta" class="disclosure-btn__meta">Auto</span>
+        <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <polyline points="4 6 8 10 12 6"></polyline>
+        </svg>
+      </button>
+      <div id="feedsExpBody" class="feeds-exposure__body">
+        <div class="feeds-exposure__row">
+          <div class="seg-strip" role="group" aria-label="Exposure mode">
+            <button type="button" id="btnFeedExpAuto" class="seg-btn" data-exp-mode="auto" aria-pressed="true">Auto</button>
+            <button type="button" id="btnFeedExpManual" class="seg-btn" data-exp-mode="manual" aria-pressed="false">Manual</button>
+          </div>
+          <button type="button" id="btnFeedBacklight" class="opt-btn toggle-btn feeds-exposure__bl" aria-pressed="false" title="Boost dark shadows when a bright lamp is in frame">
+            <span class="toggle-pip" aria-hidden="true"></span>
+            <span>Backlight</span>
+          </button>
+        </div>
+        <div class="feeds-exposure__sliders">
+          <div class="slider-field" title="Manual shutter time in milliseconds. Values above 33 ms reduce capture below 30 fps.">
+            <div class="slider-head">
+              <label for="sliderFeedExposure" class="slider-label">Shutter</label>
+              <span id="valFeedExposure" class="slider-val">30 ms</span>
+            </div>
+            <input type="range" id="sliderFeedExposure" class="range-input" min="5" max="100" step="5" value="30">
+          </div>
+          <div class="slider-field" title="Hardware sensor gain (manual mode). Raise to brighten a dark room while keeping 30 fps.">
+            <div class="slider-head">
+              <label for="sliderFeedGain" class="slider-label">Gain</label>
+              <span id="valFeedGain" class="slider-val">128</span>
+            </div>
+            <input type="range" id="sliderFeedGain" class="range-input" min="0" max="255" step="1" value="128">
+          </div>
+          <div class="slider-field" title="Color camera brightness offset (0 to 255, default 128).">
+            <div class="slider-head">
+              <label for="sliderFeedBrightness" class="slider-label">Brightness</label>
+              <span id="valFeedBrightness" class="slider-val">128</span>
+            </div>
+            <input type="range" id="sliderFeedBrightness" class="range-input" min="0" max="255" step="1" value="128">
+          </div>
+        </div>
+      </div>
+    </section>
   </aside>
 
   <aside id="controlsDrawer" class="controls-drawer" aria-labelledby="controlsDrawerTitle" hidden>

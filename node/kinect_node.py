@@ -867,20 +867,22 @@ def _process_frame(depth, csrc, plate, margin, denoise, stride, ir_src=None,
             color_jpeg)
 
 
-def _apply_color_controls(k4a, exposure, powerline, sensor_id):
-    """Best-effort colour-camera controls, applied after every k4a.start().
+def _apply_color_controls(k4a, exposure, powerline, sensor_id,
+                          gain=None, brightness=None,
+                          backlight_compensation=None, auto_exposure=None):
+    """Best-effort colour-camera controls, applied after every k4a.start() and
+    live on `set_color_controls` commands (no camera restart required).
 
-    `exposure`: None = leave the SDK's auto-exposure alone; an int = manual
-    exposure in µs. THE 30 FPS TRAP this exists for: auto-exposure in a dim
-    view picks the next flicker-safe exposure step ABOVE 33.3 ms (40 ms at
-    50 Hz mains → the colour camera runs 25 fps), and with
-    synchronized_images_only the WHOLE capture drops with it — one camera of a
-    rig facing the dim side of the room then wanders 24-30 fps while the
-    others hold 30 (observed on hardware; the wire/relay were innocent).
-    Manual 33330 µs pins the camera at 30 fps in any light (raise the room
-    light or gain if too dark). Manual exposure on every node also equalises
-    colour across the rig — a fusion win. `powerline` (50/60) sets the
-    anti-flicker frequency (Europe = 50; the SDK default is 60)."""
+    `auto_exposure`: True = return exposure/gain to SDK auto; False = manual
+    mode (uses `exposure` in µs + optional `gain` 0..255); None = legacy CLI
+    behaviour (auto unless `exposure` is truthy).
+    THE 30 FPS TRAP manual exposure exists for: auto-exposure in a dim view
+    picks the next flicker-safe exposure step ABOVE 33.3 ms (40 ms at 50 Hz
+    mains -> 25 fps), and with synchronized_images_only the whole capture drops
+    with it. Pinning manual 30000 µs (50 Hz) / 33330 µs (60 Hz) and raising
+    `gain` (0..255) brightens a dark room while holding 30 fps.
+    `powerline` (50/60) sets the anti-flicker frequency and must be applied
+    before manual exposure because it selects the firmware step table."""
     if powerline:
         try:
             # K4A_COLOR_CONTROL_POWERLINE_FREQUENCY: 1 = 50 Hz, 2 = 60 Hz.
@@ -890,28 +892,78 @@ def _apply_color_controls(k4a, exposure, powerline, sensor_id):
         except Exception as exc:
             print("sensor %d: powerline_frequency not applied (%s)"
                   % (sensor_id, exc))
-    if exposure:
+
+    use_auto = (auto_exposure is True)
+    use_manual = (auto_exposure is False) or (auto_exposure is None and bool(exposure))
+
+    if use_auto:
         try:
-            k4a.exposure = int(exposure)      # pyk4a switches to MANUAL mode
-            # The firmware only supports a FIXED TABLE of exposure steps that
-            # DEPENDS ON THE POWERLINE FREQUENCY (60 Hz: ...16670, 33330;
-            # 50 Hz: 10 ms multiples — ...20000, 30000, 40000) and snaps the
-            # request to a table entry. Read back what it actually chose: a
-            # snap ABOVE 33.3 ms silently caps the whole synchronized capture
-            # below 30 fps (e.g. requesting 33330 at 50 Hz can land on
-            # 40000 = 25 fps — at 50 Hz mains ask for 30000 instead).
-            try:
-                actual = int(k4a.exposure)
-            except Exception:
-                actual = int(exposure)
-            print("sensor %d: colour exposure -> manual %d us (requested %d)"
-                  % (sensor_id, actual, int(exposure)))
-            if actual > 33330:
-                print("sensor %d: WARNING exposure %d us > 33.3 ms — the "
-                      "colour camera cannot reach 30 fps; request a shorter "
-                      "step (50 Hz mains: 30000)" % (sensor_id, actual))
+            k4a.exposure_mode_auto = True
+            print("sensor %d: colour exposure -> auto" % sensor_id)
         except Exception as exc:
-            print("sensor %d: manual exposure not applied (%s)"
+            print("sensor %d: auto exposure not applied (%s)"
+                  % (sensor_id, exc))
+    elif use_manual:
+        if exposure:
+            try:
+                k4a.exposure = int(exposure)      # pyk4a switches to MANUAL mode
+                # The firmware only supports a FIXED TABLE of exposure steps
+                # that DEPENDS ON THE POWERLINE FREQUENCY (60 Hz: ...16670,
+                # 33330; 50 Hz: 10 ms multiples — ...20000, 30000, 40000) and
+                # snaps the request to a table entry. Read back what it chose.
+                try:
+                    actual = int(k4a.exposure)
+                except Exception:
+                    actual = int(exposure)
+                print("sensor %d: colour exposure -> manual %d us (requested %d)"
+                      % (sensor_id, actual, int(exposure)))
+                if actual > 33330:
+                    print("sensor %d: WARNING exposure %d us > 33.3 ms — the "
+                          "colour camera cannot reach 30 fps; request a shorter "
+                          "step (50 Hz mains: 30000)" % (sensor_id, actual))
+            except Exception as exc:
+                print("sensor %d: manual exposure not applied (%s)"
+                      % (sensor_id, exc))
+        else:
+            try:
+                k4a.exposure_mode_auto = False
+                print("sensor %d: colour exposure -> manual" % sensor_id)
+            except Exception as exc:
+                print("sensor %d: manual exposure mode not applied (%s)"
+                      % (sensor_id, exc))
+
+    # K4A_COLOR_CONTROL_GAIN only takes effect in manual exposure mode; skip
+    # when auto_exposure is explicitly True so firmware auto-gain stays free.
+    if gain is not None and not use_auto:
+        try:
+            gval = max(0, min(255, int(gain)))
+            k4a.gain = gval
+            try:
+                actual_g = int(k4a.gain)
+            except Exception:
+                actual_g = gval
+            print("sensor %d: colour gain -> %d (requested %d)"
+                  % (sensor_id, actual_g, gval))
+        except Exception as exc:
+            print("sensor %d: colour gain not applied (%s)"
+                  % (sensor_id, exc))
+
+    if brightness is not None:
+        try:
+            bval = max(0, min(255, int(brightness)))
+            k4a.brightness = bval
+            print("sensor %d: colour brightness -> %d" % (sensor_id, bval))
+        except Exception as exc:
+            print("sensor %d: colour brightness not applied (%s)"
+                  % (sensor_id, exc))
+
+    if backlight_compensation is not None:
+        try:
+            bl = 1 if backlight_compensation else 0
+            k4a.backlight_compensation = bl
+            print("sensor %d: backlight compensation -> %d" % (sensor_id, bl))
+        except Exception as exc:
+            print("sensor %d: backlight_compensation not applied (%s)"
                   % (sensor_id, exc))
 
 
@@ -1031,11 +1083,19 @@ def run(host, port, sensor_id, frames,
     ir_mode = {"stream": False, "warned": False, "scale": None,
                "gamma": IR_DEFAULT_GAMMA}
 
-    # Live camera reconfig (set_camera): the reader thread only *records* the
-    # request under a lock; the capture loop performs the (re)start so pyk4a is
-    # only ever touched from one thread.
+    # Live camera reconfig (set_camera) + live colour controls
+    # (set_color_controls): the reader thread only *records* the request under
+    # a lock; the capture loop performs all pyk4a calls on one thread.
     cfg_lock = threading.Lock()
-    pending = {"reconfig": False, "restart": False}
+    color_ctrl = {
+        "auto_exposure": False if exposure else None,
+        "exposure": int(exposure) if exposure else None,
+        "powerline": int(powerline) if powerline else None,
+        "gain": None,
+        "brightness": None,
+        "backlight_compensation": None,
+    }
+    pending = {"reconfig": False, "restart": False, "color_ctrl": False}
 
     # Remote node admin (node_admin, the viewer's per-camera ⚙ button):
     # queue a best-effort CSTA ack, give the sender a moment to flush it,
@@ -1130,6 +1190,52 @@ def run(host, port, sensor_id, frames,
                 texture["resend_calib"] = True     # (re)send CCLR before frames
             print("sensor %d: textured mesh -> %s (q=%d)"
                   % (sensor_id, texture["stream"], texture["quality"]))
+        elif c == "set_color_controls":
+            target = cmd.get("sensor")
+            if target is not None and int(target) != sensor_id:
+                return
+            with cfg_lock:
+                touched = False
+                if "powerline" in cmd and cmd["powerline"] is not None:
+                    try:
+                        pl = int(cmd["powerline"])
+                        if pl in (50, 60):
+                            color_ctrl["powerline"] = pl
+                            touched = True
+                    except (TypeError, ValueError):
+                        pass
+                if "auto_exposure" in cmd and cmd["auto_exposure"] is not None:
+                    color_ctrl["auto_exposure"] = bool(cmd["auto_exposure"])
+                    touched = True
+                if "exposure_us" in cmd and cmd["exposure_us"] is not None:
+                    try:
+                        exp = max(500, min(200000, int(cmd["exposure_us"])))
+                        color_ctrl["exposure"] = exp
+                        if "auto_exposure" not in cmd:
+                            color_ctrl["auto_exposure"] = False
+                        touched = True
+                    except (TypeError, ValueError):
+                        pass
+                if "gain" in cmd and cmd["gain"] is not None:
+                    try:
+                        color_ctrl["gain"] = max(0, min(255, int(cmd["gain"])))
+                        touched = True
+                    except (TypeError, ValueError):
+                        pass
+                if "brightness" in cmd and cmd["brightness"] is not None:
+                    try:
+                        color_ctrl["brightness"] = max(
+                            0, min(255, int(cmd["brightness"])))
+                        touched = True
+                    except (TypeError, ValueError):
+                        pass
+                if ("backlight_compensation" in cmd
+                        and cmd["backlight_compensation"] is not None):
+                    color_ctrl["backlight_compensation"] = bool(
+                        cmd["backlight_compensation"])
+                    touched = True
+                if touched:
+                    pending["color_ctrl"] = True
         elif c == "set_camera":
             with cfg_lock:
                 changed = camera_modes.apply_camera_command(cfg, cmd)
@@ -1305,14 +1411,17 @@ def run(host, port, sensor_id, frames,
         while frames <= 0 or sent < frames:
             if state["exc"] is not None:          # sender/worker died: stop
                 break
-            # Apply any pending live camera reconfig before grabbing a frame, so
-            # pyk4a start/stop happens only on this (capture) thread.
+            # Apply any pending live camera reconfig / colour controls before
+            # grabbing a frame, so pyk4a is only ever touched on this thread.
             with cfg_lock:
                 do_reconfig = pending["reconfig"]
                 do_restart = pending["restart"]
+                do_color_ctrl = pending["color_ctrl"]
                 pending["reconfig"] = False
                 pending["restart"] = False
+                pending["color_ctrl"] = False
                 cur = dict(cfg)
+                cur_cc = dict(color_ctrl)
             cur_fps = camera_modes.clamp_fps(
                 cur["fps"], cur["depth_mode"], cur["color_resolution"])
             if do_reconfig:
@@ -1320,7 +1429,13 @@ def run(host, port, sensor_id, frames,
                     k4a.stop()
                     k4a = _start_camera(cur, sync_state, sensor_id, sync_timeout)
                     # A restart resets the colour controls and HW timestamp.
-                    _apply_color_controls(k4a, exposure, powerline, sensor_id)
+                    _apply_color_controls(
+                        k4a, cur_cc["exposure"], cur_cc["powerline"], sensor_id,
+                        gain=cur_cc["gain"],
+                        brightness=cur_cc["brightness"],
+                        backlight_compensation=cur_cc["backlight_compensation"],
+                        auto_exposure=cur_cc["auto_exposure"])
+                    do_color_ctrl = False
                     clock.reset()
                 align = cur["align"]
                 bg.clear()                          # plate is wrong-shaped now
@@ -1330,6 +1445,13 @@ def run(host, port, sensor_id, frames,
                 texture["resend_calib"] = True      # colour intrinsics changed
                 print("sensor %d: camera reconfigured (restart=%s) -> %s"
                       % (sensor_id, do_restart, cur))
+            if do_color_ctrl:
+                _apply_color_controls(
+                    k4a, cur_cc["exposure"], cur_cc["powerline"], sensor_id,
+                    gain=cur_cc["gain"],
+                    brightness=cur_cc["brightness"],
+                    backlight_compensation=cur_cc["backlight_compensation"],
+                    auto_exposure=cur_cc["auto_exposure"])
 
             # Saturated? Park on Condition wakeup (zero busy-wait / no 4 ms
             # sleep jitter). Exception: keep feeding background-plate averaging

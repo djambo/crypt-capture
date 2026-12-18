@@ -440,6 +440,66 @@ def test_start_camera_wired_sync_start_fallback():
     print("_start_camera wired-sync k4a.start() fallback: OK")
 
 
+def test_apply_color_controls_and_relay_latch():
+    """Verify _apply_color_controls ordering (powerline -> exposure -> gain ->
+    brightness -> backlight) and PreviewServer latching of set_color_controls."""
+    from node import kinect_node as kn
+    from central.preview_server import PreviewServer
+
+    calls = []
+
+    class FakeK4ACtrl(object):
+        def __setattr__(self, name, val):
+            calls.append((name, val))
+            object.__setattr__(self, name, val)
+
+    # Manual exposure + gain + brightness + backlight + powerline
+    cam = FakeK4ACtrl()
+    kn._apply_color_controls(
+        cam, exposure=30000, powerline=50, sensor_id=0,
+        gain=220, brightness=150, backlight_compensation=True,
+        auto_exposure=False)
+    names = [k for k, _ in calls]
+    assert names.index("powerline_frequency") < names.index("exposure"), calls
+    assert names.index("exposure") < names.index("gain"), calls
+    assert cam.powerline_frequency == 1
+    assert cam.exposure == 30000
+    assert cam.gain == 220
+    assert cam.brightness == 150
+    assert cam.backlight_compensation == 1
+
+    # Auto exposure skips manual gain so firmware auto-gain stays active.
+    calls.clear()
+    cam2 = FakeK4ACtrl()
+    kn._apply_color_controls(
+        cam2, exposure=30000, powerline=None, sensor_id=1,
+        gain=220, brightness=140, backlight_compensation=False,
+        auto_exposure=True)
+    assert ("exposure_mode_auto", True) in calls
+    assert all(k != "gain" for k, _ in calls), calls
+    assert ("brightness", 140) in calls
+    assert ("backlight_compensation", 0) in calls
+
+    # PreviewServer latches & clamps set_color_controls.
+    srv = PreviewServer(rig_calib=None, scene_sync=False)
+    changed, clear_bg = srv._latch_command({
+        "cmd": "set_color_controls",
+        "auto_exposure": False,
+        "exposure_us": 50000,
+        "gain": 300,
+        "brightness": -5,
+        "backlight_compensation": True,
+    })
+    assert changed is True and clear_bg is False
+    cc = srv._latched_settings["color_controls"]
+    assert cc["auto_exposure"] is False
+    assert cc["exposure_us"] == 50000
+    assert cc["gain"] == 255
+    assert cc["brightness"] == 0
+    assert cc["backlight_compensation"] is True
+    print("_apply_color_controls & relay latch: OK")
+
+
 def test_python36_ast_safety():
     """Every file in node/*.py and protocol/*.py must parse cleanly as
     Python 3.6 AST (1st-gen Jetson Nano JetPack 4 compatibility)."""
@@ -471,5 +531,6 @@ if __name__ == "__main__":
     test_send_queue_priority_and_wakeup()
     test_pose_preletterbox_equivalence()
     test_start_camera_wired_sync_start_fallback()
+    test_apply_color_controls_and_relay_latch()
     test_python36_ast_safety()
     print("\nALL PHASE 1 NODE & PROTOCOL TESTS PASSED")
