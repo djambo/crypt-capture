@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CryptEngine, DEFAULT_STATE, resolveAvatarTier } from '../web/js/engine/engine.js';
+import { m4Identity, rollPoseForRotation } from '../web/js/engine/math3d.js';
+import { normalizeSensorCalib } from '../web/js/protocol/k4a_data.js';
 import { RelayClient } from '../web/js/protocol/relay_client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,12 +33,12 @@ const REQUIRED_METHODS = [
   'start', 'stop', 'dispose', 'resize', 'setState', 'getState', 'setSource',
   'setDataset', 'stepFrame', 'triggerRebeam', 'getCameraPresets', 'setCameraPreset',
   'resetCamera', 'setSensorVisible', 'getSensors', 'setLiveSensorCalib',
-  'setLiveRigPoses', 'pushLiveFrame', 'removeLiveSensor', 'clearLive',
-  'clearLiveTextures', 'getLatestFrame', 'getLiveSensorCalib', 'getLiveRigPoses',
+  'setLiveRigPoses', 'setLiveSensorRotations', 'pushLiveFrame', 'removeLiveSensor', 'clearLive',
+  'clearLiveTextures', 'getLatestFrame', 'getLiveSensorCalib', 'getLiveSensorDisplayRig', 'getLiveRigPoses',
   'setPlaybackCalibs', 'pushPlaybackFrame', 'clearPlayback', 'setPlaybackVisible',
   'setEnvironmentSnapshots', 'clearEnvironment', 'getEnvironmentInfo',
   'updateLiveSkeleton', 'clearLiveSkeletons', 'setCalibBalls', 'updateRemoteXrPose',
-  'detectAndSnapFloor', 'resetFloorSnap', 'getCaptureMat',
+  'detectAndSnapFloor', 'snapFloorAtSeed', 'resetFloorSnap', 'getCaptureMat',
   'setSubjectParticleOptions', 'getSubjectParticleOptions',
   'setEnvParticleOptions', 'getEnvParticleOptions', 'hitParticles',
   'enterXr', 'exitXr', 'isXrPresenting', 'setXrHostKey', 'setXrOffset',
@@ -294,6 +296,117 @@ test('CryptEngine avatar lifecycle & demo/live pose lockstep (stubbed renderer)'
   eng.clearAvatar();
   assert.equal(eng.getAvatarInfo(), null);
   assert.equal(eng._shouldDrawAvatar(), false);
+});
+
+test('CryptEngine uncalibrated displayRig rolls preview without marking calibrated or double-rotating', () => {
+  // Minimal headless instance using real prototype methods without a WebGL2 context.
+  const layerRigs = new Map();
+  const layerCalibs = new Map();
+  let lastEnvRigs = null;
+  let envHasContent = false;
+  let lastEnvSnaps = null;
+  const eng = Object.create(CryptEngine.prototype);
+  Object.assign(eng, {
+    _disposed: false,
+    _contextLost: true,
+    gl: null,
+    state: { ...DEFAULT_STATE, source: 'live' },
+    _liveSensors: new Map(),
+    _liveSorted: [],
+    _liveVis: new Map(),
+    _liveRigPoses: new Map(),
+    _liveRigRef: null,
+    _liveManualRotations: new Map(),
+    _liveCablesMesh: null,
+    _liveCaptureMat: m4Identity(),
+    _hasFloorSnap: false,
+    _liveFusedSkel: null,
+    _liveRawSkels: new Map(),
+    _overlays: null,
+    _subjectParticles: null,
+    _subjectParticlesDirty: false,
+    _envParticles: null,
+    _envParticlesNeedSeed: false,
+    _onSensorsChange: null,
+    _onStats: null,
+    _liveLayer: {
+      setSensorStyle: () => {},
+      setSensorVisible: () => {},
+      setSensorRig: (sid, r) => layerRigs.set(sid, r),
+      setSensorCalib: (sid, c) => layerCalibs.set(sid, c),
+      setFrame: () => {},
+      clear: () => {},
+    },
+    _envLayer: {
+      hasContent: () => envHasContent,
+      updateRigPoses: (m) => { lastEnvRigs = new Map(m); },
+      setSnapshots: (entries) => { lastEnvSnaps = entries; envHasContent = true; },
+      getPoints: () => ({ positions: new Float32Array(0), rgb: null, count: 0 }),
+    },
+    _isGlReady: () => false,
+    _deleteMesh: () => {},
+    _deleteBeamGpu: () => {},
+    _emitStats: () => {},
+    _clearLabelsOnce: () => {},
+  });
+
+  const baseCalib = normalizeSensorCalib({
+    sensor: 0,
+    rotation: 90,
+    rotation_mode: 'auto',
+    depth: { w: 8, h: 8, fx: 8, fy: 8, cx: 4, cy: 4, dist: [] },
+    rig: null,
+  });
+  eng.setLiveSensorCalib(0, baseCalib);
+
+  // Preview roll is applied to displayRig and _liveLayer, while real rig stays null.
+  assert.equal(eng.getLiveSensorCalib(0).rig, null);
+  assert.deepEqual(eng.getLiveSensorDisplayRig(0), rollPoseForRotation(90));
+  assert.deepEqual(layerCalibs.get(0).rig, rollPoseForRotation(90));
+  let s0 = eng.getSensors()[0];
+  assert.equal(s0.calibrated, false);
+  assert.equal(s0.rotation, 90);
+  assert.equal(s0.rotationMode, 'auto');
+
+  // CPV1/CPV2 (xyz) gravity is already rotated by the relay; must NOT overwrite auto rotation.
+  eng.pushLiveFrame(0, { kind: 'xyz', count: 0, gravity: [0, -1, 0] });
+  assert.equal(eng.getSensors()[0].rotation, 90);
+
+  // CPV3/CPV4 (depth) gravity is raw view-frame; updates auto rotation when mode is 'auto'.
+  eng.pushLiveFrame(0, { kind: 'depth', gridW: 8, gridH: 8, count: 0, gravity: [-1, 0, 0] });
+  assert.equal(eng.getSensors()[0].rotation, 270);
+  assert.deepEqual(eng.getLiveSensorDisplayRig(0), rollPoseForRotation(270));
+  // Raw gravity (-1, 0, 0) rotated by R_z(-270) lands on (0, -1, 0).
+  const gCap = eng._liveSensors.get(0).gravityCap;
+  assert.ok(Math.abs(gCap[0]) < 1e-6 && Math.abs(gCap[1] + 1) < 1e-6 && Math.abs(gCap[2]) < 1e-6);
+
+  // Manual override wins over IMU, and defaults rigAtCapture to displayRig on env freeze.
+  eng.setLiveSensorRotations({ 0: 90 });
+  s0 = eng.getSensors()[0];
+  assert.equal(s0.rotation, 90);
+  assert.equal(s0.rotationMode, 90);
+  assert.equal(s0.calibrated, false);
+  eng.setEnvironmentSnapshots([{ sensorId: 0, frame: { kind: 'depth', count: 1 } }]);
+  assert.deepEqual(lastEnvSnaps[0].rigAtCapture, rollPoseForRotation(90));
+
+  // Transition to a real calibrated rig: replaces (does NOT multiply) the preview roll.
+  const realRig = { R: [0, 1, 0, -1, 0, 0, 0, 0, 1], t: [0.5, 1.2, -0.3] };
+  eng.setLiveRigPoses({ ref: 0, sensors: { 0: realRig } });
+  assert.equal(eng.getSensors()[0].calibrated, true);
+  assert.deepEqual(eng.getLiveSensorDisplayRig(0), realRig);
+  assert.deepEqual(layerRigs.get(0), realRig);
+  assert.deepEqual(lastEnvRigs.get(0), realRig);
+
+  // Clearing rig falls back to the manual 90 deg preview roll without marking calibrated.
+  eng.setLiveRigPoses({ sensors: {} });
+  assert.equal(eng.getSensors()[0].calibrated, false);
+  assert.deepEqual(eng.getLiveSensorDisplayRig(0), rollPoseForRotation(90));
+  assert.deepEqual(lastEnvRigs.get(0), rollPoseForRotation(90));
+
+  // Returning to auto restores last depth-frame autoRotation (270).
+  eng.setLiveSensorRotations({});
+  assert.equal(eng.getSensors()[0].rotationMode, 'auto');
+  assert.equal(eng.getSensors()[0].rotation, 270);
 });
 
 console.log(`\nAll ${passed} engine contract tests passed.`);

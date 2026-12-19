@@ -7,12 +7,14 @@ Session state lives directly on `server._calib_session` (guarded by
 `server._calib_session` continue to work without indirection.
 """
 
+import math
 import threading
 import time
 
 import numpy as np
 
 from central import calibration
+from node import camera_modes
 
 CALIB_STATUS_EVERY_S = 1.0    # progress broadcast cadence during collection
 
@@ -23,14 +25,37 @@ _CMD_TO_TIER = {
 }
 
 
+def _parse_floor_seeds(raw):
+    """Parse optional `{sensor_id: [x, y, z]}` raw view-frame floor seeds."""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for k, v in raw.items():
+        try:
+            sid = int(k)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(v, (list, tuple)) or len(v) != 3:
+            continue
+        try:
+            pt = (float(v[0]), float(v[1]), float(v[2]))
+        except (TypeError, ValueError):
+            continue
+        if all(math.isfinite(c) for c in pt):
+            out[sid] = pt
+    return out or None
+
+
 def build_session(cmd):
     """Construct a calibration session dict and its tracker from a browser cmd."""
     tier = _CMD_TO_TIER[cmd.get("cmd")]
     # Fine defaults to stationary (stop-and-go) mode for unsynced/slow rigs;
     # "continuous" stays available for hardware-synced rigs.
     mode = cmd.get("mode", "stationary")
+    seeds = _parse_floor_seeds(cmd.get("seeds")) if tier == "floor" else None
     default_seconds = {"fine": 60.0 if mode == "stationary" else 30.0,
-                       "rough": 10.0, "floor": 3.0}[tier]
+                       "rough": 10.0,
+                       "floor": 1.5 if seeds else 3.0}[tier]
     seconds = float(cmd.get("seconds", default_seconds))
     radius = None
     min_pairs = 0
@@ -70,6 +95,7 @@ def build_session(cmd):
         "ball_radius": radius, "min_pairs": min_pairs,
         "mode": mode, "status_every": status_every,
         "target_captures": int(cmd.get("target_captures", 14)),
+        "seeds": seeds,
     }
     if tier == "rough":
         # Rough auto-upgrades to the skeleton solve when nodes stream pose
@@ -90,6 +116,14 @@ def start_calibration(server, cmd):
             return
         session = build_session(cmd)
         server._calib_session = session
+    # Refresh IMU gravity on every node so cameras turned since connect are
+    # leveled with their current orientation.
+    send_fn = getattr(server, "send_to_nodes", None)
+    if callable(send_fn):
+        try:
+            send_fn({"cmd": "set_imu", "once": True})
+        except Exception:
+            pass
     radius = session["ball_radius"]
     print("[preview] %s calibration: collecting for %.0f s%s" % (
         session["tier"], session["seconds"],
@@ -163,7 +197,8 @@ def feed_calibration(server, sensor_id, xyz):
     status = session["tracker"].add(sensor_id, time.time(), xyz)
     if status == "ok" and session["tier"] == "fine":
         c, rms, n = session["tracker"].last[sensor_id]
-        rig = server._rig.get(sensor_id)
+        disp_fn = getattr(server, "_display_rig", None)
+        rig = disp_fn(sensor_id) if callable(disp_fn) else server._rig.get(sensor_id)
         if rig is not None:
             R, t = rig
             c = (np.asarray(c, dtype=np.float64).dot(
@@ -186,15 +221,22 @@ def feed_joints(server, sensor_id, now, joints):
         session["joints"].add(sensor_id, now, joints)
 
 
-def _solve_session(session, sensor_gravity, current_rig, rig_meta):
+def _solve_session(session, sensor_gravity, current_rig, rig_meta,
+                   sensor_rotations=None):
     """Solve a completed session. Returns (tier, rig, kept, unsolved, reason)."""
     tracker = session["tracker"]
     tier = session["tier"]
     tracked_sensors = None
     samples = None
     prev = None
-    gravities = {sid: g for sid, g in list(sensor_gravity.items())
-                 if g is not None}
+    seeds = session.get("seeds") if tier == "floor" else None
+    rots = sensor_rotations or {}
+    gravities = {}
+    for sid in set(sensor_gravity) | set(rots):
+        eg = camera_modes.effective_gravity_view(
+            sensor_gravity.get(sid), rots.get(sid))
+        if eg is not None:
+            gravities[sid] = eg
     if tier == "fine":
         rig = calibration.solve_rig(tracker.tracks,
                                     min_pairs=session["min_pairs"],
@@ -205,7 +247,8 @@ def _solve_session(session, sensor_gravity, current_rig, rig_meta):
         if joint_tracker is not None and joint_tracker.tracks:
             rig_sk = calibration.solve_skeleton(
                 joint_tracker.tracks,
-                min_pairs=session["min_joint_pairs"])
+                min_pairs=session["min_joint_pairs"],
+                gravities=gravities or None)
             # Upgrade only if the joint solve covered every sensor seen so a
             # mixed rig (one node without pose) falls back to centroid solve.
             seen = set(tracker.tracks) | set(joint_tracker.tracks)
@@ -219,12 +262,23 @@ def _solve_session(session, sensor_gravity, current_rig, rig_meta):
     else:
         samples = tracker.stacked()
         hints = {}
+        init_rots = {}
         for sid in samples:
-            g = sensor_gravity.get(sid) or (0.0, -1.0, 0.0)
+            g = gravities.get(sid) or (0.0, -1.0, 0.0)
             rig_i = current_rig.get(sid)
             up = -np.asarray(g, dtype=np.float64)
             if rig_i is not None:
                 up = np.asarray(rig_i[0], dtype=np.float64).dot(up)
+            else:
+                rot = rots.get(sid)
+                if rot is None:
+                    rot = camera_modes.rotation_from_gravity_view(
+                        sensor_gravity.get(sid)) or 0
+                if rot:
+                    init_rots[sid] = rot
+                    R0 = np.asarray(camera_modes.roll_matrix_view(rot),
+                                    dtype=np.float64)
+                    up = R0.dot(up)
             hints[sid] = up
         meta_sensors = (rig_meta or {}).get("sensors", {})
         prev = {sid: {"R": R, "t": t,
@@ -232,7 +286,8 @@ def _solve_session(session, sensor_gravity, current_rig, rig_meta):
                       "pairs": meta_sensors.get(sid, {}).get("pairs", 0)}
                 for sid, (R, t) in list(current_rig.items())}
         rig = calibration.solve_floor_level(
-            samples, hints, rig=prev, ref=(rig_meta or {}).get("ref"))
+            samples, hints, rig=prev, ref=(rig_meta or {}).get("ref"),
+            seeds=seeds, initial_rotations=init_rots, target_y=0.0)
 
     if not rig:
         fine_reason = (
@@ -241,11 +296,16 @@ def _solve_session(session, sensor_gravity, current_rig, rig_meta):
             if session.get("mode") == "stationary" else
             "no ball detections passed the gates: background captured on "
             "every sensor, ball (only) in frame?")
+        floor_reason = (
+            "no flat floor plane found at the picked spot(s): click a clear "
+            "patch of floor with background cleared"
+            if seeds else
+            "no credible floor plane on any sensor: is the "
+            "floor in view (clear the background subtraction)?")
         reason = {
             "fine": fine_reason,
             "rough": "no usable centroid tracks: is a subject in frame?",
-            "floor": "no credible floor plane on any sensor: is the "
-                     "floor in view (clear the background subtraction)?",
+            "floor": floor_reason,
         }[tier]
         return tier, {}, [], [], reason
 
@@ -265,7 +325,8 @@ def _solve_session(session, sensor_gravity, current_rig, rig_meta):
                     kept.append(sid)
 
     if tier == "floor":
-        unsolved = sorted(sid for sid in samples
+        targets = seeds if seeds is not None else samples
+        unsolved = sorted(sid for sid in targets
                           if rig.get(sid) is prev.get(sid))
     else:
         unsolved = sorted((tracked_sensors or set(tracker.tracks)) - set(rig))
@@ -279,8 +340,10 @@ def finish_calibration(server, session):
             return
         server._calib_session = None
     tracker = session["tracker"]
+    sensor_rots = dict(getattr(server, "_sensor_rotation", None) or {})
     tier, rig, kept, unsolved, reason = _solve_session(
-        session, server._sensor_gravity, server._rig, server._rig_meta)
+        session, server._sensor_gravity, server._rig, server._rig_meta,
+        sensor_rotations=sensor_rots)
     if not rig:
         print("[preview] %s calibration failed: %s" % (tier, reason))
         server._broadcast_text({
@@ -303,9 +366,14 @@ def finish_calibration(server, session):
     else:
         server._rig, server._rig_meta = calibration.load_rig_calib(path)
         server._announce_rig_change()
-    server._broadcast_text({
+    done_msg = {
         "type": "calib_status", "state": "done", "tier": tier,
         "sensors": {str(sid): {"rms": s["rms"], "pairs": s["pairs"]}
                     for sid, s in rig.items()},
         "kept": [str(s) for s in kept],
-        "unsolved": [str(s) for s in unsolved]})
+        "unsolved": [str(s) for s in unsolved],
+    }
+    if tier == "floor":
+        done_msg["floor_y"] = 0.0
+        done_msg["seeded"] = bool(session.get("seeds"))
+    server._broadcast_text(done_msg)

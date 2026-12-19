@@ -4,12 +4,14 @@
 // and the modular UI shell (hud, drawer, feeds, transport).
 
 import { CryptEngine, DEFAULT_STATE, resolveAvatarTier } from './engine/engine.js';
+import { parseRotationMode } from './engine/math3d.js';
 import { getSensorStyle } from './engine/palette.js';
 import { SUBJECT_PARTICLE_DEFAULTS, ENV_PARTICLE_DEFAULTS } from './engine/particles.js';
 import {
   loadK4aDataset,
   normalizeSensorCalib,
   ensureCalibXyTable,
+  sampleFrameRawViewPoint,
   exportPointsToPly,
   MODE_UNBINNED,
   MODE_BINNED,
@@ -261,6 +263,9 @@ let floorSnapMinMs = 0;
 let floorSnapMaxMs = 0;
 let floorSnapSeenSensors = new Set();
 let hasFloorSnap = false;
+const manualRotations = new Map(); // sid -> 0|90|180|270 (absent = 'auto')
+let pickFloorActive = false;
+const floorPicks = new Map(); // sid -> { nu, nv, rawPt }
 
 // Recording & CPR1 playback state
 let recordStatus = { state: 'idle' };
@@ -435,6 +440,10 @@ const feeds = createFeedsTray({
   onClose: () => setFeedsOpen(false, { restoreFocus: true }),
   onChannelChange: () => renderFeeds(true),
   onColorControlsChange: (payload, opts) => handleColorControlsChange(payload, opts),
+  onRotateSensor: (sid, mode) => handleRotateSensor(sid, mode),
+  onPickFloorPoint: (sid, pt) => handlePickFloorPoint(sid, pt),
+  onPickFloorApply: () => applyPickFloor(),
+  onPickFloorCancel: () => cancelPickFloor(),
 });
 
 const transport = createTransport({
@@ -505,6 +514,7 @@ const drawer = createDrawer({
   onRoughAlign: () => startRoughAlign(),
   onFineAlign: (radiusM) => startFineAlign(radiusM),
   onDetectFloor: () => detectFloorAndAlign(),
+  onTogglePickFloor: () => togglePickFloor(),
   onResetAlign: () => resetAlignment(),
   onResetFloorSnap: () => resetFloorSnap(),
   onExportPly: () => exportPly(),
@@ -1209,8 +1219,9 @@ function setFeedsOpen(open, { restoreFocus = false } = {}) {
   hud.setFeedsExpanded(next);
   if (next) {
     renderFeeds(true);
-  } else if (restoreFocus) {
-    hud.focusFeedsButton();
+  } else {
+    if (pickFloorActive) cancelPickFloor({ quiet: true });
+    if (restoreFocus) hud.focusFeedsButton();
   }
 }
 
@@ -1313,6 +1324,7 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
       stopPlayback();
     }
     cancelBgCountdown();
+    cancelPickFloor({ quiet: true });
     if (relay.getState() !== 'disconnected') {
       relay.disconnect();
     }
@@ -1439,6 +1451,8 @@ function clearLiveSessionCaches() {
   calibCollecting = false;
   awaitingFloorSnapFrame = false;
   hasFloorSnap = false;
+  manualRotations.clear();
+  cancelPickFloor({ quiet: true });
   bgRequested = false;
   bgCapturing = false;
   bgAckTimedOut = false;
@@ -1799,6 +1813,7 @@ function finalizeEnvironmentCapture(timedOut = false) {
       ensureCalibXyTable(calib);
     }
     const rigAtCapture =
+      (engine ? engine.getLiveSensorDisplayRig(sid) : null) ||
       (rigMap instanceof Map ? rigMap.get(sid) : null) ||
       (calib && calib.rig) ||
       null;
@@ -1872,6 +1887,7 @@ function resetAlignment() {
   relay.clearRigCalib();
   calibCollecting = false;
   awaitingFloorSnapFrame = false;
+  cancelPickFloor({ quiet: true });
   if (engine) {
     engine.setCalibBalls(null, drawer.getBallRadiusMeters(), performance.now());
     engine.cancelXrAlign();
@@ -1953,6 +1969,161 @@ function resetFloorSnap() {
   hasFloorSnap = false;
   drawer.setHasFloorSnap(false, state.source === 'live');
   drawer.setFloorStatus('Floor snap cleared.');
+}
+
+function handleRotateSensor(sid, nextMode) {
+  const sensorId = Number(sid);
+  const parsed = parseRotationMode(nextMode);
+  if (!Number.isFinite(sensorId) || parsed === null || state.source !== 'live') return;
+  if (relay.getState() !== 'connected') {
+    hud.showToast('Connect to the relay to change camera rotation.');
+    return;
+  }
+  if (parsed === 'auto') {
+    manualRotations.delete(sensorId);
+  } else {
+    manualRotations.set(sensorId, parsed);
+  }
+  const cached = sensorCalibs.get(sensorId);
+  if (cached) {
+    sensorCalibs.set(sensorId, {
+      ...cached,
+      rotationMode: parsed,
+      ...(typeof parsed === 'number' ? { rotation: parsed } : {}),
+    });
+  }
+  if (engine) {
+    engine.setLiveSensorRotations(manualRotations);
+  }
+  renderFeeds(true);
+  relay.setRotation(sensorId, parsed);
+}
+
+function isMultiCamFloorPick() {
+  const sensorCount = Math.max(activeSensors.length, seenLiveSensors.size);
+  return sensorCount >= 2 && rigTier !== 'fine';
+}
+
+function syncPickFloorUi(overrideText = '') {
+  if (!pickFloorActive) {
+    drawer.setPickFloorActive(false);
+    feeds.setPickFloorState({ active: false });
+    return;
+  }
+  const multi = isMultiCamFloorPick();
+  const targetCount = Math.max(activeSensors.length, seenLiveSensors.size);
+  const text = overrideText || (multi
+    ? `Click the floor in each feed (${floorPicks.size}/${targetCount}).`
+    : 'Click a visible patch of floor in a feed.');
+  drawer.setPickFloorActive(true);
+  feeds.setPickFloorState({
+    active: true,
+    text,
+    showApply: multi,
+    canApply: floorPicks.size > 0,
+    picks: floorPicks,
+  });
+}
+
+function cancelPickFloor({ quiet = false } = {}) {
+  if (!pickFloorActive && floorPicks.size === 0) return;
+  pickFloorActive = false;
+  floorPicks.clear();
+  syncPickFloorUi();
+  renderFeeds(true);
+  if (!quiet) {
+    drawer.setFloorStatus('Floor pick cancelled.');
+  }
+}
+
+function togglePickFloor() {
+  if (pickFloorActive) {
+    cancelPickFloor();
+    return;
+  }
+  if (state.source !== 'live' || !engine) return;
+  if (isBgSubtracted()) {
+    const msg = 'Clear background first so the floor is visible in the feeds.';
+    drawer.setFloorStatus(msg, 'warn');
+    if (!drawer.isOpen()) hud.showToast(msg);
+    return;
+  }
+  const multi = isMultiCamFloorPick();
+  if (multi && relay.getState() !== 'connected') {
+    drawer.setFloorStatus('Not connected to relay for multi-camera floor leveling.', 'warn');
+    return;
+  }
+  pickFloorActive = true;
+  floorPicks.clear();
+  syncPickFloorUi();
+  if (!feeds.isOpen()) {
+    setFeedsOpen(true);
+  } else {
+    renderFeeds(true);
+  }
+  drawer.setFloorStatus(
+    multi
+      ? 'Click the floor in each camera feed, or click Apply after picking a subset.'
+      : 'Click a visible patch of floor in the camera feed.'
+  );
+}
+
+function applyPickFloor() {
+  if (!pickFloorActive || floorPicks.size === 0) return;
+  if (relay.getState() !== 'connected') {
+    syncPickFloorUi('Not connected to relay. Reconnect and try again.');
+    return;
+  }
+  const seeds = {};
+  for (const [sid, p] of floorPicks.entries()) {
+    seeds[String(sid)] = p.rawPt;
+  }
+  const count = floorPicks.size;
+  cancelPickFloor({ quiet: true });
+  relay.calibrateFloor(1.5, { seeds });
+  const msg = `Leveling floor from ${count} picked ${count === 1 ? 'point' : 'points'}...`;
+  drawer.setFloorStatus(msg);
+  if (!drawer.isOpen()) hud.showToast(msg);
+}
+
+function handlePickFloorPoint(sid, pt) {
+  if (!pickFloorActive || !engine || state.source !== 'live' || !pt) return;
+  const sensorId = Number(sid);
+  if (!Number.isFinite(sensorId)) return;
+  const frame = engine.getLatestFrame(sensorId);
+  const calib = sensorCalibs.get(sensorId) || engine.getLiveSensorCalib(sensorId);
+  const displayRig = engine.getLiveSensorDisplayRig(sensorId);
+  const rawPt = sampleFrameRawViewPoint(frame, calib, pt.nu, pt.nv, { displayRig });
+  if (!rawPt) {
+    syncPickFloorUi(`No depth at that spot on K${sensorId}. Click a visible floor patch.`);
+    return;
+  }
+
+  if (!isMultiCamFloorPick()) {
+    const res = engine.snapFloorAtSeed(sensorId, rawPt);
+    if (!res || !res.ok) {
+      const msg = (res && res.message) || 'No flat floor plane found at that spot. Try another spot.';
+      syncPickFloorUi(msg);
+      drawer.setFloorStatus(msg, 'warn');
+      return;
+    }
+    cancelPickFloor({ quiet: true });
+    hasFloorSnap = true;
+    drawer.setHasFloorSnap(true, true);
+    drawer.setFloorStatus(res.message, 'ok');
+    if (!drawer.isOpen()) hud.showToast(res.message);
+    return;
+  }
+
+  floorPicks.set(sensorId, { nu: pt.nu, nv: pt.nv, rawPt });
+  const targetIds = activeSensors.map((s) => Number(s.sensorId)).filter(Number.isFinite);
+  const allPicked = targetIds.length > 0 && targetIds.every((id) => floorPicks.has(id));
+  if (allPicked) {
+    applyPickFloor();
+  } else {
+    syncPickFloorUi();
+    renderFeeds(true);
+  }
 }
 
 function buildResidualRows(sensorsObj, refId = null, kept = [], unsolved = []) {
@@ -2086,16 +2257,29 @@ function handleSensorCalib(msg) {
   const norm = normalizeSensorCalib(msg, prev);
   if (!norm) return;
   rawSensorCalibs.set(sid, msg);
+  const rawRotMode = msg.rotation_mode !== undefined ? msg.rotation_mode : msg.rotationMode;
+  const parsedRotMode = parseRotationMode(rawRotMode);
+  if (parsedRotMode === 'auto') {
+    manualRotations.delete(sid);
+  } else if (typeof parsedRotMode === 'number') {
+    manualRotations.set(sid, parsedRotMode);
+  }
   const gen = (calibBuildGen.get(sid) || 0) + 1;
   calibBuildGen.set(sid, gen);
 
   const commitCalib = (ready) => {
     const rigSensors = lastRigPoses && lastRigPoses.sensors ? lastRigPoses.sensors : null;
     const latestRig = rigSensors && rigSensors[String(sid)] ? rigSensors[String(sid)] : null;
-    const finalCalib =
+    let finalCalib =
       latestRig && !ready.rig
         ? (normalizeSensorCalib({ ...ready, rig: latestRig }, ready) || ready)
         : ready;
+    if (manualRotations.has(sid)) {
+      const mRot = manualRotations.get(sid);
+      if (finalCalib.rotationMode !== mRot || finalCalib.rotation !== mRot) {
+        finalCalib = { ...finalCalib, rotationMode: mRot, rotation: mRot };
+      }
+    }
     sensorCalibs.set(sid, finalCalib);
     if (engine) {
       engine.setLiveSensorCalib(sid, finalCalib);
@@ -2259,6 +2443,21 @@ function handleCalibStatus(msg) {
   if (msg.state === 'done') {
     if (engine) engine.setCalibBalls(null, radiusM, nowMs);
     if (msg.tier === 'floor') {
+      if (Number.isFinite(msg.floor_y)) {
+        awaitingFloorSnapFrame = false;
+        floorSnapSeenSensors.clear();
+        if (engine) engine.resetFloorSnap();
+        hasFloorSnap = false;
+        drawer.setHasFloorSnap(false, state.source === 'live');
+        const unsolved = Array.isArray(msg.unsolved) ? msg.unsolved : [];
+        const yLabel = Math.abs(msg.floor_y) < 1e-3 ? '0' : msg.floor_y.toFixed(2);
+        const text = unsolved.length > 0
+          ? `Floor leveled to y = ${yLabel} (unsolved: ${unsolved.map((s) => `K${s}`).join(', ')}).`
+          : `Floor leveled to y = ${yLabel}.`;
+        drawer.setFloorStatus(text, unsolved.length > 0 ? 'warn' : 'ok');
+        if (!drawer.isOpen()) hud.showToast(text);
+        return;
+      }
       drawer.setFloorStatus('Per-camera floor level done. Snapping to y = 0...');
       awaitingFloorSnapFrame = true;
       floorSnapMinMs = nowMs + FLOOR_SNAP_MIN_MS;
@@ -2292,6 +2491,7 @@ function handleCalibStatus(msg) {
     if (msg.tier === 'floor') {
       awaitingFloorSnapFrame = false;
       drawer.setFloorStatus(text, 'error');
+      if (!drawer.isOpen()) hud.showToast(text, 4000);
     } else {
       calibCollecting = false;
       drawer.setCalibDisplay({ text, tone: 'error', rows: [] });
@@ -2509,6 +2709,20 @@ function handleRelayStateMsg(msg) {
 
   if (settings.color_controls && typeof settings.color_controls === 'object') {
     feeds.setColorControls(settings.color_controls);
+  }
+
+  manualRotations.clear();
+  if (settings.rotations && typeof settings.rotations === 'object') {
+    for (const [k, v] of Object.entries(settings.rotations)) {
+      const sid = Number(k);
+      const mode = parseRotationMode(v);
+      if (Number.isFinite(sid) && typeof mode === 'number') {
+        manualRotations.set(sid, mode);
+      }
+    }
+  }
+  if (engine) {
+    engine.setLiveSensorRotations(manualRotations);
   }
 
   drawer.setLiveSettings({ ...liveSettings, irGamma, irMode: state.irMode });
@@ -3214,6 +3428,13 @@ function handleSensorsChange(sensors) {
   syncHudMeta();
   if (state.source === 'live') {
     syncBackgroundUi();
+    if (pickFloorActive) {
+      const activeIds = new Set(activeSensors.map((s) => Number(s.sensorId)));
+      for (const sid of Array.from(floorPicks.keys())) {
+        if (!activeIds.has(sid)) floorPicks.delete(sid);
+      }
+      syncPickFloorUi();
+    }
   }
 }
 
@@ -3702,7 +3923,10 @@ function bindGlobalEvents() {
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
 
     if (e.key === 'Escape') {
-      if (feeds.isOpen() && feeds.contains(document.activeElement)) {
+      if (pickFloorActive) {
+        e.preventDefault();
+        cancelPickFloor();
+      } else if (feeds.isOpen() && feeds.contains(document.activeElement)) {
         e.preventDefault();
         setFeedsOpen(false, { restoreFocus: true });
       } else if (drawer.isOpen()) {

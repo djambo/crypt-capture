@@ -259,14 +259,22 @@ Two repos (now unified on branch `modernize-webgl2`):
   viewer's "camera orientation" toggle). To avoid lag the read **drains the IMU
   FIFO** (`_drain_accel`) and uses the freshest sample (the Kinect queues IMU at
   ~1.6 kHz; reading a couple per call consumes stale ones).
-  **IMU axis convention:** the Azure Kinect IMU is rotated ~90° about depth-X, so
-  left raw a level camera's gravity lands on depth +Z (forward) and the floor
-  tips up onto the far wall. The node applies the built-in map `(x,y,z)->(x,z,-y)`
-  (`_default_accel_to_depth`) by default → gravity back on +Y (down), verified on
-  real hardware. The pyk4a factory ACCEL->DEPTH extrinsic proved unreliable
-  (often not exposed) so it's **opt-in** via `--imu-extrinsic`; `--imu-axes` (e.g.
-  `"x,z,-y"`, `parse_imu_axes`) overrides outright. The node logs `accel raw=… ->
-  gravity(optical)=…` for diagnosis.
+  **IMU axis convention and vertical mounting:** the Azure Kinect DK LSM6DSM
+  IMU is X backward, Y left, Z down (vs. depth optical X right, Y down,
+  Z forward), so the fallback axis map is `(x,y,z)->(-y,z,-x)`
+  (`camera_modes.default_accel_to_depth`, `det = +1`). `kinect_node` enables
+  the factory `ACCEL->DEPTH` extrinsic (`get_extrinsic_parameters`) by default
+  (disable with `--no-imu-extrinsic`), validates that the 3x3 matrix is finite,
+  orthogonal, and `det ~ +1`, and falls back to `(-y,z,-x)` otherwise;
+  `--imu-axes` (for example `"-y,z,-x"`, `parse_imu_axes`) overrides outright.
+  The node logs `accel raw=... -> gravity(optical)=... [src]` for diagnosis.
+  `set_imu` also accepts `{"once": true}` for a one-shot refresh (sent by the
+  relay when any calibration starts). `set_rotation` (`auto|0|90|180|270`, CW
+  image degrees to appear upright; CLI `--rotation`) persists manual overrides
+  to gitignored `sensor_rotations.json` next to `rig_calib.json`, replays them
+  on node connect, rotates 2D feeds, uncalibrated 3D previews, and MoveNet
+  input (unrotating keypoints back to raw grid coordinates), and keeps raw
+  depth, color, intrinsics, `CPOS`, and `CPV4` unrotated on the wire.
   `sim_node` emits a known-good vector (and wobbles it while streaming) so the
   path is testable headless; unit-tested (`tests/test_imu.py`) and verified
   end-to-end (sim→relay→browser).
@@ -345,13 +353,18 @@ Two repos (now unified on branch `modernize-webgl2`):
   ref sensor's leveled frame (floor flat by construction).
   **Per-sensor floor leveling ("floor" tier, 2026-07-03)** — one rigid
   correction can only flatten ONE plane, so `calibrate_floor {seconds:3}`
-  fits each camera's floor in its OWN raw cloud (`fit_floor`: lowest dense
-  band along the IMU up hint + LS refine; floor must be in view → background
-  subtraction off) and composes per-sensor corrections onto the current rig
-  (`solve_floor_level`: normal→+Y about the floor centroid, common height) —
-  all floors flat + coplanar on the wire; yaw/XY untouched. For
-  uncalibrated/rough rigs only (a fine wand calib is already mm-coplanar; the
-  viewer's Detect Floor routes accordingly and chains its local grid snap).
+  fits each camera's floor in its OWN raw cloud (`fit_floor`: lower-bounded
+  histogram gate + deterministic RANSAC + OLS refine, `max_tilt_deg=40`; floor
+  must be in view, background subtraction off) and composes per-sensor
+  corrections onto the current rig (`solve_floor_level`: starts uncalibrated
+  cameras from their 90-degree roll, maps normal to +Y about the floor centroid,
+  and shifts to `target_y=0.0`, reporting `floor_y: 0.0` in `calib_status`).
+  Optional `seeds: {sensor_id: [x,y,z]}` (from the viewer's **Pick Floor** in
+  each 2D feed, default `1.5 s`) runs `fit_floor_at_seed` without IMU tilt
+  gating and updates only the seeded sensors. Yaw/XY stay untouched; 180-degree
+  antipodal leveling rolls about Z so `-Z` stays forward. For uncalibrated or
+  rough rigs only (a fine wand calib is already mm-coplanar; the viewer's
+  Detect Floor and Pick Floor snap locally for single-camera or fine rigs).
   **Relay write-lock fix (2026-07-03)** — WS frames to a client are now
   serialised per connection: concurrent writers (per-sensor node threads +
   status broadcasts) interleaved bytes mid-frame on large sends and browsers
@@ -498,9 +511,10 @@ Two repos (now unified on branch `modernize-webgl2`):
   `{"type":"skeleton"}` TEXT to viewers (same frame as that sensor's cloud).
   **Rough Align auto-upgrades**: `calibrate_rough` collects a `JointTracker`
   alongside the centroid track and prefers `solve_skeleton` (per-joint
-  `pair_tracks` stacked into a full 3D Kabsch, tier `"skeleton"`, ~2–5 cm —
-  a named joint is the same physical point from every view, unlike the
-  centroid) with the centroid+IMU solve as fallback. Decisions: RTMPose
+  `pair_tracks` stacked into a full 3D Kabsch, post-leveled by the reference
+  camera's effective gravity so vertical reference cameras produce an upright
+  world frame, tier `"skeleton"`, ~2-5 cm) with the centroid+IMU solve as
+  fallback. Decisions: RTMPose
   (Apache-2.0) via TensorRT ON THE NODE (GPU idle, capture is CPU-bound;
   inference decoupled latest-frame-only so the cloud stream can never wait
   on it); DeepStream rejected (video-pipeline framework, wrong shape);

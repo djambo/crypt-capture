@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 
 import {
   composeDepthToWorld,
+  effectiveGravityView,
+  gravityViewForRotation,
   m4FromQuatTranslation,
   m4FromRtRowMajor,
   m4FromYawXZ,
@@ -19,7 +21,11 @@ import {
   m4TransformDir,
   m4TransformPoint,
   m4Translate,
+  normalizeRotationCw,
+  parseRotationMode,
   quatFromUnitVectors,
+  rollPoseForRotation,
+  rotationFromGravityView,
   v3Dot,
   v3Norm,
 } from '../web/js/engine/math3d.js';
@@ -27,6 +33,7 @@ import { getSensorStyle } from '../web/js/engine/palette.js';
 import {
   computeFloorSnapTransform,
   detectFloorPlane,
+  detectFloorPlaneAtSeed,
 } from '../web/js/engine/floor_detector.js';
 import {
   XRAlignSession,
@@ -1349,6 +1356,71 @@ await test('Phase 1: XR fixedFoveation & antialias option + Overlays stereo prep
 
   ov.dispose();
   assert.equal(state.deleted.buf, 5);
+});
+
+await test('math3d rotation helpers + detectFloorPlaneAtSeed + upside-down Z-roll snap', () => {
+  assert.equal(parseRotationMode('auto'), 'auto');
+  assert.equal(parseRotationMode(-90), 270);
+  assert.equal(parseRotationMode('180'), 180);
+  assert.equal(parseRotationMode(45), null);
+  assert.equal(parseRotationMode(true), null);
+  assert.equal(normalizeRotationCw(-90), 270);
+  assert.equal(normalizeRotationCw('bad'), 0);
+
+  assert.equal(rotationFromGravityView([0, -1, 0]), 0);
+  assert.equal(rotationFromGravityView([1, 0, 0]), 90);
+  assert.equal(rotationFromGravityView([0, 1, 0]), 180);
+  assert.equal(rotationFromGravityView([-1, 0, 0]), 270);
+  assert.equal(rotationFromGravityView([0.05, 0.05, -0.99]), null);
+
+  assert.equal(rollPoseForRotation(0), null);
+  for (const r of [90, 180, 270]) {
+    const pose = rollPoseForRotation(r);
+    const m = m4FromRtRowMajor(pose.R, pose.t);
+    const gOut = m4TransformDir(m, gravityViewForRotation(r));
+    assertClose(gOut[0], 0, 1e-6);
+    assertClose(gOut[1], -1, 1e-6);
+    assertClose(gOut[2], 0, 1e-6);
+    const fwd = m4TransformDir(m, [0, 0, -1]);
+    assertClose(fwd[0], 0, 1e-6);
+    assertClose(fwd[1], 0, 1e-6);
+    assertClose(fwd[2], -1, 1e-6);
+  }
+
+  // effectiveGravityView keeps agreeing pitched IMU, overrides 90-deg-wrong or missing IMU.
+  const pitched = v3Norm([0.92, 0.05, -0.38]);
+  const kept = effectiveGravityView(pitched, 90);
+  assertClose(kept[2], pitched[2], 1e-6);
+  assert.deepEqual(effectiveGravityView([0, -1, 0], 90), [1, 0, 0]);
+  assert.deepEqual(effectiveGravityView(null, 270), [-1, 0, 0]);
+
+  // detectFloorPlaneAtSeed fits a sideways floor (x = +1.2, camera at origin) even with wrong upHint.
+  const rng = makeRng(42);
+  const pts = [];
+  for (let i = 0; i < 600; i++) {
+    pts.push(1.2 + randGauss(rng) * 0.004, (rng() - 0.5) * 2.4, -1.0 - rng() * 2.0);
+  }
+  // Add a nearby dense wall at y = 0.6 and random clutter.
+  for (let i = 0; i < 600; i++) {
+    pts.push((rng() - 0.5) * 2.0, 0.6 + randGauss(rng) * 0.004, -1.0 - rng() * 2.0);
+  }
+  const buf = new Float32Array(pts);
+  const plane = detectFloorPlaneAtSeed(buf, buf.length / 3, [1.2, 0.0, -2.0], {
+    cameraOrigin: [0, 0, 0],
+    upHint: [0, 1, 0], // deliberately 90 deg wrong
+  });
+  assert.ok(plane, 'seeded floor plane should be found without IMU gating');
+  assertClose(plane.normal[0], -1, 0.02, 'normal must point toward camera at origin');
+  assertClose(plane.normal[1], 0, 0.02);
+  assertClose(plane.normal[2], 0, 0.02);
+  assert.ok(plane.inliers >= 500);
+
+  // Upside-down floor snap rolls 180 deg around Z, keeping -Z forward.
+  const snap = computeFloorSnapTransform({ normal: [1e-7, -1, 0], point: [0, 1.3, -2] }, null, 0);
+  const fwdAfter = m4TransformDir(snap, [0, 0, -1]);
+  assertClose(fwdAfter[2], -1, 1e-4, 'upside-down snap must preserve -Z forward');
+  const ptAfter = m4TransformPoint(snap, [0, 1.3, -2]);
+  assertClose(ptAfter[1], 0, 1e-5);
 });
 
 console.log(`ALL ${passed} TESTS PASSED`);

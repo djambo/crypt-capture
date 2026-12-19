@@ -21,7 +21,8 @@ import numpy as np
 
 from central.calibration import JointTracker, solve_skeleton
 from node.pose import (COCO_JOINTS, JointSmoother, OneEuro, PoseWorker,
-                       decode_movenet, letterbox, sample_depth)
+                       decode_movenet, letterbox, rotate_image_cw,
+                       sample_depth, unrotate_point_cw)
 from node.sim_node import (parse_pose, project_keypoints,
                            skeleton_world_joints, world_to_view)
 from protocol.frame import encode_pose, read_message
@@ -495,12 +496,117 @@ def test_pose_worker_joint_subset():
     print("PoseWorker joint subset: OK (%s)" % sorted(ids))
 
 
+def test_pose_rotation_roundtrip():
+    """rotate_image_cw, unrotate_point_cw, and decode_movenet invert cleanly
+    for all 4 quarter-turns on a non-square 640x576 image (asymmetric pad)."""
+    h, w = 576, 640
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    u_raw, v_raw = 500, 120
+    rgb[v_raw, u_raw] = (255, 0, 0)
+    for rot in (0, 90, 180, 270):
+        rimg = rotate_image_cw(rgb, rot)
+        assert rimg.flags["C_CONTIGUOUS"]
+        ys, xs = np.where(rimg[:, :, 0] == 255)
+        assert len(xs) == 1
+        u_back, v_back = unrotate_point_cw(float(xs[0]), float(ys[0]), w, h, rot)
+        assert abs(u_back - u_raw) < 1e-6 and abs(v_back - v_raw) < 1e-6, (
+            rot, u_back, v_back)
+
+        # Letterbox + rotate square + decode_movenet round-trip.
+        sq, scale, px, py = letterbox(rgb, 192)
+        sx = u_raw * scale + px
+        sy = v_raw * scale + py
+        if rot == 0:
+            rx, ry = sx, sy
+        elif rot == 90:
+            rx, ry = (192 - 1) - sy, sx
+        elif rot == 180:
+            rx, ry = (192 - 1) - sx, (192 - 1) - sy
+        else:
+            rx, ry = sy, (192 - 1) - sx
+        raw = np.zeros((1, 1, COCO_JOINTS, 3), dtype=np.float32)
+        raw[0, 0, 0] = (ry / 192.0, rx / 192.0, 0.9)
+        kps = decode_movenet(raw, scale, px, py, 192, rotation=rot)
+        _, u_dec, v_dec, conf = kps[0]
+        assert abs(conf - 0.9) < 1e-6
+        assert abs(u_dec - u_raw) < 1e-3 and abs(v_dec - v_raw) < 1e-3, (
+            rot, u_dec, v_dec)
+    print("pose rotation round-trip (0/90/180/270): OK")
+
+
+def test_pose_worker_rotation():
+    """PoseWorker rotates input upright for inference, unrotates keypoints back
+    to raw image coords, and samples depth at the unrotated pixel."""
+    h, w = 576, 640
+    # Put a bright red marker at raw (u=80, v=200) (left side -> top after 90 CW).
+    color = np.zeros((h, w, 4), dtype=np.uint8)
+    color[200, 80] = (0, 0, 255, 255)  # BGRA red
+    depth = np.full((h, w), 3000, dtype=np.uint16)
+    depth[197:204, 77:84] = 1750
+
+    seen_shapes = []
+
+    class _MarkerEstimator(object):
+        def infer(self, rgb):
+            seen_shapes.append(rgb.shape)
+            ys, xs = np.where(rgb[:, :, 0] == 255)
+            assert len(xs) == 1
+            mx, my = float(xs[0]), float(ys[0])
+            return [(0, mx, my, 0.95),
+                    (5, mx, my, 0.9), (6, mx, my, 0.9),
+                    (11, mx, my, 0.9), (12, mx, my, 0.9)]
+
+    emitted = []
+    worker = PoseWorker(_MarkerEstimator(), emitted.append, min_conf=0.2,
+                        smooth=False, label="test rot")
+    worker.set_rotation(90)
+    deadline = time.time() + 3.0
+    while not emitted and time.time() < deadline:
+        worker.submit(color, depth)
+        time.sleep(0.01)
+    worker.stop()
+    assert emitted and seen_shapes[0] == (640, 576, 3), seen_shapes
+    jid, u, v, z, _ = emitted[0][0]
+    assert jid == 0 and abs(u - 80.0) < 1e-3 and abs(v - 200.0) < 1e-3, (u, v)
+    assert abs(z - 1.75) < 1e-3, z
+    print("PoseWorker rotation: OK")
+
+
+def test_solve_skeleton_vertical_gravities():
+    """solve_skeleton(..., gravities=...) levels a 90 CW / 90 CCW ref camera."""
+    for roll_ref, roll_other in ((90.0, -90.0), (-90.0, 90.0)):
+        R0, t0 = parse_pose("0,0,1.2,0,-10,%g" % roll_ref)
+        R1, t1 = parse_pose("55,1.3,1.2,-0.7,-8,%g" % roll_other)
+        poses = {0: (np.array(R0), np.array(t0)),
+                 1: (np.array(R1), np.array(t1))}
+        tr = JointTracker(min_conf=0.5)
+        for k in range(90):
+            tk = k / 15.0
+            world = skeleton_world_joints(tk * 3.0)
+            for sid, (R_vw, t_vw) in poses.items():
+                joints = [(jid, R_vw.T.dot(np.array(pw) - t_vw), 0.9)
+                          for jid, pw in world.items()]
+                tr.add(sid, tk, joints)
+        gravs = {sid: R_vw.T.dot([0.0, -1.0, 0.0])
+                 for sid, (R_vw, _) in poses.items()}
+        rig = solve_skeleton(tr.tracks, ref=0, gravities=gravs)
+        assert set(rig) == {0, 1}
+        for sid in (0, 1):
+            g_world = np.asarray(rig[sid]["R"]).dot(gravs[sid])
+            assert np.allclose(g_world, [0.0, -1.0, 0.0], atol=1e-4), (
+                roll_ref, sid, g_world)
+    print("solve_skeleton vertical gravities: OK")
+
+
 if __name__ == "__main__":
     test_cpos_roundtrip()
     test_joint_tracker()
     test_solve_skeleton()
     test_sim_projection_roundtrip()
     test_letterbox_decode()
+    test_pose_rotation_roundtrip()
+    test_pose_worker_rotation()
+    test_solve_skeleton_vertical_gravities()
     test_sample_depth()
     test_movenet_estimator()
     test_one_euro()

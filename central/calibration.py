@@ -640,8 +640,8 @@ def level_rotation(gravity_view):
     d = np.array([0.0, -1.0, 0.0])
     v = np.cross(g, d)
     c = float(g.dot(d))
-    if c < -1.0 + 1e-9:                  # g points straight UP: 180° about X
-        return np.diag([1.0, -1.0, -1.0])
+    if c < -1.0 + 1e-9:                  # g points straight UP: 180° roll about Z
+        return np.diag([-1.0, -1.0, 1.0])
     vx = np.array([[0.0, -v[2], v[1]],
                    [v[2], 0.0, -v[0]],
                    [-v[1], v[0], 0.0]])
@@ -749,11 +749,16 @@ class JointTracker:
                 for sid, per in self.tracks.items()}
 
 
-def solve_skeleton(tracks, ref=None, max_dt=0.05, min_pairs=60):
+def solve_skeleton(tracks, ref=None, max_dt=0.05, min_pairs=60,
+                   gravities=None):
     """Solve every sensor's rigid transform into the reference sensor's frame
     from matched per-joint tracks.
 
     tracks: {sensor_id: {joint_id: [(t, p), ...]}} (JointTracker.tracks).
+    gravities: optional {sensor_id: view-frame gravity (down)}. When given, the
+        whole solution is post-rotated by the REFERENCE sensor's leveling so a
+        tilted or vertically mounted reference camera produces an upright world
+        frame (matching solve_rig and solve_rough).
     Correspondences are paired per joint by nearest timestamp, then stacked
     across all joints into one closed-form solve_rigid per sensor. Returns the
     solve_rig()-shaped dict; sensors with < min_pairs total matched joint
@@ -786,6 +791,11 @@ def solve_skeleton(tracks, ref=None, max_dt=0.05, min_pairs=60):
             continue
         R, t, rms = solve_rigid(A, B)
         out[sid] = {"R": R, "t": t, "rms": rms, "pairs": int(A.shape[0])}
+    if gravities is not None:
+        L = level_rotation(gravities.get(ref, (0.0, -1.0, 0.0)))
+        for s in out.values():
+            s["R"] = L.dot(np.asarray(s["R"], dtype=np.float64))
+            s["t"] = L.dot(np.asarray(s["t"], dtype=np.float64))
     return out
 
 
@@ -834,72 +844,299 @@ class FloorSampler:
         return {sid: np.vstack(chunks) for sid, chunks in self.samples.items()}
 
 
-def fit_floor(points, up_hint, band=0.10, refine_tol=0.02, min_inliers=300,
-              max_tilt_deg=30.0):
-    """Fit the floor plane in a cloud: the lowest dense band of points along
-    the up hint, refined by least squares. Returns (normal (3,), centroid (3,),
-    rms, inliers) with the normal oriented along up, or (None, None, None, 0)
-    if there is no credible floor (too few points in the band, or the fitted
-    plane tilts more than max_tilt_deg from the hint — probably a wall)."""
+def _fit_plane_ols(pts):
+    """Orthogonal least-squares plane (unit normal, centroid) or (None, None)
+    if fewer than 3 points or degenerate/collinear."""
+    if pts.shape[0] < 3:
+        return None, None
+    c = pts.mean(axis=0)
+    d = pts - c
+    evals, V = np.linalg.eigh(d.T.dot(d))
+    if not (evals[1] > 1e-10 and np.isfinite(evals[2])):
+        return None, None
+    n = V[:, 0]
+    nn = np.linalg.norm(n)
+    if nn < 1e-12:
+        return None, None
+    return n / nn, c
+
+
+def _lowest_supported_height(proj):
+    """Histogram `proj` (128 bins) to find the lowest elevation with real
+    point support, ignoring isolated stray outliers below the floor while still
+    catching tilted floors spread across adjacent thin bins."""
+    h_min = float(proj.min())
+    h_max = float(proj.max())
+    if h_max <= h_min + 1e-3:
+        return h_min
+    nb = 128
+    bin_h = (h_max - h_min) / nb
+    hist, _ = np.histogram(proj, bins=nb, range=(h_min, h_max))
+    min_support = max(10.0, proj.shape[0] * 0.01)
+    win_bins = max(1, min(8, int(round(0.06 / bin_h))))
+    win_sum = 0
+    for b in range(nb):
+        win_sum += int(hist[b])
+        if b >= win_bins:
+            win_sum -= int(hist[b - win_bins])
+        if hist[b] >= min_support:
+            return h_min + (b + 0.5) * bin_h
+        if win_sum >= min_support:
+            start = max(0, b - win_bins + 1)
+            while start < b and hist[start] == 0:
+                start += 1
+            return h_min + (start + 0.5) * bin_h
+    return h_min
+
+
+def fit_floor(points, up_hint, band=0.35, refine_tol=0.025, min_inliers=300,
+              max_tilt_deg=40.0, min_inlier_frac=0.2, iters=250,
+              max_ransac_points=6000, seed=0):
+    """Fit the floor plane in a cloud via lower-bounded height gating, RANSAC,
+    and orthogonal least-squares refinement (matching the viewer's
+    floor_detector.js). Returns (normal (3,), centroid (3,), rms, inliers) with
+    the normal oriented along `up_hint`, or (None, None, None, 0) if no
+    credible floor plane lies within `max_tilt_deg` of `up_hint`."""
     W = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-    u = np.asarray(up_hint, dtype=np.float64).reshape(3)
-    n_u = np.linalg.norm(u)
-    u = np.array([0.0, 1.0, 0.0]) if n_u < 1e-9 else u / n_u
+    if W.shape[0] == 0:
+        return None, None, None, 0
+    finite = np.all(np.isfinite(W), axis=1)
+    if not np.all(finite):
+        W = W[finite]
     if W.shape[0] < min_inliers:
         return None, None, None, 0
+
+    u = np.asarray(up_hint, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(u)):
+        u = np.array([0.0, 1.0, 0.0])
+    n_u = np.linalg.norm(u)
+    u = np.array([0.0, 1.0, 0.0]) if n_u < 1e-9 else u / n_u
+    min_dot = float(np.cos(np.radians(max_tilt_deg)))
+
     proj = W.dot(u)
-    lvl = np.percentile(proj, 2.0)          # the lowest points = the floor
-    m = proj <= lvl + band
-    n = u
-    c = None
-    for _ in range(3):
-        P = W[m]
-        if P.shape[0] < min_inliers:
-            return None, None, None, 0
-        c = P.mean(axis=0)
-        d = P - c
-        _w, V = np.linalg.eigh(d.T.dot(d))
-        n = V[:, 0]                          # smallest-variance direction
-        if n.dot(u) < 0:
+    lvl = _lowest_supported_height(proj)
+    gate = (proj >= lvl - refine_tol * 3.0) & (proj <= lvl + band)
+    G = W[gate]
+    if G.shape[0] < min(min_inliers, 50):
+        return None, None, None, 0
+
+    if max_ransac_points > 0 and G.shape[0] > max_ransac_points:
+        idx = np.linspace(0, G.shape[0] - 1, max_ransac_points).astype(np.int64)
+        Rpts = G[idx]
+    else:
+        Rpts = G
+
+    rn = Rpts.shape[0]
+    rng = np.random.RandomState(seed)
+    best_n = None
+    best_d = 0.0
+    best_cnt = 0
+    for _ in range(int(iters)):
+        tri = rng.choice(rn, 3, replace=False)
+        a, b, c_pt = Rpts[tri[0]], Rpts[tri[1]], Rpts[tri[2]]
+        n = np.cross(b - a, c_pt - a)
+        ln = float(np.linalg.norm(n))
+        if ln < 1e-6:
+            continue
+        n = n / ln
+        du = float(n.dot(u))
+        if du < 0.0:
             n = -n
-        m = np.abs((W - c).dot(n)) < refine_tol
-    P = W[m]
+            du = -du
+        if du < min_dot:
+            continue
+        d = -float(n.dot(a))
+        cnt = int(np.count_nonzero(np.abs(Rpts.dot(n) + d) < refine_tol))
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_n = n
+            best_d = d
+
+    if best_n is None:
+        return None, None, None, 0
+
+    g_mask = np.abs(G.dot(best_n) + best_d) < refine_tol
+    if int(np.count_nonzero(g_mask)) < max(3, G.shape[0] * min_inlier_frac):
+        return None, None, None, 0
+
+    n, c = _fit_plane_ols(G[g_mask])
+    if n is None:
+        return None, None, None, 0
+    if n.dot(u) < 0.0:
+        n = -n
+    if float(n.dot(u)) < min_dot:
+        return None, None, None, 0
+
+    # Refine across all valid points so a tilted floor rising above `band`
+    # contributes its full baseline.
+    for _ in range(2):
+        w_mask = np.abs((W - c).dot(n)) < refine_tol
+        P = W[w_mask]
+        n2, c2 = _fit_plane_ols(P)
+        if n2 is None:
+            break
+        if n2.dot(u) < 0.0:
+            n2 = -n2
+        if float(n2.dot(u)) < min_dot:
+            break
+        n, c = n2, c2
+
+    P = W[np.abs((W - c).dot(n)) < refine_tol]
     if P.shape[0] < min_inliers:
         return None, None, None, 0
-    rms = float(np.sqrt(np.mean(((P - c).dot(n)) ** 2)))
-    tilt = np.degrees(np.arccos(np.clip(n.dot(u), -1.0, 1.0)))
-    if tilt > max_tilt_deg:
+    g_inl = int(np.count_nonzero(np.abs((G - c).dot(n)) < refine_tol))
+    if g_inl < max(3, G.shape[0] * min_inlier_frac):
         return None, None, None, 0
+    rms = float(np.sqrt(np.mean(((P - c).dot(n)) ** 2)))
     return n, c, rms, int(P.shape[0])
 
 
-def solve_floor_level(samples, up_hints, rig=None, ref=None):
+def fit_floor_at_seed(points, seed_point, camera_origin=(0.0, 0.0, 0.0),
+                      up_hint=None, radii=(0.45, 0.85), refine_tol=0.025,
+                      seed_tol=0.05, min_local_inliers=25, min_inliers=80,
+                      min_local_frac=0.2, iters=250, seed=0):
+    """Fit the dominant plane passing near a user-picked 3D `seed_point` (no
+    IMU tilt rejection). Searches a local sphere around the seed, refines over
+    all coplanar points in `points` while keeping the seed on the plane, and
+    orients the normal toward `camera_origin` (the camera sits above the floor).
+    Returns (normal (3,), centroid (3,), rms, inliers) or (None, None, None, 0).
+    """
+    W = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    s = np.asarray(seed_point, dtype=np.float64).reshape(3)
+    if W.shape[0] == 0 or not np.all(np.isfinite(s)):
+        return None, None, None, 0
+    finite = np.all(np.isfinite(W), axis=1)
+    if not np.all(finite):
+        W = W[finite]
+    if W.shape[0] < min_inliers:
+        return None, None, None, 0
+
+    d2 = np.sum((W - s) ** 2, axis=1)
+    rng = np.random.RandomState(seed)
+    best_n = None
+    best_c = None
+    for rad in radii:
+        L = W[d2 <= float(rad) ** 2]
+        if L.shape[0] < min_local_inliers:
+            continue
+        if L.shape[0] > 4000:
+            idx = np.linspace(0, L.shape[0] - 1, 4000).astype(np.int64)
+            Rpts = L[idx]
+        else:
+            Rpts = L
+        rn = Rpts.shape[0]
+        bn = None
+        bd = 0.0
+        bcnt = 0
+        for _ in range(int(iters)):
+            tri = rng.choice(rn, 3, replace=False)
+            a, b, c_pt = Rpts[tri[0]], Rpts[tri[1]], Rpts[tri[2]]
+            n = np.cross(b - a, c_pt - a)
+            ln = float(np.linalg.norm(n))
+            if ln < 1e-6:
+                continue
+            n = n / ln
+            d = -float(n.dot(a))
+            if abs(float(n.dot(s)) + d) > seed_tol:
+                continue
+            cnt = int(np.count_nonzero(np.abs(Rpts.dot(n) + d) < refine_tol))
+            if cnt > bcnt:
+                bcnt = cnt
+                bn = n
+                bd = d
+        if bn is None:
+            continue
+        l_mask = np.abs(L.dot(bn) + bd) < refine_tol
+        l_cnt = int(np.count_nonzero(l_mask))
+        if l_cnt < max(min_local_inliers, L.shape[0] * min_local_frac):
+            continue
+        n1, c1 = _fit_plane_ols(L[l_mask])
+        if n1 is None or abs(float((s - c1).dot(n1))) > seed_tol * 1.5:
+            continue
+        best_n, best_c = n1, c1
+        break
+
+    if best_n is None:
+        return None, None, None, 0
+
+    n, c = best_n, best_c
+    for _ in range(2):
+        P = W[np.abs((W - c).dot(n)) < refine_tol]
+        n2, c2 = _fit_plane_ols(P)
+        if n2 is None:
+            break
+        if abs(float((s - c2).dot(n2))) > seed_tol * 1.5:
+            break
+        n, c = n2, c2
+
+    P = W[np.abs((W - c).dot(n)) < refine_tol]
+    if P.shape[0] < min_inliers:
+        return None, None, None, 0
+
+    # Orient normal toward the camera (always on the upper side of the floor).
+    oriented = False
+    if camera_origin is not None:
+        cam = np.asarray(camera_origin, dtype=np.float64).reshape(3)
+        if np.all(np.isfinite(cam)):
+            dc = float((cam - c).dot(n))
+            if abs(dc) > 1e-3:
+                if dc < 0.0:
+                    n = -n
+                oriented = True
+    if not oriented and up_hint is not None:
+        u = np.asarray(up_hint, dtype=np.float64).reshape(3)
+        if np.all(np.isfinite(u)) and float(n.dot(u)) < 0.0:
+            n = -n
+
+    rms = float(np.sqrt(np.mean(((P - c).dot(n)) ** 2)))
+    return n, c, rms, int(P.shape[0])
+
+
+def solve_floor_level(samples, up_hints, rig=None, ref=None, seeds=None,
+                      initial_rotations=None, target_y=None):
     """Per-sensor floor leveling composed onto an existing rig solution.
 
     samples:  {sensor_id: (N,3) RAW view-frame points} (floor in view!).
-    up_hints: {sensor_id: world-frame up unit vector} (e.g. -R_i·gravity_i;
-              missing -> (0,1,0)).
+    up_hints: {sensor_id: up unit vector in each sensor's starting frame (R0)}
+              (e.g. -R0·gravity_i; missing -> (0,1,0)).
     rig:      existing {sensor_id: {"R","t",...}} or None (uncalibrated).
+    seeds:    optional {sensor_id: (x,y,z)} user-picked floor points in RAW
+              view frame. When provided, only seeded sensors are fitted (via
+              fit_floor_at_seed, without IMU tilt gating); others stay as-is.
+    initial_rotations: optional {sensor_id: 0|90|180|270} CW roll applied as
+              R0 for sensors NOT yet in `rig`, so a vertical camera unrolls
+              about its own optical axis before the small pitch/roll correction.
+    target_y: optional common world floor height (e.g. 0.0). When None, keeps
+              the reference sensor's fitted floor centroid Y.
 
-    For each sensor with a credible floor fit: map its sample into the current
-    world frame, fit the floor there, and compose a correction that rotates
-    that floor's normal onto +Y about the floor centroid and shifts it to the
-    REFERENCE sensor's floor height — every fitted floor ends up flat and
-    coplanar. Sensors without a fit keep their existing entry (if any).
     Returns the merged solution dict; "rms" is the plane-fit rms and "pairs"
     the inlier count for floor-levelled sensors.
     """
+    from node import camera_modes
     rig = rig or {}
+    init_rots = initial_rotations or {}
     fits = {}
     for sid, pts in samples.items():
+        if seeds is not None and sid not in seeds:
+            continue
         prev = rig.get(sid)
         if prev is not None:
             R0 = np.asarray(prev["R"], dtype=np.float64)
             t0 = np.asarray(prev["t"], dtype=np.float64)
         else:
-            R0, t0 = np.eye(3), np.zeros(3)
+            rot = init_rots.get(sid, 0)
+            R0 = np.asarray(camera_modes.roll_matrix_view(rot),
+                            dtype=np.float64)
+            t0 = np.zeros(3)
         W = np.asarray(pts, dtype=np.float64).dot(R0.T) + t0
-        n, c, rms, inliers = fit_floor(W, up_hints.get(sid, (0.0, 1.0, 0.0)))
+        hint = up_hints.get(sid, (0.0, 1.0, 0.0))
+        if seeds is not None:
+            seed_raw = np.asarray(seeds[sid], dtype=np.float64).reshape(3)
+            seed_w = R0.dot(seed_raw) + t0
+            n, c, rms, inliers = fit_floor_at_seed(
+                W, seed_w, camera_origin=t0, up_hint=hint)
+        else:
+            n, c, rms, inliers = fit_floor(W, hint)
         if n is None:
             continue
         fits[sid] = (R0, t0, n, c, rms, inliers)
@@ -907,8 +1144,7 @@ def solve_floor_level(samples, up_hints, rig=None, ref=None):
         return {}
     if ref is None or ref not in fits:
         ref = min(fits)
-    # Common floor height: the reference sensor's floor centroid stays put.
-    h = float(fits[ref][3][1])
+    h = float(target_y) if target_y is not None else float(fits[ref][3][1])
     up = np.array([0.0, 1.0, 0.0])
     out = dict(rig)                          # unsolved sensors keep old entries
     for sid, (R0, t0, n, c, rms, inliers) in fits.items():
@@ -916,7 +1152,7 @@ def solve_floor_level(samples, up_hints, rig=None, ref=None):
         v = np.cross(n, up)
         cos = float(n.dot(up))
         if cos < -1.0 + 1e-9:
-            Rc = np.diag([1.0, -1.0, -1.0])
+            Rc = np.diag([-1.0, -1.0, 1.0])
         else:
             vx = np.array([[0.0, -v[2], v[1]],
                            [v[2], 0.0, -v[0]],

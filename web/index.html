@@ -98,6 +98,13 @@
       </div>
     </div>
     <p id="feedsNote" class="feeds-note" hidden></p>
+    <div id="feedsPickBar" class="feeds-pick-bar" role="status" aria-live="polite" hidden>
+      <span id="feedsPickText" class="feeds-pick-bar__text">Click the floor in a feed.</span>
+      <div class="feeds-pick-bar__actions">
+        <button type="button" id="btnFeedsPickApply" class="seg-btn feeds-pick-bar__btn" hidden>Apply</button>
+        <button type="button" id="btnFeedsPickCancel" class="seg-btn feeds-pick-bar__btn">Cancel</button>
+      </div>
+    </div>
     <p id="feedsEmpty" class="hint-text" hidden>No active sensors.</p>
     <div id="feedsGrid" class="feeds-grid" data-cols="3"></div>
     <section id="feedsExposureSection" class="feeds-exposure" hidden>
@@ -1023,8 +1030,9 @@
             <button type="button" id="btnRoughAlign" class="opt-btn action-btn" title="10 s rough alignment (no props). Capture background first, then have one person walk a slow L visible to every camera. Auto-upgrades to skeleton joints when streamed.">Rough Align</button>
             <button type="button" id="btnFineAlign" class="opt-btn action-btn" title="30 s stop-and-go wand pass with a marker ball. Capture background first and set the measured ball radius below.">Fine Align</button>
             <button type="button" id="btnDetectFloor" class="opt-btn" title="Fit the floor plane and snap it flat onto y = 0 using IMU gravity as the up hint. Levels each camera at the relay on uncalibrated or rough multi-camera rigs.">Detect Floor</button>
-            <button type="button" id="btnResetAlign" class="opt-btn opt-btn--danger" title="Cancel any running pass and clear the applied rig calibration back to raw camera frames.">Reset</button>
+            <button type="button" id="btnPickFloor" class="opt-btn" aria-pressed="false" title="Open Sensor Feeds and click a visible patch of floor to fit and level it to y = 0 without relying on the IMU.">Pick Floor</button>
           </div>
+          <button type="button" id="btnResetAlign" class="opt-btn opt-btn--danger toggle-btn--full" title="Cancel any running pass and clear the applied rig calibration back to raw camera frames.">Reset</button>
 
           <div class="field-row">
             <label for="inputBallRadius" class="field-label">Ball Radius (cm)</label>

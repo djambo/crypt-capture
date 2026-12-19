@@ -13,7 +13,13 @@
 // (NOT world space and NOT view space). Rotate by the 3x3 rotation of
 // composeDepthToWorld(rig, captureMat) to obtain scene-world normals.
 
-import { depthToWorldToViewRig, flattenR9 } from '../engine/math3d.js';
+import {
+  composeGridToWorld,
+  depthToWorldToViewRig,
+  flattenR9,
+  normalizeRotationCw,
+  parseRotationMode,
+} from '../engine/math3d.js';
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
@@ -864,6 +870,21 @@ export function normalizeSensorCalib(msg, existingCalib = null) {
     color,
   };
 
+  const rawRotMode = msg.rotation_mode !== undefined ? msg.rotation_mode : msg.rotationMode;
+  const parsedRotMode = parseRotationMode(rawRotMode);
+  if (parsedRotMode !== null) {
+    calib.rotationMode = parsedRotMode;
+  } else if (existingCalib && existingCalib.rotationMode !== undefined) {
+    calib.rotationMode = existingCalib.rotationMode;
+  }
+  if (msg.rotation !== undefined && msg.rotation !== null) {
+    calib.rotation = normalizeRotationCw(msg.rotation);
+  } else if (typeof calib.rotationMode === 'number') {
+    calib.rotation = calib.rotationMode;
+  } else if (existingCalib && existingCalib.rotation !== undefined) {
+    calib.rotation = normalizeRotationCw(existingCalib.rotation);
+  }
+
   if (existingCalib && existingCalib.key === key && existingCalib.xyTable) {
     calib.xyTable = existingCalib.xyTable;
   } else if (msg.xyTable && msg.key === key) {
@@ -1625,7 +1646,9 @@ export function renderNormalizedFrameFeed(canvas, frame, channel = 'depth', opts
     maxWidth = FEED_W,
     maxHeight = FEED_H,
     irMode = false,
+    rotation = 0,
   } = opts || {};
+  const rotCw = normalizeRotationCw(rotation);
 
   // Reuse K4aDataset's rich barrel-distorted floor + NFOV mask when provided.
   if (frame && frame.isDemo && frame.magic === 'K4AS' && dataset && typeof dataset.renderSensorFeed2D === 'function') {
@@ -1642,6 +1665,17 @@ export function renderNormalizedFrameFeed(canvas, frame, channel = 'depth', opts
       width: frame.gridW,
       height: frame.gridH,
       note: null,
+      viewport: {
+        dx: 0,
+        dy: 0,
+        dw: cw,
+        dh: ch,
+        cw,
+        ch,
+        rotCw: 0,
+        gridW: frame.gridW,
+        gridH: frame.gridH,
+      },
     };
   }
 
@@ -1917,30 +1951,55 @@ export function renderNormalizedFrameFeed(canvas, frame, channel = 'depth', opts
     }
   }
 
-  if (cw === bw && ch === bh) {
+  const swapped = rotCw === 90 || rotCw === 270;
+  const rw = swapped ? bh : bw;
+  const rh = swapped ? bw : bh;
+  let dx = 0;
+  let dy = 0;
+  let dw = cw;
+  let dh = ch;
+  if (preserveAspect && !(rotCw === 0 && cw === bw && ch === bh)) {
+    const fit = Math.min(cw / rw, ch / rh);
+    dw = Math.max(1, Math.round(rw * fit));
+    dh = Math.max(1, Math.round(rh * fit));
+    dx = Math.floor((cw - dw) * 0.5);
+    dy = Math.floor((ch - dh) * 0.5);
+  }
+
+  if (rotCw === 0 && cw === bw && ch === bh) {
     ctx.putImageData(scratch.imageData, 0, 0);
   } else if (scratch.offCtx && typeof ctx.drawImage === 'function') {
     scratch.offCtx.putImageData(scratch.imageData, 0, 0);
     const prevSmooth = ctx.imageSmoothingEnabled;
-    if (preserveAspect) {
-      const fit = Math.min(cw / bw, ch / bh);
-      const dw = Math.max(1, Math.round(bw * fit));
-      const dh = Math.max(1, Math.round(bh * fit));
-      const dx = Math.floor((cw - dw) * 0.5);
-      const dy = Math.floor((ch - dh) * 0.5);
-      if ((dx > 0 || dy > 0 || dw < cw || dh < ch) && typeof ctx.fillRect === 'function') {
-        ctx.fillStyle = '#05070a';
-        ctx.fillRect(0, 0, cw, ch);
-      }
-      ctx.imageSmoothingEnabled = dw < bw || dh < bh;
-      ctx.drawImage(scratch.offscreen, dx, dy, dw, dh);
+    if ((dx > 0 || dy > 0 || dw < cw || dh < ch) && typeof ctx.fillRect === 'function') {
+      ctx.fillStyle = '#05070a';
+      ctx.fillRect(0, 0, cw, ch);
+    }
+    const uw = swapped ? dh : dw;
+    const uh = swapped ? dw : dh;
+    ctx.imageSmoothingEnabled = uw < bw || uh < bh;
+    if (
+      rotCw !== 0 &&
+      typeof ctx.save === 'function' &&
+      typeof ctx.translate === 'function' &&
+      typeof ctx.rotate === 'function' &&
+      typeof ctx.restore === 'function'
+    ) {
+      ctx.save();
+      ctx.translate(dx + dw * 0.5, dy + dh * 0.5);
+      ctx.rotate((rotCw * Math.PI) / 180);
+      ctx.drawImage(scratch.offscreen, -uw * 0.5, -uh * 0.5, uw, uh);
+      ctx.restore();
     } else {
-      ctx.imageSmoothingEnabled = cw < bw || ch < bh;
-      ctx.drawImage(scratch.offscreen, 0, 0, cw, ch);
+      ctx.drawImage(scratch.offscreen, dx, dy, dw, dh);
     }
     ctx.imageSmoothingEnabled = prevSmooth;
   } else {
     ctx.putImageData(scratch.imageData, 0, 0);
+    dx = 0;
+    dy = 0;
+    dw = Math.min(cw, bw);
+    dh = Math.min(ch, bh);
   }
 
   let note = null;
@@ -1958,7 +2017,225 @@ export function renderNormalizedFrameFeed(canvas, frame, channel = 'depth', opts
     width: gridW,
     height: gridH,
     note,
+    viewport: { dx, dy, dw, dh, cw, ch, rotCw, gridW, gridH },
   };
+}
+
+/**
+ * Map a canvas-buffer coordinate `(cx, cy)` inside a rendered 2D feed `viewport`
+ * back to unrotated raw grid coordinates `{ u, v, nu, nv }`.
+ * Returns `null` when the point lies outside the displayed image rectangle.
+ */
+export function feedCanvasPointToGrid(cx, cy, viewport) {
+  if (!viewport || !Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+  const { dx = 0, dy = 0, dw = 0, dh = 0, gridW = 0, gridH = 0 } = viewport;
+  if (!(dw > 0 && dh > 0 && gridW > 0 && gridH > 0)) return null;
+  const rx = (cx - dx) / dw;
+  const ry = (cy - dy) / dh;
+  if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null;
+
+  const rotCw = normalizeRotationCw(viewport.rotCw);
+  let nu = rx;
+  let nv = ry;
+  if (rotCw === 90) {
+    nu = ry;
+    nv = 1 - rx;
+  } else if (rotCw === 180) {
+    nu = 1 - rx;
+    nv = 1 - ry;
+  } else if (rotCw === 270) {
+    nu = 1 - ry;
+    nv = rx;
+  }
+  const u = Math.min(gridW - 1, Math.max(0, Math.floor(nu * gridW)));
+  const v = Math.min(gridH - 1, Math.max(0, Math.floor(nv * gridH)));
+  return { u, v, nu, nv };
+}
+
+/**
+ * Map normalized unrotated raw grid coordinates `(nu, nv)` in `[0, 1]` to
+ * canvas-buffer coordinates `{ x, y }` inside a rendered 2D feed `viewport`.
+ */
+export function feedGridToCanvasPoint(nu, nv, viewport) {
+  if (!viewport || !Number.isFinite(nu) || !Number.isFinite(nv)) return null;
+  const { dx = 0, dy = 0, dw = 0, dh = 0 } = viewport;
+  if (!(dw > 0 && dh > 0)) return null;
+
+  const rotCw = normalizeRotationCw(viewport.rotCw);
+  let rx = nu;
+  let ry = nv;
+  if (rotCw === 90) {
+    rx = 1 - nv;
+    ry = nu;
+  } else if (rotCw === 180) {
+    rx = 1 - nu;
+    ry = 1 - nv;
+  } else if (rotCw === 270) {
+    rx = nv;
+    ry = 1 - nu;
+  }
+  return { x: dx + rx * dw, y: dy + ry * dh };
+}
+
+function pickMedianSample(samples, keyFn) {
+  if (samples.length === 0) return null;
+  const inner = samples.filter((s) => s.d2 <= 9);
+  let chosen;
+  if (inner.length >= 3) {
+    chosen = inner;
+  } else {
+    samples.sort((a, b) => a.d2 - b.d2);
+    chosen = samples.slice(0, Math.min(samples.length, 9));
+  }
+  chosen.sort((a, b) => keyFn(a) - keyFn(b));
+  return chosen[chosen.length >> 1];
+}
+
+/**
+ * Sample a valid 3D point in the RAW (pre-rig, pre-preview-roll) depth-view
+ * frame near normalized unrotated grid coordinates `(nu, nv)`.
+ * Supports dense `CPV4` (`depthGrid`), sparse `CPV3` (`u`/`v`/`depthMm`), and
+ * `CPV1`/`CPV2` (`kind === 'xyz'`, inverse-transformed by `displayRig`).
+ */
+export function sampleFrameRawViewPoint(
+  frame,
+  calib,
+  nu,
+  nv,
+  { displayRig = null, radiusPx = 8 } = {}
+) {
+  if (!frame || !Number.isFinite(nu) || !Number.isFinite(nv)) return null;
+  if (nu < 0 || nu > 1 || nv < 0 || nv > 1) return null;
+  const r = Math.max(0, Math.round(Number.isFinite(radiusPx) ? radiusPx : 8));
+  const r2 = r * r;
+
+  if (frame.kind === 'depth') {
+    const gridW = frame.gridW | 0;
+    const gridH = frame.gridH | 0;
+    if (!(gridW > 0 && gridH > 0) || !calib) return null;
+    const xyTable = ensureCalibXyTable(calib);
+    if (!xyTable || !xyTable.xy) return null;
+
+    const u0 = Math.min(gridW - 1, Math.max(0, Math.floor(nu * gridW)));
+    const v0 = Math.min(gridH - 1, Math.max(0, Math.floor(nv * gridH)));
+    const stepU = frame.stepU >= 1 ? frame.stepU : 1;
+    const stepV = frame.stepV >= 1 ? frame.stepV : 1;
+    const fullW = xyTable.width;
+    const fullH = xyTable.height;
+    const xy = xyTable.xy;
+    const samples = [];
+
+    if (frame.depthGrid && !frame.u) {
+      const grid = frame.depthGrid;
+      const vMin = Math.max(0, v0 - r);
+      const vMax = Math.min(gridH - 1, v0 + r);
+      const uMin = Math.max(0, u0 - r);
+      const uMax = Math.min(gridW - 1, u0 + r);
+      for (let vi = vMin; vi <= vMax; vi++) {
+        const dv = vi - v0;
+        const fv = vi * stepV;
+        if (fv >= fullH) continue;
+        const rowOff = vi * gridW;
+        for (let ui = uMin; ui <= uMax; ui++) {
+          const du = ui - u0;
+          const d2 = du * du + dv * dv;
+          if (d2 > r2) continue;
+          const zMm = grid[rowOff + ui];
+          if (!(zMm > 0)) continue;
+          const fu = ui * stepU;
+          if (fu >= fullW) continue;
+          const o4 = (fv * fullW + fu) * 4;
+          if (xy[o4 + 2] < 0.5) continue;
+          samples.push({ d2, zMm, rx: xy[o4], ry: xy[o4 + 1] });
+        }
+      }
+    } else if (frame.u && frame.v && frame.depthMm) {
+      const { u, v, depthMm, flags } = frame;
+      const count = frame.count | 0;
+      for (let i = 0; i < count; i++) {
+        if (flags && (flags[i] & 1) !== 0) continue;
+        const zMm = depthMm[i];
+        if (!(zMm > 0)) continue;
+        const ui = u[i];
+        const vi = v[i];
+        const du = ui - u0;
+        const dv = vi - v0;
+        const d2 = du * du + dv * dv;
+        if (d2 > r2) continue;
+        const fu = ui * stepU;
+        const fv = vi * stepV;
+        if (fu >= fullW || fv >= fullH) continue;
+        const o4 = (fv * fullW + fu) * 4;
+        if (xy[o4 + 2] < 0.5) continue;
+        samples.push({ d2, zMm, rx: xy[o4], ry: xy[o4 + 1] });
+      }
+    }
+
+    const pick = pickMedianSample(samples, (s) => s.zMm);
+    if (!pick) return null;
+    const zM = pick.zMm * 0.001;
+    const gx = pick.rx * zM;
+    const gy = pick.ry * zM;
+    const gz = zM;
+    const m = composeGridToWorld(calib.extrinsic || null, null, null);
+    const out = [
+      m[0] * gx + m[4] * gy + m[8] * gz + m[12],
+      m[1] * gx + m[5] * gy + m[9] * gz + m[13],
+      m[2] * gx + m[6] * gy + m[10] * gz + m[14],
+    ];
+    return Number.isFinite(out[0]) && Number.isFinite(out[1]) && Number.isFinite(out[2]) ? out : null;
+  }
+
+  if (frame.kind === 'xyz' && frame.positions && frame.grid && frame.grid.indices) {
+    const gridW = frame.grid.width | 0;
+    const gridH = frame.grid.height | 0;
+    if (!(gridW > 0 && gridH > 0)) return null;
+    const u0 = Math.min(gridW - 1, Math.max(0, Math.floor(nu * gridW)));
+    const v0 = Math.min(gridH - 1, Math.max(0, Math.floor(nv * gridH)));
+    const totalCells = gridW * gridH;
+    const { positions } = frame;
+    const indices = frame.grid.indices;
+    const t = displayRig && displayRig.t ? displayRig.t : [0, 0, 0];
+    const samples = [];
+    const count = frame.count | 0;
+    for (let i = 0; i < count; i++) {
+      const gi = indices[i];
+      if (gi >= totalCells) continue;
+      const ui = gi % gridW;
+      const vi = (gi - ui) / gridW;
+      const du = ui - u0;
+      const dv = vi - v0;
+      const d2 = du * du + dv * dv;
+      if (d2 > r2) continue;
+      const i3 = i * 3;
+      const x = positions[i3];
+      const y = positions[i3 + 1];
+      const z = positions[i3 + 2];
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      const ox = x - t[0];
+      const oy = y - t[1];
+      const oz = z - t[2];
+      const distSq = ox * ox + oy * oy + oz * oz;
+      if (!(distSq > 0)) continue;
+      samples.push({ d2, distSq, x, y, z });
+    }
+    const pick = pickMedianSample(samples, (s) => s.distSq);
+    if (!pick) return null;
+    if (displayRig && displayRig.R) {
+      const R = flattenR9(displayRig.R);
+      const px = pick.x - t[0];
+      const py = pick.y - t[1];
+      const pz = pick.z - t[2];
+      return [
+        R[0] * px + R[3] * py + R[6] * pz,
+        R[1] * px + R[4] * py + R[7] * pz,
+        R[2] * px + R[5] * py + R[8] * pz,
+      ];
+    }
+    return [pick.x, pick.y, pick.z];
+  }
+
+  return null;
 }
 
 /**

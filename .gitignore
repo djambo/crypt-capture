@@ -12,6 +12,8 @@ avatars/
 calib.json
 # per-rig extrinsic calibration (written by the wand pass, machine-local)
 rig_calib.json
+# per-sensor manual 90-deg rotation overrides (machine-local)
+sensor_rotations.json
 .DS_Store
 models/
 # Optional local offline demo dataset (keeps Jetson auto-updates lightweight)

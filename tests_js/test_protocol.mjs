@@ -25,6 +25,9 @@ import {
   decodeK4as,
   K4aDataset,
   renderNormalizedFrameFeed,
+  feedCanvasPointToGrid,
+  feedGridToCanvasPoint,
+  sampleFrameRawViewPoint,
   exportPointsToPly,
 } from '../web/js/protocol/k4a_data.js';
 
@@ -2192,6 +2195,105 @@ with tempfile.TemporaryDirectory() as tmp:
 
   dw.dispose();
   player.dispose();
+});
+
+await test('Vertical feed rotation mapping, sampleFrameRawViewPoint, and RelayClient rotation/floor-seed commands', () => {
+  // normalizeSensorCalib preserves rotation & rotationMode across updates.
+  const c1 = normalizeSensorCalib({
+    sensor: 1,
+    rotation: 270,
+    rotation_mode: 'auto',
+    depth: { w: 16, h: 12, fx: 16, fy: 16, cx: 8, cy: 6, dist: [] },
+  });
+  assert.equal(c1.rotation, 270);
+  assert.equal(c1.rotationMode, 'auto');
+  const c2 = normalizeSensorCalib({ ...c1, rig: null }, c1);
+  assert.equal(c2.rotation, 270);
+  assert.equal(c2.rotationMode, 'auto');
+  const c3 = normalizeSensorCalib({
+    sensor: 1,
+    rotation: 90,
+    rotation_mode: 90,
+    depth: { w: 16, h: 12, fx: 16, fy: 16, cx: 8, cy: 6, dist: [] },
+  }, c2);
+  assert.equal(c3.rotation, 90);
+  assert.equal(c3.rotationMode, 90);
+
+  // feedGridToCanvasPoint <-> feedCanvasPointToGrid round-trip for 0/90/180/270 with letterboxing.
+  for (const rotCw of [0, 90, 180, 270]) {
+    const vp = { dx: 12, dy: 8, dw: 200, dh: 160, cw: 224, ch: 176, rotCw, gridW: 640, gridH: 576 };
+    const pt = feedGridToCanvasPoint(0.25, 0.75, vp);
+    const back = feedCanvasPointToGrid(pt.x, pt.y, vp);
+    assert.ok(back, `expected inside for rot=${rotCw}`);
+    assert.ok(Math.abs(back.nu - 0.25) < 1e-9, `nu mismatch for rot=${rotCw}`);
+    assert.ok(Math.abs(back.nv - 0.75) < 1e-9, `nv mismatch for rot=${rotCw}`);
+    assert.equal(feedCanvasPointToGrid(4, 50, vp), null);
+    assert.equal(feedCanvasPointToGrid(50, 172, vp), null);
+  }
+  // For rotCw=90, feet on the right of raw image (nu=1, nv=0.5) appear at bottom center (rx=0.5, ry=1).
+  const vp90 = { dx: 0, dy: 0, dw: 288, dh: 320, cw: 288, ch: 320, rotCw: 90, gridW: 320, gridH: 288 };
+  const feet = feedGridToCanvasPoint(1, 0.5, vp90);
+  assert.ok(Math.abs(feet.x - 144) < 1e-9 && Math.abs(feet.y - 320) < 1e-9);
+
+  // sampleFrameRawViewPoint: dense CPV4 (with a single outlier pixel ignored by median).
+  const calib = normalizeSensorCalib({
+    sensor: 0,
+    depth: { w: 16, h: 12, fx: 16, fy: 16, cx: 8, cy: 6, dist: [] },
+  });
+  ensureCalibXyTable(calib);
+  const depthGrid = new Uint16Array(16 * 12);
+  depthGrid.fill(2000);
+  depthGrid[6 * 16 + 8] = 500; // single flying-pixel spike at click center
+  const denseFrame = { kind: 'depth', gridW: 16, gridH: 12, stepU: 1, stepV: 1, count: 192, depthGrid };
+  const pDense = sampleFrameRawViewPoint(denseFrame, calib, 8.5 / 16, 6.5 / 12);
+  assert.ok(pDense && Math.abs(pDense[2] + 2.0) < 1e-3, `expected z=-2.0, got ${pDense}`);
+
+  // Sparse CPV3 depth frame with empty hole returns null when outside radius.
+  const sparseFrame = {
+    kind: 'depth', gridW: 16, gridH: 12, stepU: 1, stepV: 1, count: 1,
+    u: new Uint16Array([12]), v: new Uint16Array([6]), depthMm: new Uint16Array([2000]),
+  };
+  const pSparse = sampleFrameRawViewPoint(sparseFrame, calib, 12.5 / 16, 6.5 / 12, { radiusPx: 2 });
+  assert.ok(pSparse);
+  assert.ok(Math.abs(pSparse[0] - 0.5) < 1e-3 && Math.abs(pSparse[1]) < 1e-3 && Math.abs(pSparse[2] + 2.0) < 1e-3);
+  assert.equal(sampleFrameRawViewPoint(sparseFrame, calib, 0.05, 0.05, { radiusPx: 2 }), null);
+
+  // XYZ frame inverse-transforms by displayRig (R_z(-90) + translation).
+  const displayRig = { R: [0, 1, 0, -1, 0, 0, 0, 0, 1], t: [1.0, 2.0, -0.5] };
+  // Raw point (0.4, -0.3, -2.0) -> R*p + t = (-0.3 + 1.0, -0.4 + 2.0, -2.5) = (0.7, 1.6, -2.5).
+  const xyzFrame = {
+    kind: 'xyz',
+    count: 1,
+    positions: new Float32Array([0.7, 1.6, -2.5]),
+    grid: { width: 10, height: 10, indices: new Uint32Array([5 * 10 + 5]) },
+  };
+  const pXyz = sampleFrameRawViewPoint(xyzFrame, null, 0.55, 0.55, { displayRig, radiusPx: 2 });
+  assert.ok(pXyz);
+  assert.ok(Math.abs(pXyz[0] - 0.4) < 1e-5 && Math.abs(pXyz[1] + 0.3) < 1e-5 && Math.abs(pXyz[2] + 2.0) < 1e-5);
+
+  // RelayClient.setRotation, refreshImu, and calibrateFloor with seeds.
+  const sent = [];
+  class StubWs {
+    static OPEN = 1;
+    constructor() { this.readyState = 1; }
+    send(s) { sent.push(JSON.parse(s)); }
+    close() {}
+  }
+  const rc = new RelayClient({ WebSocketImpl: StubWs, setTimeoutImpl: () => 1, clearTimeoutImpl: () => {} });
+  rc.connect('ws://localhost:8799');
+  rc.setRotation(2, 270);
+  rc.setRotation(2, 'auto');
+  rc.refreshImu();
+  rc.calibrateFloor(1.5, { seeds: { '0': [0.1, -1.0, -2.0] } });
+  rc.calibrateFloor(3);
+  assert.deepEqual(sent, [
+    { cmd: 'set_rotation', sensor: 2, rotation: 270 },
+    { cmd: 'set_rotation', sensor: 2, rotation: 'auto' },
+    { cmd: 'set_imu', once: true },
+    { cmd: 'calibrate_floor', seconds: 1.5, seeds: { '0': [0.1, -1.0, -2.0] } },
+    { cmd: 'calibrate_floor', seconds: 3 },
+  ]);
+  rc.disconnect();
 });
 
 await test('No Unicode em-dashes in web/js/protocol/*.js', () => {

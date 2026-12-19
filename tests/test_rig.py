@@ -16,10 +16,12 @@ import tempfile
 import numpy as np
 
 from central.calibration import (
-    BallTracker, CentroidTracker, FloorSampler, fit_floor, fit_sphere,
-    level_rotation, load_rig_calib, rig_to_dict, save_rig_calib, solve_floor_level,
-    solve_rig, solve_rough, solve_yaw_translation,
+    BallTracker, CentroidTracker, FloorSampler, fit_floor, fit_floor_at_seed,
+    fit_sphere, level_rotation, load_rig_calib, rig_to_dict, save_rig_calib,
+    solve_floor_level, solve_rig, solve_rough, solve_yaw_translation,
 )
+from node.camera_modes import roll_matrix_view, rotation_from_gravity_view
+from node.sim_node import parse_pose
 
 RNG = np.random.RandomState(11)
 BALL_R = 0.05
@@ -102,6 +104,7 @@ def test_level_rotation():
     assert np.allclose(level_rotation((0, 0, 0)), np.eye(3))
     up = level_rotation((0, 1, 0))
     assert np.allclose(up.dot([0, 1, 0]), [0, -1, 0], atol=1e-9)
+    assert np.allclose(up.dot([0, 0, -1]), [0, 0, -1], atol=1e-9)
     print("level_rotation: OK")
 
 
@@ -293,6 +296,80 @@ def test_apply_registers_views():
     print("apply step registers views: OK (max %.3f mm)" % (err * 1000))
 
 
+def test_vertical_floor_and_seeded_level():
+    """fit_floor handles 25 deg tilt + below-floor outliers + 90 deg roll;
+    fit_floor_at_seed ignores bad IMU; solve_floor_level levels mixed 90 CW /
+    90 CCW cameras to target_y=0 and keeps unseeded sensors untouched."""
+    world = synth_room()
+    # Add isolated outliers well below the floor (previously poisoned p2 gate).
+    outliers = np.column_stack([RNG.uniform(-1, 1, 25),
+                                np.full(25, -1.5),
+                                RNG.uniform(-1, 1, 25)])
+    world_noisy = np.vstack([world, outliers])
+
+    # 90 deg CW vertical camera pitched 25 deg down.
+    R_cw, t_cw = parse_pose("0,0,1.4,2.0,-25,90")
+    R_cw, t_cw = np.array(R_cw), np.array(t_cw)
+    assert rotation_from_gravity_view(R_cw.T.dot([0, -1, 0])) == 90
+    cam_cw = (world_noisy - t_cw).dot(R_cw)
+    up_cw = R_cw.T.dot([0.0, 1.0, 0.0])
+    # Even with a nominal 90-deg hint (25 deg off true pitch), fit_floor succeeds.
+    n, c, rms, inl = fit_floor(cam_cw, (-1.0, 0.0, 0.0))
+    assert n is not None and inl > 2500 and rms < 0.01
+    assert np.degrees(np.arccos(np.clip(n.dot(up_cw), -1, 1))) < 0.5
+
+    # fit_floor_at_seed near the wall ignores a 90-deg-wrong up_hint and orients
+    # the normal toward the camera origin.
+    seed_world = np.array([1.5, 0.0, 0.0])
+    seed_cw = R_cw.T.dot(seed_world - t_cw)
+    ns, cs, rmss, inls = fit_floor_at_seed(
+        cam_cw, seed_cw, camera_origin=(0, 0, 0), up_hint=(0, 1, 0))
+    assert ns is not None and inls > 2500 and rmss < 0.01
+    assert np.degrees(np.arccos(np.clip(ns.dot(up_cw), -1, 1))) < 0.5
+
+    # Mixed 90 CW + 90 CCW uncalibrated cameras with initial_rotations & target_y=0.
+    R_ccw, t_ccw = parse_pose("60,1.8,1.2,1.2,-15,-90")
+    R_ccw, t_ccw = np.array(R_ccw), np.array(t_ccw)
+    assert rotation_from_gravity_view(R_ccw.T.dot([0, -1, 0])) == 270
+    cam_ccw = (world - t_ccw).dot(R_ccw)
+    init_rots = {0: 90, 1: 270}
+    hints = {
+        0: np.array(roll_matrix_view(90)).dot(up_cw),
+        1: np.array(roll_matrix_view(270)).dot(R_ccw.T.dot([0.0, 1.0, 0.0])),
+    }
+    sol = solve_floor_level(
+        {0: cam_cw, 1: cam_ccw}, hints, rig=None,
+        initial_rotations=init_rots, target_y=0.0)
+    assert set(sol) == {0, 1}
+    for sid, pts in ((0, cam_cw), (1, cam_ccw)):
+        R = np.asarray(sol[sid]["R"])
+        t = np.asarray(sol[sid]["t"])
+        Wp = pts.dot(R.T) + t
+        nf, cf, _, _ = fit_floor(Wp, (0, 1, 0))
+        assert np.degrees(np.arccos(np.clip(nf[1], -1, 1))) < 0.5
+        assert abs(cf[1]) < 0.01, (sid, cf[1])
+        # Forward optical axis (-Z view) stays pointing forward (-Z), not flipped.
+        assert R.dot([0, 0, -1])[2] < -0.5
+
+    # Partial seeded update only solves seeded sensor 0 and keeps sensor 1's dict.
+    prev1 = sol[1]
+    sol_seed = solve_floor_level(
+        {0: cam_cw, 1: cam_ccw},
+        {0: (0, 1, 0), 1: (0, 1, 0)},
+        rig={1: prev1},
+        seeds={0: seed_cw},
+        initial_rotations={0: 90},
+        target_y=0.0,
+    )
+    assert sol_seed[1] is prev1
+    assert 0 in sol_seed
+    W0 = cam_cw.dot(np.asarray(sol_seed[0]["R"]).T) + np.asarray(sol_seed[0]["t"])
+    nf0, cf0, _, _ = fit_floor(W0, (0, 1, 0))
+    assert np.degrees(np.arccos(np.clip(nf0[1], -1, 1))) < 0.5
+    assert abs(cf0[1]) < 0.01
+    print("vertical floor + seeded level: OK")
+
+
 if __name__ == "__main__":
     test_ball_tracker_gates()
     test_centroid_tracker()
@@ -302,6 +379,7 @@ if __name__ == "__main__":
     test_rig_calib_roundtrip()
     test_fit_floor()
     test_solve_floor_level()
+    test_vertical_floor_and_seeded_level()
     test_floor_sampler()
     test_apply_registers_views()
     print("\nALL RIG-WIRING TESTS PASSED")

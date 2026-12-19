@@ -921,6 +921,14 @@ export class RelayClient {
     return this.send({ cmd: 'set_imu', enabled: Boolean(enabled) }, opts);
   }
 
+  refreshImu(opts) {
+    return this.send({ cmd: 'set_imu', once: true }, opts);
+  }
+
+  setRotation(sensor, rotation, opts) {
+    return this.send({ cmd: 'set_rotation', sensor, rotation }, opts);
+  }
+
   setTexture(enabled, quality, opts) {
     const cmd = { cmd: 'set_texture', enabled: Boolean(enabled) };
     if (quality !== undefined && quality !== null) cmd.quality = quality;
@@ -988,10 +996,12 @@ export class RelayClient {
   }
 
   calibrateFloor(seconds = 3, opts = {}) {
-    return this.send(
-      { cmd: 'calibrate_floor', seconds },
-      { watchdogKey: 'calib', ...(opts || {}) }
-    );
+    const { seeds, ...sendOpts } = opts || {};
+    const cmd = { cmd: 'calibrate_floor', seconds };
+    if (seeds && typeof seeds === 'object' && Object.keys(seeds).length > 0) {
+      cmd.seeds = seeds;
+    }
+    return this.send(cmd, { watchdogKey: 'calib', ...sendOpts });
   }
 
   reloadRigCalib(opts) {

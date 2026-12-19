@@ -62,7 +62,7 @@ XAUTHORITY=/run/user/1000/gdm/Xauthority
 #                               frame rate at full res (not a class default)
 #   --align color_to_depth      fewer / cleaner points
 #   --depth-mode WFOV_UNBINNED  wide FOV
-#   --imu-axes x,z,-y           IMU->depth axis override (see CLAUDE.md)
+#   --imu-axes -y,z,-x          IMU->depth axis override (see CLAUDE.md)
 #   --rig-id studioB            only needed if >1 rig shares the LAN (must match
 #                               the relay's --rig-id; default is "crypt")
 #   --pose-gate 0.5             stricter person gate on THIS node

@@ -22,9 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 
-from central import calibration, preview_server as ps, recording
+from central import calib_session, calibration, preview_server as ps, recording
 from central.preview_server import PreviewServer, build_message, build_message_v3
-from protocol import websocket
+from protocol import control, websocket
 from protocol.frame import (
     STATUS_BG_CAPTURED,
     encode_calib,
@@ -737,6 +737,143 @@ def test_http_keepalive_etag_304_and_immutable_cache():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_set_rotation_persistence_replay_and_display_rig():
+    """set_rotation validates, persists to sensor_rotations.json, replays on
+    node connect, keeps sensor_calib.rig None, rotates uncalibrated CPV1/pose
+    without marking SkeletonFuser registered or polluting calibration, survives
+    clear_rig_calib, and removes the file when reset to 'auto'."""
+    root = tempfile.mkdtemp()
+    try:
+        rig_path = os.path.join(root, "rig_calib.json")
+        rot_path = os.path.join(root, "sensor_rotations.json")
+        srv = PreviewServer(rig_calib=rig_path, wire="cpv1",
+                            recordings_dir=root, scene_sync=False)
+        msgs = []
+        srv._broadcast_text = msgs.append
+        direct = []
+        srv._send_text = lambda conn, obj: direct.append(obj)
+
+        srv._handle_node_control("calib", {
+            "sensor_id": 0, "width": 640, "height": 576,
+            "fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 288.0,
+        })
+        msgs.clear()
+
+        # Invalid rotation -> cmd_error, no file written.
+        srv._on_browser_command({"cmd": "set_rotation", "sensor": 0, "rotation": 45},
+                                conn=object())
+        assert direct and direct[-1]["type"] == "cmd_error", direct
+        assert not os.path.exists(rot_path)
+
+        # Valid manual rotation -> sensor_calib (rig stays None) + relay_state + persisted.
+        srv._on_browser_command({"cmd": "set_rotation", "sensor": 0, "rotation": 90})
+        assert [m["type"] for m in msgs] == ["sensor_calib", "relay_state"], msgs
+        assert msgs[0]["rotation"] == 90 and msgs[0]["rotation_mode"] == 90
+        assert msgs[0]["rig"] is None
+        assert msgs[1]["settings"]["rotations"] == {"0": 90}
+        assert os.path.exists(rot_path)
+
+        # Reloading a fresh server restores sensor_rotations.json.
+        srv2 = PreviewServer(rig_calib=rig_path, wire="cpv3",
+                             recordings_dir=root, scene_sync=False)
+        assert srv2._relay_state_message()["settings"]["rotations"] == {"0": 90}
+
+        # Node connect replays latched set_rotation.
+        n_cli, n_srv = socket.socketpair()
+        t_node = threading.Thread(target=srv2._serve_node,
+                                  args=(n_srv, ("127.0.0.1", 0)), daemon=True)
+        t_node.start()
+        try:
+            n_cli.settimeout(2.0)
+            replayed = control.read_command(n_cli)
+            assert replayed == {"cmd": "set_rotation", "sensor": 0, "rotation": 90}, replayed
+        finally:
+            n_cli.close()
+            t_node.join(timeout=2.0)
+
+        # _on_pose rotates outgoing joints via _display_rig, keeps registered=False,
+        # and feeds RAW joints to calib_session.
+        fuser_calls = []
+        srv._skeleton_fuser.add = lambda sid, now, j, registered=False: (
+            fuser_calls.append((sid, registered, j)))
+        raw_fed = []
+        orig_feed = calib_session.feed_joints
+        calib_session.feed_joints = lambda s, sid, now, j: raw_fed.append(j)
+        try:
+            msgs.clear()
+            srv._ray_table(0, 640, 576)
+            # Pixel right of center (u=570, v=288) at z=2m -> raw view (+1, 0, -2).
+            # Rolled 90 CW (R_z(-90)) -> display (0, -1, -2).
+            srv._on_pose({"sensor_id": 0, "timestamp_ns": 1,
+                          "keypoints": [(0, 570.0, 288.0, 2.0, 0.9)]})
+        finally:
+            calib_session.feed_joints = orig_feed
+        assert raw_fed and abs(raw_fed[0][0][1][0] - 1.0) < 0.02
+        assert fuser_calls and fuser_calls[0][1] is False
+        sk = [m for m in msgs if m["type"] == "skeleton"][0]
+        jx, jy, jz = sk["joints"]["0"][:3]
+        assert abs(jx) < 0.02 and abs(jy + 1.0) < 0.02 and abs(jz + 2.0) < 0.02, (jx, jy, jz)
+
+        # clear_rig_calib preserves sensor_rotations.json.
+        srv._on_browser_command({"cmd": "clear_rig_calib"})
+        assert os.path.exists(rot_path)
+        assert srv._effective_rotation(0) == 90
+
+        # Resetting to 'auto' clears latched key and removes file; IMU drives auto.
+        srv._handle_node_control("imu", {"sensor_id": 0, "gravity": (-1.0, 0.0, 0.0)})
+        msgs.clear()
+        srv._on_browser_command({"cmd": "set_rotation", "sensor": 0, "rotation": "auto"})
+        assert not os.path.exists(rot_path)
+        assert "rotations" not in srv._relay_state_message()["settings"]
+        assert msgs[0]["rotation"] == 270 and msgs[0]["rotation_mode"] == "auto"
+        print("set_rotation persistence/replay/display_rig: OK")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_calibrate_floor_seeded_and_imu_refresh():
+    """calibrate_floor sends set_imu once=True and emits floor_y=0.0 + seeded."""
+    root = tempfile.mkdtemp()
+    try:
+        rig_path = os.path.join(root, "rig_calib.json")
+        srv = PreviewServer(rig_calib=rig_path, wire="cpv3",
+                            recordings_dir=root, scene_sync=False)
+        sent_nodes = []
+        srv.send_to_nodes = lambda cmd: (sent_nodes.append(cmd) or 1)
+        msgs = []
+        srv._broadcast_text = msgs.append
+
+        # Vertical 90 CW camera: floor lies at raw view x = +1.2 m.
+        rng = np.random.RandomState(7)
+        pts = np.column_stack([
+            1.2 + rng.normal(scale=0.003, size=600),
+            rng.uniform(-1.0, 1.0, 600),
+            rng.uniform(-3.0, -1.0, 600),
+        ]).astype(np.float32)
+        srv._sensor_rotation[0] = 90
+        calib_session.start_calibration(srv, {
+            "cmd": "calibrate_floor",
+            "seconds": 30.0,
+            "seeds": {"0": [1.2, 0.0, -2.0]},
+        })
+        assert {"cmd": "set_imu", "once": True} in sent_nodes, sent_nodes
+        session = srv._calib_session
+        assert session is not None and session["seeds"] == {0: (1.2, 0.0, -2.0)}
+        calib_session.feed_calibration(srv, 0, pts)
+        calib_session.finish_calibration(srv, session)
+
+        done = [m for m in msgs if m.get("type") == "calib_status" and m.get("state") == "done"]
+        assert len(done) == 1, msgs
+        assert done[0]["floor_y"] == 0.0 and done[0]["seeded"] is True
+        assert done[0]["unsolved"] == []
+        R, t = srv._rig[0]
+        leveled = pts.dot(R.T) + t
+        assert abs(float(np.median(leveled[:, 1]))) < 0.01
+        print("calibrate_floor seeded + imu refresh: OK")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_static_http_and_ranges()
     test_cpr1_sidecar_calib_and_meta_endpoint()
@@ -744,4 +881,6 @@ if __name__ == "__main__":
     test_sensor_calib_rebroadcast_on_rig_changes()
     test_cli_defaults_vs_api_defaults()
     test_http_keepalive_etag_304_and_immutable_cache()
+    test_set_rotation_persistence_replay_and_display_rig()
+    test_calibrate_floor_seeded_and_imu_refresh()
     print("all relay modern tests passed")

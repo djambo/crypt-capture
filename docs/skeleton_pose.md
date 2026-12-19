@@ -97,9 +97,14 @@ depth; 0 = no depth, consumer skips). The node ships 2D+z; **central owns the
 - **Rough Align auto-upgrades**: `calibrate_rough` collects BOTH the centroid
   track and a `JointTracker`. At solve time, if joints matched (≥
   `min_joint_pairs`, default 60) → `solve_skeleton` (per-joint
-  `pair_tracks`, stacked, full `solve_rigid`), tier **"skeleton"**; else the
+  `pair_tracks`, stacked, full `solve_rigid`, post-leveled by the reference
+  sensor's effective gravity when available), tier **"skeleton"**; else the
   centroid+IMU `solve_rough` fallback, tier "rough". One button, best
-  available solve. Floor leveling composes on top of either.
+  available solve. Floor leveling composes on top of either. For vertically
+  mounted cameras, `PoseWorker` and `MoveNetEstimator` rotate the input square
+  by the sensor's active 90-degree CW roll (`auto` from IMU or manual
+  `set_rotation`) and unrotate detected keypoints back to raw grid coordinates
+  before sampling depth and emitting `CPOS`.
 - Viewer: `skeleton` messages draw per-sensor tinted joint markers
   (`SkeletonMarkers`, in the sensor's group so they sit on its cloud;
   auto-hide when stale; "skeletons" layer toggle).

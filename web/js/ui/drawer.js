@@ -439,6 +439,7 @@ export function createDrawer(callbacks = {}) {
   const btnRoughAlign = $('btnRoughAlign');
   const btnFineAlign = $('btnFineAlign');
   const btnDetectFloor = $('btnDetectFloor');
+  const btnPickFloor = $('btnPickFloor');
   const btnResetAlign = $('btnResetAlign');
   const inputBallRadius = $('inputBallRadius');
   const btnResetFloorSnap = $('btnResetFloorSnap');
@@ -1035,6 +1036,9 @@ export function createDrawer(callbacks = {}) {
   });
   btnDetectFloor.addEventListener('click', () => {
     if (callbacks.onDetectFloor) callbacks.onDetectFloor();
+  });
+  btnPickFloor.addEventListener('click', () => {
+    if (callbacks.onTogglePickFloor) callbacks.onTogglePickFloor();
   });
   const disarmResetAlign = attachTwoStepConfirm(
     btnResetAlign,
@@ -1702,6 +1706,7 @@ export function createDrawer(callbacks = {}) {
     btnRoughAlign.disabled = !connected;
     btnFineAlign.disabled = !connected;
     btnDetectFloor.disabled = !isLive;
+    btnPickFloor.disabled = !isLive;
     btnResetAlign.disabled = !connected;
     inputBallRadius.disabled = !isLive;
     if (!connected) disarmResetAlign();
@@ -2037,6 +2042,10 @@ export function createDrawer(callbacks = {}) {
 
   function setHasFloorSnap(hasSnap, isLive = true) {
     btnResetFloorSnap.hidden = !(isLive && hasSnap);
+  }
+
+  function setPickFloorActive(active) {
+    btnPickFloor.setAttribute('aria-pressed', String(Boolean(active)));
   }
 
   function setFloorStatus(text, tone = '') {
@@ -2549,6 +2558,7 @@ export function createDrawer(callbacks = {}) {
     setDemoAccuracy,
     getBallRadiusMeters,
     setHasFloorSnap,
+    setPickFloorActive,
     setFloorStatus,
     setCalibDisplay,
     formatTierLabel,

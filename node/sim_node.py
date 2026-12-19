@@ -102,24 +102,33 @@ def synth_frame(width, height, frame_id, sensor_id, stride=1):
 # ball is (like a real shared ball).
 
 def parse_pose(spec):
-    """'yaw_deg,x,y,z[,pitch_deg]' -> (R (3x3 rows), t) — this sensor's
-    view->world pose (R = R_y(yaw)·R_x(pitch), position in metres). The
-    optional pitch tips the camera (e.g. mounted high looking down), giving
-    each sensor's floor its own tilt in view space — what the per-sensor
-    floor leveling exists to correct. Identity: '0,0,0,0'."""
+    """'yaw_deg,x,y,z[,pitch_deg[,roll_cw_deg]]' -> (R (3x3 rows), t): this
+    sensor's view->world pose (R = R_y(yaw)·R_x(pitch)·R_z(-roll_cw), position
+    in metres). Optional pitch tips the camera; optional roll_cw rolls it
+    clockwise as seen from behind (e.g. 90 or -90 for vertical mounting).
+    Identity: '0,0,0,0'."""
     parts = [float(p) for p in spec.split(",")]
-    if len(parts) not in (4, 5):
-        raise ValueError("--pose wants 'yaw_deg,x,y,z[,pitch_deg]', got %r"
-                         % (spec,))
+    if len(parts) not in (4, 5, 6):
+        raise ValueError(
+            "--pose wants 'yaw_deg,x,y,z[,pitch_deg[,roll_cw_deg]]', got %r"
+            % (spec,))
     yaw, x, y, z = parts[:4]
-    pitch = parts[4] if len(parts) == 5 else 0.0
-    a, b = math.radians(yaw), math.radians(pitch)
+    pitch = parts[4] if len(parts) >= 5 else 0.0
+    roll_cw = parts[5] if len(parts) == 6 else 0.0
+    a, b, g = math.radians(yaw), math.radians(pitch), math.radians(roll_cw)
     cy_, sy_ = math.cos(a), math.sin(a)
     cx_, sx_ = math.cos(b), math.sin(b)
-    # R_y(yaw) · R_x(pitch), rows.
-    return ((cy_, sy_ * sx_, sy_ * cx_),
-            (0.0, cx_, -sx_),
-            (-sy_, cy_ * sx_, cy_ * cx_)), (x, y, z)
+    # R_yp = R_y(yaw) · R_x(pitch), rows.
+    r00, r01, r02 = cy_, sy_ * sx_, sy_ * cx_
+    r10, r11, r12 = 0.0, cx_, -sx_
+    r20, r21, r22 = -sy_, cy_ * sx_, cy_ * cx_
+    if roll_cw == 0.0:
+        return ((r00, r01, r02), (r10, r11, r12), (r20, r21, r22)), (x, y, z)
+    # Multiply on the right by R_z(-roll_cw) = [[cr, sr, 0], [-sr, cr, 0], [0, 0, 1]].
+    cr, sr = math.cos(g), math.sin(g)
+    return ((r00 * cr - r01 * sr, r00 * sr + r01 * cr, r02),
+            (r10 * cr - r11 * sr, r10 * sr + r11 * cr, r12),
+            (r20 * cr - r21 * sr, r20 * sr + r21 * cr, r22)), (x, y, z)
 
 
 def world_to_view(R, t, p):
@@ -1106,7 +1115,7 @@ def run(host, port, sensor_id, frames, fps, width=DEFAULT_W, height=DEFAULT_H,
         "k4as_mode": "NFOV_UNBINNED", "fps": max(0.1, float(fps)),
         "bg_active": False, "bg_margin": 50, "denoise": 0, "erode": 0,
     }
-    imu_state = {"stream": False}              # live orientation toggle (set_imu)
+    imu_state = {"stream": False, "once": False}  # live orientation (set_imu)
     tex_state = {"stream": False, "resend": False, "quality": 85}
     ir_state = {"on": False, "gamma": IR_DEFAULT_GAMMA, "reset_levels": False}
     cfg_lock = threading.Lock()
@@ -1148,9 +1157,22 @@ def run(host, port, sensor_id, frames, fps, width=DEFAULT_W, height=DEFAULT_H,
                     print("sensor %d: set_camera %s -> grid %dx%d (align=%s)"
                           % (sensor_id, changed, w, h, cfg["align"]))
         elif c == "set_imu":
-            imu_state["stream"] = bool(cmd.get("enabled", False))
-            print("sensor %d: imu streaming -> %s"
-                  % (sensor_id, imu_state["stream"]))
+            if "enabled" in cmd:
+                imu_state["stream"] = bool(cmd.get("enabled", False))
+                print("sensor %d: imu streaming -> %s"
+                      % (sensor_id, imu_state["stream"]))
+            if cmd.get("once"):
+                imu_state["once"] = True
+        elif c == "set_rotation":
+            target = cmd.get("sensor")
+            if target is not None and int(target) != sensor_id:
+                return
+            mode = camera_modes.parse_rotation_mode(cmd.get("rotation"))
+            if mode is None:
+                return
+            if mode == "auto":
+                imu_state["once"] = True
+            print("sensor %d: set_rotation -> %s" % (sensor_id, mode))
         elif c == "set_texture":
             with cfg_lock:
                 tex_state["stream"] = bool(cmd.get("enabled", False))
@@ -1432,7 +1454,12 @@ def run(host, port, sensor_id, frames, fps, width=DEFAULT_W, height=DEFAULT_H,
                     sock.sendall(encode_pose(
                         sensor_id, int(time.time() * 1e9), kps))
 
-            if imu_state["stream"] and sent % IMU_EVERY == 0 and \
+            if imu_state["once"]:
+                imu_state["once"] = False
+                gx, gy, gz = gravity_optical
+                mag = math.sqrt(gx * gx + gy * gy + gz * gz) or 1.0
+                sock.sendall(encode_imu(sensor_id, gx / mag, gy / mag, gz / mag))
+            elif imu_state["stream"] and sent % IMU_EVERY == 0 and \
                     not (ball > 0 or pose or replay is not None):
                 t = sent * 0.05
                 gx, gy, gz = math.sin(t) * 0.3, 1.0, math.cos(t) * 0.3

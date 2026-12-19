@@ -418,6 +418,238 @@ export function detectFloorPlane(positions, count, upHint = [0, 1, 0], opts = {}
 }
 
 /**
+ * Fit a floor plane passing near a user-picked 3D `seedPoint` without IMU tilt
+ * gating. Searches expanding spherical neighborhoods (`radii`), runs
+ * deterministic RANSAC requiring `|n . seedPoint + d| <= seedTol`, refines with
+ * orthogonal least squares locally and across the full cloud, and orients the
+ * normal toward `cameraOrigin` (falling back to `upHint`).
+ *
+ * @param {ArrayLike<number>} positions Packed `[x, y, z, ...]` coordinates (metres).
+ * @param {number} [count] Number of 3D points.
+ * @param {ArrayLike<number>} seedPoint Picked 3D point `[x, y, z]` in the same frame.
+ * @param {object} [opts]
+ * @returns {{ normal: number[], point: number[], d: number, inliers: number, total: number, rms: number } | null}
+ */
+export function detectFloorPlaneAtSeed(positions, count, seedPoint, opts = {}) {
+  if (!positions || positions.length < 9 || !v3IsFinite(seedPoint)) return null;
+  const {
+    cameraOrigin = null,
+    upHint = [0, 1, 0],
+    radii = [0.45, 0.85],
+    threshold = 0.025,
+    seedTol = 0.05,
+    minLocalInliers = 25,
+    minInliers = 80,
+    minLocalFrac = 0.2,
+    iterations = 250,
+    maxRansacPoints = 4000,
+    seed = DEFAULT_SEED,
+  } = opts || {};
+
+  const maxCount = Math.floor(positions.length / 3);
+  const rawN = count == null ? maxCount : Math.min(Math.max(0, Math.trunc(count)), maxCount);
+  if (rawN < Math.max(3, minLocalInliers) || !(threshold > 0) || !(seedTol > 0)) return null;
+
+  const validPts = new Float32Array(rawN * 3);
+  let vn = 0;
+  for (let k = 0; k < rawN; k++) {
+    const j = k * 3;
+    const x = positions[j];
+    const y = positions[j + 1];
+    const z = positions[j + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    const o = vn * 3;
+    validPts[o] = x;
+    validPts[o + 1] = y;
+    validPts[o + 2] = z;
+    vn++;
+  }
+  if (vn < Math.max(3, minInliers, minLocalInliers)) return null;
+
+  const sx = seedPoint[0], sy = seedPoint[1], sz = seedPoint[2];
+  const hasCam = v3IsFinite(cameraOrigin);
+  const fallbackUp = v3IsFinite(upHint) ? v3Norm(upHint, [0, 1, 0]) : [0, 1, 0];
+  const maxRefinedSeedDist = seedTol * 1.5;
+
+  const orientNormal = (n, pt) => {
+    if (hasCam) {
+      const dotCam =
+        n[0] * (cameraOrigin[0] - pt[0]) +
+        n[1] * (cameraOrigin[1] - pt[1]) +
+        n[2] * (cameraOrigin[2] - pt[2]);
+      if (Math.abs(dotCam) > 1e-6) {
+        return dotCam < 0 ? [-n[0], -n[1], -n[2]] : n;
+      }
+    }
+    return v3Dot(n, fallbackUp) < 0 ? [-n[0], -n[1], -n[2]] : n;
+  };
+
+  const radiusList = Array.isArray(radii) && radii.length > 0 ? radii : [0.45, 0.85];
+  for (let ri = 0; ri < radiusList.length; ri++) {
+    const radius = Number(radiusList[ri]);
+    if (!(radius > 0)) continue;
+    const r2 = radius * radius;
+
+    let ln = 0;
+    for (let k = 0; k < vn; k++) {
+      const j = k * 3;
+      const dx = validPts[j] - sx;
+      const dy = validPts[j + 1] - sy;
+      const dz = validPts[j + 2] - sz;
+      if (dx * dx + dy * dy + dz * dz <= r2) ln++;
+    }
+    if (ln < Math.max(3, minLocalInliers)) continue;
+
+    const localPts = new Float32Array(ln * 3);
+    let dst = 0;
+    for (let k = 0; k < vn; k++) {
+      const j = k * 3;
+      const x = validPts[j], y = validPts[j + 1], z = validPts[j + 2];
+      const dx = x - sx, dy = y - sy, dz = z - sz;
+      if (dx * dx + dy * dy + dz * dz <= r2) {
+        localPts[dst] = x;
+        localPts[dst + 1] = y;
+        localPts[dst + 2] = z;
+        dst += 3;
+      }
+    }
+
+    let rpts = localPts;
+    let rn = ln;
+    if (maxRansacPoints > 0 && ln > maxRansacPoints) {
+      rn = maxRansacPoints;
+      rpts = new Float32Array(rn * 3);
+      const step = ln / rn;
+      for (let i = 0; i < rn; i++) {
+        const src = Math.min(ln - 1, Math.floor((i + 0.5) * step)) * 3;
+        const o = i * 3;
+        rpts[o] = localPts[src];
+        rpts[o + 1] = localPts[src + 1];
+        rpts[o + 2] = localPts[src + 2];
+      }
+    }
+
+    const rng = mulberry32((seed + ri * 0x9e3779b9) >>> 0);
+    const randIdx = () => Math.floor(rng() * rn);
+    let bestNormal = null;
+    let bestD = 0;
+    let bestInliers = 0;
+
+    for (let it = 0; it < iterations; it++) {
+      const i0 = randIdx();
+      const i1 = randIdx();
+      const i2 = randIdx();
+      if (i0 === i1 || i1 === i2 || i0 === i2) continue;
+
+      const o0 = i0 * 3, o1 = i1 * 3, o2 = i2 * 3;
+      const ax = rpts[o0], ay = rpts[o0 + 1], az = rpts[o0 + 2];
+      const abx = rpts[o1] - ax, aby = rpts[o1 + 1] - ay, abz = rpts[o1 + 2] - az;
+      const acx = rpts[o2] - ax, acy = rpts[o2 + 1] - ay, acz = rpts[o2 + 2] - az;
+
+      let nx = aby * acz - abz * acy;
+      let ny = abz * acx - abx * acz;
+      let nz = abx * acy - aby * acx;
+      const lenSq = nx * nx + ny * ny + nz * nz;
+      if (lenSq < 1e-12) continue;
+      const invLen = 1 / Math.sqrt(lenSq);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+
+      const d = -(nx * ax + ny * ay + nz * az);
+      if (Math.abs(nx * sx + ny * sy + nz * sz + d) > seedTol) continue;
+
+      let inl = 0;
+      for (let k = 0; k < rn; k++) {
+        const j = k * 3;
+        const dist = nx * rpts[j] + ny * rpts[j + 1] + nz * rpts[j + 2] + d;
+        if (dist < threshold && dist > -threshold) inl++;
+      }
+      if (inl > bestInliers) {
+        bestInliers = inl;
+        bestNormal = [nx, ny, nz];
+        bestD = d;
+      }
+    }
+
+    if (!bestNormal) continue;
+
+    let localInliers = bestInliers;
+    if (rpts !== localPts) {
+      localInliers = 0;
+      const nx = bestNormal[0], ny = bestNormal[1], nz = bestNormal[2];
+      for (let k = 0; k < ln; k++) {
+        const j = k * 3;
+        const dist = nx * localPts[j] + ny * localPts[j + 1] + nz * localPts[j + 2] + bestD;
+        if (dist < threshold && dist > -threshold) localInliers++;
+      }
+    }
+    if (localInliers < Math.max(minLocalInliers, ln * minLocalFrac)) continue;
+
+    let normal = bestNormal;
+    let d = bestD;
+    let point = null;
+    let prevCount = localInliers;
+
+    const refLocal = fitPlaneToInliers(localPts, ln, normal, d, threshold, normal, -2);
+    if (refLocal && Math.abs(refLocal.normal[0] * sx + refLocal.normal[1] * sy + refLocal.normal[2] * sz + refLocal.d) <= maxRefinedSeedDist) {
+      normal = refLocal.normal;
+      d = refLocal.d;
+      point = refLocal.point;
+      prevCount = refLocal.count;
+    }
+
+    for (let pass = 0; pass < 2; pass++) {
+      const refFull = fitPlaneToInliers(validPts, vn, normal, d, threshold, normal, -2);
+      if (!refFull || refFull.count < prevCount) break;
+      if (Math.abs(refFull.normal[0] * sx + refFull.normal[1] * sy + refFull.normal[2] * sz + refFull.d) > maxRefinedSeedDist) {
+        break;
+      }
+      normal = refFull.normal;
+      d = refFull.d;
+      point = refFull.point;
+      prevCount = refFull.count;
+    }
+
+    let inliers = 0;
+    let sumSq = 0;
+    let cx = 0, cy = 0, cz = 0;
+    for (let k = 0; k < vn; k++) {
+      const j = k * 3;
+      const x = validPts[j], y = validPts[j + 1], z = validPts[j + 2];
+      const dist = normal[0] * x + normal[1] * y + normal[2] * z + d;
+      if (dist < threshold && dist > -threshold) {
+        inliers++;
+        sumSq += dist * dist;
+        cx += x;
+        cy += y;
+        cz += z;
+      }
+    }
+    if (inliers < Math.max(3, minInliers)) continue;
+    if (!point) {
+      point = [cx / inliers, cy / inliers, cz / inliers];
+    }
+    normal = orientNormal(normal, point);
+    d = -(normal[0] * point[0] + normal[1] * point[1] + normal[2] * point[2]);
+    if (Math.abs(normal[0] * sx + normal[1] * sy + normal[2] * sz + d) > maxRefinedSeedDist) {
+      continue;
+    }
+
+    return {
+      normal,
+      point,
+      d,
+      inliers,
+      total: vn,
+      rms: Math.sqrt(sumSq / inliers),
+    };
+  }
+
+  return null;
+}
+
+/**
  * Compute an updated rigid `captureMat` (`p_cap -> p_world`) that snaps a
  * **world-space** floor plane (detected on points already transformed by
  * `currentCaptureMat`, or raw `p_cap` points when `currentCaptureMat` is null)
@@ -439,7 +671,8 @@ export function computeFloorSnapTransform(plane, currentCaptureMat = null, targe
   }
   const n = v3Norm(plane.normal, [0, 1, 0]);
   const c = plane.point;
-  const q = quatFromUnitVectors(n, [0, 1, 0]);
+  // For an upside-down floor (normal near -Y), roll 180 deg around Z so -Z stays forward.
+  const q = n[1] < -1 + 1e-6 ? [0, -n[2], n[1], 0] : quatFromUnitVectors(n, [0, 1, 0]);
   const rot = m4FromQuatTranslation(q, [0, 0, 0]);
   // C(p) = R * (p - c) + [c.x, targetFloorY, c.z] = R * p + ([c.x, targetFloorY, c.z] - R * c)
   const rc = m4TransformDir(rot, c);

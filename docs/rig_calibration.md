@@ -109,18 +109,19 @@ One rigid correction can only flatten ONE plane — with several uncalibrated
 (or IMU-rough-aligned) cameras each cloud carries its **own** floor tilt, so
 "make every cloud sit flush on the floor" is inherently a per-sensor fix. The
 relay's `calibrate_floor` session (~3 s) fits each camera's floor plane in its
-own raw cloud (`fit_floor`: lowest dense band along the IMU up hint + LS
-refine) and composes a per-sensor correction — floor normal onto +Y about the
-floor centroid, all floors to one common height (`solve_floor_level`) — onto
-the current rig transforms. Yaw/XY stay whatever the rough/fine solve said
-(identity if uncalibrated).
+own raw cloud (`fit_floor`: lower-bounded height histogram, RANSAC, and
+orthogonal least-squares refinement) and composes a per-sensor correction
+(floor normal onto +Y about the floor centroid, shifted to `y = 0` via
+`solve_floor_level`) onto the current rig transforms, starting uncalibrated
+cameras from their 90-degree roll. Yaw/XY stay whatever the rough solve set.
 
-Operator's view: floor in view on every camera (background subtraction OFF —
-the plate removes the floor), scene can be empty, press **Detect Floor** in
-the viewer (on a multi-camera rig it sends `calibrate_floor` automatically,
-then chains its local snap-to-grid once the leveled frames arrive) or run
-`send_command calibrate-floor`. Sub-mm plane-fit rms on the sim; on real ToF
-expect a few mm.
+Operator's view: keep the floor in view on every camera (background subtraction
+OFF, because the plate removes the floor), then click **Detect Floor** in the
+viewer (on an uncalibrated or rough multi-camera rig it sends `calibrate_floor`
+and levels directly to `y = 0`) or click **Pick Floor** to click a visible
+floor patch in each 2D feed (sends `seeds` and skips IMU tilt gating, updating
+only the picked cameras). You can also run `send_command calibrate-floor`.
+Sub-mm plane-fit rms on the sim; on real ToF expect a few mm.
 
 Scope honesty: this levels **roll/pitch/height** per camera; it cannot
 recover yaw/XY (a floor is rotation/translation-invariant in its own plane) —

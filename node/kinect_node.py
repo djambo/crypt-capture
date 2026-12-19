@@ -334,31 +334,35 @@ _IMU_EXTRINSIC_WARNED = [False]
 
 
 def _default_accel_to_depth(x, y, z):
-    """Azure Kinect DK accelerometer -> depth-camera optical axis convention.
+    """Azure Kinect DK accelerometer -> depth-camera optical axis fallback.
 
-    The IMU is rotated ~90° about the depth camera's X axis from the depth
-    frame: a level camera's gravity, left raw, lands on depth +Z (forward) and
-    tips the floor up onto the far wall. The depth frame is X right, Y down,
-    Z forward, so the accel axes map (x, y, z) -> (x, z, -y), which puts gravity
-    back on +Y (down). Verified against real hardware. This captures the axis
-    convention shared by all Azure Kinect DK units; the small per-device
-    calibration rotation (a few degrees) is negligible for floor leveling and is
-    only recovered with --imu-extrinsic.
+    The onboard LSM6DSM IMU is X backward, Y left, Z down (vs. depth optical
+    X right, Y down, Z forward), so accel -> depth is (-y, z, -x). See
+    camera_modes.default_accel_to_depth. The small per-device ~6 deg internal
+    depth-camera tilt is recovered when the factory ACCEL->DEPTH extrinsic is
+    available (tried by default).
     """
-    return (x, z, -y)
+    return camera_modes.default_accel_to_depth(x, y, z)
 
 
 def _sdk_accel_to_depth(k4a, x, y, z):
     """Factory ACCEL->DEPTH rotation via pyk4a's extrinsic getter. The accel is a
     direction (gravity), so only the rotation is applied — returns (x,y,z) in the
-    depth optical frame, or None if pyk4a doesn't expose the extrinsic on this
-    build."""
+    depth optical frame, or None if pyk4a doesn't expose a valid proper rotation
+    on this build."""
     try:
         cal = k4a.calibration
         accel = pyk4a.CalibrationType.ACCEL
         depth = pyk4a.CalibrationType.DEPTH
         R_mat, _ = cal.get_extrinsic_parameters(accel, depth)
-        r = np.asarray(R_mat, dtype=float).reshape(3, 3).dot((x, y, z))
+        R = np.asarray(R_mat, dtype=float).reshape(3, 3)
+        if not np.all(np.isfinite(R)):
+            return None
+        if abs(float(np.linalg.det(R)) - 1.0) > 0.05:
+            return None
+        if not np.allclose(R.dot(R.T), np.eye(3), atol=0.05):
+            return None
+        r = R.dot((x, y, z))
         return (float(r[0]), float(r[1]), float(r[2]))
     except Exception:
         return None
@@ -413,36 +417,46 @@ def _drain_accel(k4a, max_drain=4000):
     return last
 
 
-def _read_gravity_optical(k4a, axes=None, use_extrinsic=False):
+def _read_gravity_optical_info(k4a, axes=None, use_extrinsic=True):
     """Freshest GRAVITY (down) unit vector in the depth optical frame (x right,
-    y down, z forward), plus the raw accel (for logging). A static accelerometer
-    reports the +1g reaction pointing UP, so gravity (down) is the negated,
-    normalized reading — first mapped from the IMU's own axes into the depth
-    frame. Mapping precedence: an explicit `--imu-axes` remap, else (opt-in) the
-    factory ACCEL->DEPTH extrinsic, else the built-in Azure Kinect axis
-    convention. Returns (gravity, raw_accel), either of which may be None.
+    y down, z forward), plus the raw accel and mapping source label. A static
+    accelerometer reports the +1g reaction pointing UP, so gravity (down) is
+    the negated, normalized reading mapped from IMU axes into the depth frame.
+    Precedence: explicit `--imu-axes`, else factory ACCEL->DEPTH extrinsic
+    (default), else the built-in Azure Kinect `(-y, z, -x)` axis convention.
+    Returns (gravity, raw_accel, source).
     """
     a = _drain_accel(k4a)
     if a is None:
-        return None, None
+        return None, None, "none"
     if axes is not None:
         dx, dy, dz = axes(a[0], a[1], a[2])
+        src = "imu-axes"
     elif use_extrinsic:
         r = _sdk_accel_to_depth(k4a, a[0], a[1], a[2])
         if r is None:
             if not _IMU_EXTRINSIC_WARNED[0]:
-                print("IMU: --imu-extrinsic requested but pyk4a exposes no "
-                      "ACCEL->DEPTH on this build; using the default axis map")
+                print("IMU: pyk4a exposed no valid ACCEL->DEPTH extrinsic; "
+                      "using default (-y,z,-x) axis map")
                 _IMU_EXTRINSIC_WARNED[0] = True
             dx, dy, dz = _default_accel_to_depth(a[0], a[1], a[2])
+            src = "default(-y,z,-x)"
         else:
             dx, dy, dz = r
+            src = "sdk-extrinsic"
     else:
         dx, dy, dz = _default_accel_to_depth(a[0], a[1], a[2])
+        src = "default(-y,z,-x)"
     mag = math.sqrt(dx * dx + dy * dy + dz * dz)
     if mag < 1e-6:
-        return None, a
-    return (-dx / mag, -dy / mag, -dz / mag), a
+        return None, a, src
+    return (-dx / mag, -dy / mag, -dz / mag), a, src
+
+
+def _read_gravity_optical(k4a, axes=None, use_extrinsic=True):
+    """Return (gravity, raw_accel) from _read_gravity_optical_info."""
+    g, raw, _src = _read_gravity_optical_info(k4a, axes, use_extrinsic)
+    return g, raw
 
 
 _EXT_WARNED = [False]
@@ -970,12 +984,13 @@ def _apply_color_controls(k4a, exposure, powerline, sensor_id,
 def run(host, port, sensor_id, frames,
         sync="standalone", sub_delay_us=0, preview_stride=1, profile=False,
         depth_mode=None, color_resolution=None, fps=None, align=None,
-        imu_axes=None, imu_extrinsic=False, rig_id=discovery.DEFAULT_RIG_ID,
+        imu_axes=None, imu_extrinsic=True, rig_id=discovery.DEFAULT_RIG_ID,
         discovery_port=discovery.DISCOVERY_PORT, workers=2,
         pose_model=None, pose_threads=2, pose_min_conf=0.2,
         pose_gate=0.35, pose_smooth=True, pose_joints="minimal",
         pose_trt=False, exposure=None, powerline=None, setup_fps=0.0,
-        color_jpeg_quality=80, sync_timeout=10.0, texture_max_dim=960):
+        color_jpeg_quality=80, sync_timeout=10.0, texture_max_dim=960,
+        rotation="auto"):
     # --host auto: find the central relay by broadcasting for its rig id, so a
     # changing DHCP IP on the central laptop doesn't need reconfiguring here. On
     # failure we exit (nonzero) and let systemd relaunch us to try again.
@@ -1067,8 +1082,31 @@ def run(host, port, sensor_id, frames,
     # cameras and feed the env freeze); with the plate active it streams
     # every frame (the subject is tiny). 0 = unthrottled (old behaviour).
     setup = {"t": 0.0}
-    # IMU orientation streaming, toggled live from the UI ("camera orientation").
-    imu = {"stream": False}
+    # IMU orientation streaming + one-shot refresh (e.g. before calibration).
+    imu = {"stream": False, "once": False}
+    init_rot = camera_modes.parse_rotation_mode(rotation)
+    if init_rot is None:
+        init_rot = "auto"
+    rot_state = {"mode": init_rot, "auto_deg": 0}
+
+    def _sync_pose_rotation(reason=None):
+        eff = (rot_state["auto_deg"] if rot_state["mode"] == "auto"
+               else int(rot_state["mode"]))
+        if pose_proc is not None:
+            pose_proc.set_rotation(eff)
+        if reason is not None:
+            print("sensor %d: rotation -> %s (effective %d deg CW, %s)"
+                  % (sensor_id, rot_state["mode"], eff, reason))
+
+    def _note_gravity_rotation(g_opt):
+        auto_deg = camera_modes.rotation_from_gravity_optical(g_opt)
+        if auto_deg is not None and auto_deg != rot_state["auto_deg"]:
+            rot_state["auto_deg"] = auto_deg
+            if rot_state["mode"] == "auto":
+                _sync_pose_rotation("imu")
+
+    if init_rot != "auto":
+        _sync_pose_rotation("cli")
     # Textured mesh (docs/textured_mesh.md): when on, ship the full-res colour
     # image as JPEG (CTEX) + colour calib (CCLR) so the relay can texture the
     # mesh. Off by default; only color_to_depth (the cheap-geometry path). Toggled
@@ -1165,8 +1203,25 @@ def run(host, port, sensor_id, frames,
             rng["erode"] = max(0, int(cmd.get("px", 0)))
             print("sensor %d: edge erode -> %d px" % (sensor_id, rng["erode"]))
         elif c == "set_imu":
-            imu["stream"] = bool(cmd.get("enabled", False))
-            print("sensor %d: imu streaming -> %s" % (sensor_id, imu["stream"]))
+            if "enabled" in cmd:
+                imu["stream"] = bool(cmd.get("enabled", False))
+                print("sensor %d: imu streaming -> %s"
+                      % (sensor_id, imu["stream"]))
+            if cmd.get("once"):
+                imu["once"] = True
+        elif c == "set_rotation":
+            target = cmd.get("sensor")
+            if target is not None and int(target) != sensor_id:
+                return
+            mode = camera_modes.parse_rotation_mode(cmd.get("rotation"))
+            if mode is None:
+                print("sensor %d: ignoring invalid set_rotation %r"
+                      % (sensor_id, cmd.get("rotation")))
+                return
+            rot_state["mode"] = mode
+            if mode == "auto":
+                imu["once"] = True
+            _sync_pose_rotation("cmd")
         elif c == "set_ir":
             on = bool(cmd.get("enabled", False))
             if on and not ir_mode["stream"]:
@@ -1515,12 +1570,15 @@ def run(host, port, sensor_id, frames,
                 # relay/viewer can level the cloud to the floor. The raw accel is
                 # logged so a wrong floor can be diagnosed (and fixed via
                 # --imu-axes) without guessing.
-                g, raw = _read_gravity_optical(k4a, imu_axes_fn, imu_extrinsic)
+                g, raw, g_src = _read_gravity_optical_info(
+                    k4a, imu_axes_fn, imu_extrinsic)
                 if g is not None:
+                    _note_gravity_rotation(g)
                     send_q.put_ctrl(encode_imu(sensor_id, g[0], g[1], g[2]))
                     print("sensor %d: accel raw=(%.2f, %.2f, %.2f) -> "
-                          "gravity(optical)=(%.3f, %.3f, %.3f)"
-                          % (sensor_id, raw[0], raw[1], raw[2], g[0], g[1], g[2]))
+                          "gravity(optical)=(%.3f, %.3f, %.3f) [%s]"
+                          % (sensor_id, raw[0], raw[1], raw[2],
+                             g[0], g[1], g[2], g_src))
                 calib_sent = True
             # Reload a persisted plate once the live grid shape is known (a
             # node restart used to silently drop subtraction; the rig is
@@ -1636,18 +1694,21 @@ def run(host, port, sensor_id, frames,
             send_q.put_frame((fut, fid, s, td - t_cap_start, ts_ns))
             sent += 1
 
-            # Live orientation: while streaming is on, re-read the IMU (freshest
-            # sample, FIFO drained) and push a fresh gravity vector so the viewer
-            # reorients as the camera turns. Logged occasionally for diagnostics.
-            if imu["stream"] and sent % IMU_EVERY == 0:
-                g, raw = _read_gravity_optical(k4a, imu_axes_fn, imu_extrinsic)
+            # Live orientation or one-shot refresh: re-read the IMU (freshest
+            # sample, FIFO drained) and push a fresh gravity vector.
+            do_imu_once = imu["once"]
+            if do_imu_once or (imu["stream"] and sent % IMU_EVERY == 0):
+                imu["once"] = False
+                g, raw, g_src = _read_gravity_optical_info(
+                    k4a, imu_axes_fn, imu_extrinsic)
                 if g is not None:
+                    _note_gravity_rotation(g)
                     send_q.put_ctrl(encode_imu(sensor_id, g[0], g[1], g[2]))
-                    if sent % 60 == 0:
+                    if do_imu_once or sent % 60 == 0:
                         print("sensor %d: gravity(optical)=(%.3f, %.3f, %.3f) "
-                              "[accel raw=(%.2f, %.2f, %.2f)]"
+                              "[accel raw=(%.2f, %.2f, %.2f), %s]"
                               % (sensor_id, g[0], g[1], g[2],
-                                 raw[0], raw[1], raw[2]))
+                                 raw[0], raw[1], raw[2], g_src))
             # (fps/pts stats + profile print now live in the sender thread.)
     finally:
         if pose_proc is not None:
@@ -1736,14 +1797,23 @@ def main():
                          "threads — CPython's GIL convoys threaded NumPy). "
                          "Raise toward 4 for full-room/unmasked streaming.")
     ap.add_argument("--imu-axes", default=None,
-                    help="override the IMU->depth axis map, e.g. 'x,z,-y' (the "
-                         "default) or '-y,-x,-z'; use the logged 'accel raw' to "
-                         "pick the permutation that puts gravity on depth +Y when "
-                         "the camera is level")
-    ap.add_argument("--imu-extrinsic", action="store_true",
-                    help="use pyk4a's factory ACCEL->DEPTH extrinsic instead of "
-                         "the built-in axis convention (falls back to it if the "
-                         "build doesn't expose the extrinsic)")
+                    help="override the IMU->depth axis map, e.g. '-y,z,-x' (the "
+                         "fallback convention); use the logged 'accel raw' to "
+                         "diagnose axis/sign if needed")
+    ap.add_argument("--imu-extrinsic", dest="imu_extrinsic",
+                    action="store_true",
+                    help="use pyk4a's factory ACCEL->DEPTH extrinsic (default; "
+                         "falls back to '-y,z,-x' if unavailable)")
+    ap.add_argument("--no-imu-extrinsic", dest="imu_extrinsic",
+                    action="store_false",
+                    help="skip pyk4a's factory ACCEL->DEPTH extrinsic and use "
+                         "the built-in '-y,z,-x' axis map")
+    ap.set_defaults(imu_extrinsic=True)
+    ap.add_argument("--rotation", default="auto",
+                    choices=("auto", "0", "90", "180", "270"),
+                    help="initial clockwise image rotation (deg) to make the "
+                         "camera feed upright for pose inference, or 'auto' "
+                         "from the IMU (default; live-changeable from the UI)")
     ap.add_argument("--pose-model", default=None,
                     help="single-person MoveNet .onnx: run 2D pose on the color "
                          "image and stream CPOS keypoints (skeletons in the "
@@ -1824,7 +1894,8 @@ def main():
         powerline=args.powerline, setup_fps=args.setup_fps,
         color_jpeg_quality=args.color_jpeg_quality,
         sync_timeout=args.sync_timeout,
-        texture_max_dim=args.texture_max_dim)
+        texture_max_dim=args.texture_max_dim,
+        rotation=args.rotation)
 
 
 if __name__ == "__main__":

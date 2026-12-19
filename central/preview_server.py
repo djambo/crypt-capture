@@ -107,7 +107,7 @@ from protocol.frame import message_buffered, read_message
 _FORWARDED_COMMANDS = (
     "capture_bg", "clear_bg", "set_bg_margin",
     "set_denoise", "set_erode", "set_camera", "set_color_controls",
-    "set_imu", "set_texture", "set_ir", "node_admin",
+    "set_imu", "set_rotation", "set_texture", "set_ir", "node_admin",
 )
 # Browser -> relay commands handled here (never forwarded to nodes).
 _RELAY_COMMANDS = (
@@ -226,6 +226,7 @@ class PreviewServer:
         self._sensor_dims = {}              # sensor_id -> (w, h) full-res grid
         self._ray = {}                      # sensor_id -> (w, h, ray_x, ray_y)
         self._sensor_gravity = {}           # sensor_id -> (gx, gy, gz) view-frame
+        self._sensor_rotation = {}          # sensor_id -> manual CW deg (0/90/180/270)
         self._sensor_extrinsic = {}         # sensor_id -> (R 3x3, t 3) or None
         self._sensor_color_calib = {}       # sensor_id -> CCLR dict
         self._pending_texture = {}          # sensor_id -> deque[(fid, tex)]
@@ -236,6 +237,10 @@ class PreviewServer:
 
         # Rig extrinsics (docs/rig_calibration.md).
         self.rig_calib_path = rig_calib or None
+        self._rotations_path = (
+            os.path.join(os.path.dirname(self.rig_calib_path),
+                         "sensor_rotations.json")
+            if self.rig_calib_path else None)
         self._rig = {}                      # sensor_id -> (R f32 3x3, t f32 3)
         self._rig_meta = None
         self._rig_mtime = None
@@ -282,6 +287,7 @@ class PreviewServer:
                                       timeout=scene_sync_timeout)
                          if scene_sync else None)
         if self.rig_calib_path:
+            self._load_sensor_rotations()
             self._load_rig_calib(announce=False)
 
     # --- browser (WebSocket + HTTP) side ---------------------------------
@@ -599,6 +605,9 @@ class PreviewServer:
                 self._on_set_client_tier(cmd, conn)
             else:
                 self._start_calibration(cmd)
+            return
+        if name == "set_rotation":
+            self._on_set_rotation(cmd, conn)
             return
         if name in _FORWARDED_COMMANDS:
             changed, clear_bg = self._latch_command(cmd)
@@ -937,7 +946,141 @@ class PreviewServer:
         for sender in self._senders():
             sender.put_text(frame)
 
-    # --- rig extrinsics & sensor_calib -----------------------------------
+    # --- per-sensor 90-deg orientation & rig extrinsics ------------------
+
+    def _load_sensor_rotations(self):
+        path = self._rotations_path
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as exc:
+            print("[preview] sensor rotations %s unreadable (%s); ignoring"
+                  % (path, exc))
+            return
+        if not isinstance(data, dict):
+            return
+        loaded = {}
+        for k, v in data.items():
+            try:
+                sid = int(k)
+            except (TypeError, ValueError):
+                continue
+            mode = camera_modes.parse_rotation_mode(v)
+            if isinstance(mode, int):
+                loaded[sid] = mode
+        with self._lock:
+            self._sensor_rotation = loaded
+            if loaded:
+                self._latched_settings["rotations"] = {
+                    str(k): v for k, v in sorted(loaded.items())}
+            else:
+                self._latched_settings.pop("rotations", None)
+        if loaded:
+            print("[preview] loaded manual sensor rotations from %s: %s"
+                  % (path, loaded))
+
+    def _save_sensor_rotations(self):
+        path = self._rotations_path
+        if not path:
+            return
+        with self._lock:
+            snap = {str(k): int(v)
+                    for k, v in sorted(self._sensor_rotation.items())}
+        if not snap:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        tmp = "%s.tmp.%d" % (path, os.getpid())
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, path)
+        except OSError as exc:
+            print("[preview] failed to save sensor rotations %s: %s"
+                  % (path, exc))
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _effective_rotation(self, sid):
+        """Effective CW image rotation (0/90/180/270): manual override wins,
+        else nearest 90 deg from the sensor's IMU gravity, else 0."""
+        manual = self._sensor_rotation.get(sid)
+        if manual is not None:
+            return manual
+        auto = camera_modes.rotation_from_gravity_view(
+            self._sensor_gravity.get(sid))
+        return 0 if auto is None else auto
+
+    def _display_rig(self, sid):
+        """Transform applied to outgoing preview clouds/skeletons/markers: the
+        calibrated rig pose when present, else a pure 90-deg roll about Z so
+        uncalibrated vertical cameras render upright without counting as
+        calibrated."""
+        rig = self._rig.get(sid)
+        if rig is not None:
+            return rig
+        rot = self._effective_rotation(sid)
+        if not rot:
+            return None
+        R = np.asarray(camera_modes.roll_matrix_view(rot), dtype=np.float32)
+        return (R, np.zeros(3, dtype=np.float32))
+
+    def _on_set_rotation(self, cmd, conn=None):
+        raw_sid = cmd.get("sensor")
+        try:
+            if raw_sid is None or isinstance(raw_sid, bool):
+                raise ValueError("missing sensor")
+            sid = int(raw_sid)
+        except (TypeError, ValueError):
+            if conn is not None:
+                self._send_text(conn, {
+                    "type": "cmd_error", "cmd": "set_rotation",
+                    "error": "missing or invalid sensor id"})
+            return
+        mode = camera_modes.parse_rotation_mode(cmd.get("rotation"))
+        if mode is None:
+            if conn is not None:
+                self._send_text(conn, {
+                    "type": "cmd_error", "cmd": "set_rotation",
+                    "error": "rotation must be auto, 0, 90, 180, or 270"})
+            return
+        prev_eff = self._effective_rotation(sid)
+        with self._lock:
+            prev_mode = self._sensor_rotation.get(sid, "auto")
+            if mode == "auto":
+                self._sensor_rotation.pop(sid, None)
+            else:
+                self._sensor_rotation[sid] = mode
+            if self._sensor_rotation:
+                self._latched_settings["rotations"] = {
+                    str(k): v for k, v in sorted(self._sensor_rotation.items())}
+            else:
+                self._latched_settings.pop("rotations", None)
+        changed = (mode != prev_mode)
+        if changed:
+            self._save_sensor_rotations()
+        new_eff = self._effective_rotation(sid)
+        worker = self._central_pose.get(sid)
+        if worker is not None:
+            worker.set_rotation(new_eff)
+        fwd = {"cmd": "set_rotation", "sensor": sid, "rotation": mode}
+        n = self.send_to_nodes(fwd)
+        print("[preview] sensor %d rotation -> %s (effective %d deg CW, "
+              "forwarded to %d node(s))" % (sid, mode, new_eff, n))
+        if changed or new_eff != prev_eff:
+            self._broadcast_sensor_calib(sid)
+        if changed:
+            self._broadcast_text(self._relay_state_message())
 
     def _announce_rig_change(self):
         self._broadcast_text(self._rig_poses_message())
@@ -1009,6 +1152,8 @@ class PreviewServer:
         col = self._sensor_color_calib.get(sid)
         return {
             "type": "sensor_calib", "sensor": sid,
+            "rotation": self._effective_rotation(sid),
+            "rotation_mode": self._sensor_rotation.get(sid, "auto"),
             "depth": {"fx": fx, "fy": fy, "cx": cx, "cy": cy,
                       "dist": [float(c) for c in dist], "w": w, "h": h},
             "extrinsic": (
@@ -1342,10 +1487,18 @@ class PreviewServer:
                       " ".join("%.3f" % c for c in d)))
         elif kind == "imu":
             sid = payload["sensor_id"]
+            prev_rot = self._effective_rotation(sid)
             g = gravity_to_view(payload["gravity"])
             self._sensor_gravity[sid] = g
-            print("[preview] sensor %d gravity(view) = %s" % (
-                sid, None if g is None else "(%.3f, %.3f, %.3f)" % g))
+            new_rot = self._effective_rotation(sid)
+            worker = self._central_pose.get(sid)
+            if worker is not None:
+                worker.set_rotation(new_rot)
+            if new_rot != prev_rot:
+                self._broadcast_sensor_calib(sid)
+            print("[preview] sensor %d gravity(view) = %s (rot=%d deg)" % (
+                sid, None if g is None else "(%.3f, %.3f, %.3f)" % g,
+                new_rot))
         elif kind == "pose":
             self._node_pose_seen[payload["sensor_id"]] = time.time()
             self._on_pose(payload)
@@ -1409,6 +1562,7 @@ class PreviewServer:
             self._node_sensors[conn] = set()
             latched_cc = copy.deepcopy(
                 self._latched_settings.get("color_controls"))
+            latched_rots = dict(self._sensor_rotation)
         if isinstance(latched_cc, dict) and latched_cc:
             try:
                 replay_cmd = dict(latched_cc)
@@ -1416,6 +1570,14 @@ class PreviewServer:
                 conn.sendall(control.encode(replay_cmd))
             except OSError:
                 pass
+        for r_sid, r_deg in sorted(latched_rots.items()):
+            try:
+                conn.sendall(control.encode({
+                    "cmd": "set_rotation", "sensor": int(r_sid),
+                    "rotation": int(r_deg),
+                }))
+            except OSError:
+                break
         seen_sids = set()
         win = dict(_WIN_ZERO, t=time.time())
         pool = self._pool
@@ -1613,7 +1775,7 @@ class PreviewServer:
                           if texture is not None else None)
                 job = (frame, depth, ns, ray_x, ray_y, cgrid,
                        self._sensor_extrinsic.get(frame.sensor_id),
-                       self._rig.get(frame.sensor_id),
+                       self._display_rig(frame.sensor_id),
                        self._sensor_gravity.get(frame.sensor_id),
                        texture, ccalib, color_bbox, raw_rgb)
 
@@ -1680,6 +1842,7 @@ class PreviewServer:
             if worker is None:
                 return
         self._central_stride[sid] = node_stride
+        worker.set_rotation(self._effective_rotation(sid))
         depth = np.frombuffer(depth_u16, dtype=np.uint16).reshape(h, w)
         worker.submit(cgrid, depth)
 
@@ -1740,11 +1903,12 @@ class PreviewServer:
         now = time.time()
         calib_session.feed_joints(self, sid, now, joints)
         rig = self._rig.get(sid)
+        disp_rig = self._display_rig(sid)
         out = {}
         world_joints = []
         for jid, p, conf in joints:
-            if rig is not None:
-                R, t = rig
+            if disp_rig is not None:
+                R, t = disp_rig
                 p = (float(R[0, 0] * p[0] + R[0, 1] * p[1] + R[0, 2] * p[2]
                            + t[0]),
                      float(R[1, 0] * p[0] + R[1, 1] * p[1] + R[1, 2] * p[2]

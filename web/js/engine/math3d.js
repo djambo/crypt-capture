@@ -430,3 +430,83 @@ export function depthToWorldToViewRig(R, t) {
   const d2w = m4FromRtRowMajor(R, t);
   return m4ToRtRowMajor(m4Mul(d2w, OPTICAL_TO_VIEW_M4));
 }
+
+/**
+ * Parse a camera roll mode into `'auto'`, a CW quarter-turn in `{0, 90, 180, 270}`,
+ * or `null` if invalid. Matches `node/camera_modes.py:parse_rotation_mode`.
+ */
+export function parseRotationMode(val) {
+  if (val === null || val === undefined || typeof val === 'boolean') return null;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (!s) return null;
+    if (s === 'auto') return 'auto';
+    if (!/^[+-]?\d+$/.test(s)) return null;
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n % 90 !== 0) return null;
+    return ((n % 360) + 360) % 360;
+  }
+  if (typeof val === 'number' && Number.isSafeInteger(val) && val % 90 === 0) {
+    return ((val % 360) + 360) % 360;
+  }
+  return null;
+}
+
+/** Normalize a CW 2D-image roll angle to `0 | 90 | 180 | 270` (invalid -> `0`). */
+export function normalizeRotationCw(deg) {
+  const mode = parseRotationMode(deg);
+  return typeof mode === 'number' ? mode : 0;
+}
+
+/**
+ * Nearest CW quarter-turn (0/90/180/270) that makes a raw view-frame gravity
+ * vector point down `(0, -1, 0)`. Returns `null` when gravity is missing or
+ * nearly parallel to the optical axis (`hypot(gx, gy) < minXy`).
+ */
+export function rotationFromGravityView(g, minXy = 0.25) {
+  if (!v3IsFinite(g)) return null;
+  const len = Math.hypot(g[0], g[1], g[2]);
+  if (len <= 1e-6) return null;
+  const gx = g[0] / len;
+  const gyOpt = -g[1] / len;
+  if (Math.hypot(gx, gyOpt) < minXy) return null;
+  const q = Math.round(((Math.atan2(gx, gyOpt) * 180) / Math.PI) / 90);
+  return (((q % 4) + 4) % 4) * 90;
+}
+
+/** Nominal raw view-frame gravity (down) vector for a camera needing `rotCw` CW roll. */
+export function gravityViewForRotation(rotCw) {
+  const r = normalizeRotationCw(rotCw);
+  if (r === 90) return [1, 0, 0];
+  if (r === 180) return [0, 1, 0];
+  if (r === 270) return [-1, 0, 0];
+  return [0, -1, 0];
+}
+
+/**
+ * View-frame rigid pose `R_z(-rotCw)` that rolls an uncalibrated camera upright
+ * while keeping `-Z` forward. Returns `null` for `0`.
+ */
+export function rollPoseForRotation(rotCw) {
+  const r = normalizeRotationCw(rotCw);
+  if (r === 90) return { R: [0, 1, 0, -1, 0, 0, 0, 0, 1], t: [0, 0, 0] };
+  if (r === 180) return { R: [-1, 0, 0, 0, -1, 0, 0, 0, 1], t: [0, 0, 0] };
+  if (r === 270) return { R: [0, -1, 0, 1, 0, 0, 0, 0, 1], t: [0, 0, 0] };
+  return null;
+}
+
+/**
+ * Resolve raw view-frame gravity with an optional manual rotation override.
+ * Keeps normalized IMU gravity when it agrees within `maxDisagreeDeg` so true
+ * pitch and fine roll are preserved; otherwise returns the nominal vector.
+ */
+export function effectiveGravityView(gView, manualRot = null, maxDisagreeDeg = 55) {
+  const hasG = v3IsFinite(gView) && v3Len(gView) > 1e-6;
+  const gn = hasG ? v3Norm(gView, [0, -1, 0]) : null;
+  const mode = parseRotationMode(manualRot);
+  if (mode === null || mode === 'auto') return gn;
+  const expected = gravityViewForRotation(mode);
+  if (!gn) return expected;
+  const minDot = Math.cos((maxDisagreeDeg * Math.PI) / 180);
+  return v3Dot(gn, expected) >= minDot ? gn : expected;
+}

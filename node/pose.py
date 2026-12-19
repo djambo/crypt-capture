@@ -79,15 +79,48 @@ def letterbox_to_rgb(img, size):
     return out, scale, pad_x, pad_y
 
 
-def decode_movenet(raw, scale, pad_x, pad_y, size):
+def rotate_image_cw(img, rotation):
+    """Rotate an (H, W, ...) image clockwise by `rotation` in {0, 90, 180, 270}
+    degrees, returning a contiguous array (onnxruntime dislikes negative
+    strides from np.rot90)."""
+    rot = int(rotation or 0) % 360
+    if rot == 0:
+        return img
+    # np.rot90 rotates counter-clockwise, so CW k = (4 - rot // 90) % 4.
+    k = (4 - (rot // 90)) % 4
+    return np.ascontiguousarray(np.rot90(img, k))
+
+
+def unrotate_point_cw(u_rot, v_rot, orig_w, orig_h, rotation):
+    """Inverse of rotate_image_cw for pixel coordinates: maps (u_rot, v_rot)
+    in the rotated image back to (u, v) in the original (orig_w, orig_h) image."""
+    rot = int(rotation or 0) % 360
+    if rot == 0:
+        return float(u_rot), float(v_rot)
+    if rot == 90:
+        return float(v_rot), float((orig_h - 1) - u_rot)
+    if rot == 180:
+        return float((orig_w - 1) - u_rot), float((orig_h - 1) - v_rot)
+    if rot == 270:
+        return float((orig_w - 1) - v_rot), float(u_rot)
+    raise ValueError("rotation must be 0, 90, 180, or 270, got %r" % (rotation,))
+
+
+def decode_movenet(raw, scale, pad_x, pad_y, size, rotation=0):
     """MoveNet output (17 x (y, x, score), normalized to the letterboxed
-    square) -> [(joint_id, u, v, conf)] in ORIGINAL image pixel coords."""
+    square, optionally rotated clockwise by `rotation` before inference) ->
+    [(joint_id, u, v, conf)] in ORIGINAL unrotated image pixel coords."""
     kp = np.asarray(raw, dtype=np.float64).reshape(COCO_JOINTS, 3)
+    rot = int(rotation or 0) % 360
     out = []
     for jid in range(COCO_JOINTS):
         y, x, conf = kp[jid]
-        u = (x * size - pad_x) / scale
-        v = (y * size - pad_y) / scale
+        u_sq = x * size
+        v_sq = y * size
+        if rot:
+            u_sq, v_sq = unrotate_point_cw(u_sq, v_sq, size, size, rot)
+        u = (u_sq - pad_x) / scale
+        v = (v_sq - pad_y) / scale
         out.append((jid, float(u), float(v), float(conf)))
     return out
 
@@ -262,15 +295,16 @@ class MoveNetEstimator(object):
         else:
             self.dtype = np.float32
 
-    def infer(self, rgb):
-        """(H, W, 3) uint8 RGB -> [(joint_id, u, v, conf)] in image pixels.
-        Per-stage timings land in last_pre_ms / last_run_ms so slowness is
-        attributable (CPU preprocessing vs the model session itself)."""
+    def infer(self, rgb, rotation=0):
+        """(H, W, 3) uint8 RGB -> [(joint_id, u, v, conf)] in original image
+        pixels. `rotation` (0/90/180/270 CW) turns only the letterboxed square
+        upright before inference and maps keypoints back afterward. Per-stage
+        timings land in last_pre_ms / last_run_ms."""
         t0 = time.time()
         square, scale, px, py = letterbox(rgb, self.size)
-        return self._run_square(square, scale, px, py, t0)
+        return self._run_square(square, scale, px, py, t0, rotation=rotation)
 
-    def infer_preletterboxed(self, square_rgb, scale, px, py):
+    def infer_preletterboxed(self, square_rgb, scale, px, py, rotation=0):
         """Run inference on an already-letterboxed (S, S, 3) uint8 RGB square.
         If `S != self.size` (e.g. first frame before the parent learns a
         Thunder model wants 256), rescales and composes the coord transform."""
@@ -282,12 +316,16 @@ class MoveNetEstimator(object):
             scale = scale * s2
             px = px * s2 + px2
             py = py * s2 + py2
-        return self._run_square(square_rgb, scale, px, py, t0)
+        return self._run_square(square_rgb, scale, px, py, t0,
+                                rotation=rotation)
 
-    def _run_square(self, square, scale, px, py, t0):
+    def _run_square(self, square, scale, px, py, t0, rotation=0):
+        rot = int(rotation or 0) % 360
+        if rot:
+            square = rotate_image_cw(square, rot)
         x = square.astype(self.dtype)
         if self.nchw:
-            x = np.transpose(x, (2, 0, 1))
+            x = np.ascontiguousarray(np.transpose(x, (2, 0, 1)))
         t1 = time.time()
         outputs = self.sess.run(None, {self.input_name: x[None]})
         t2 = time.time()
@@ -300,7 +338,7 @@ class MoveNetEstimator(object):
                 break
         if raw is None:
             raise ValueError("model produced no 17x3 keypoint tensor")
-        return decode_movenet(raw, scale, px, py, self.size)
+        return decode_movenet(raw, scale, px, py, self.size, rotation=rot)
 
 
 class PoseWorker(object):
@@ -323,7 +361,7 @@ class PoseWorker(object):
     GATE_OFF = 5
 
     def __init__(self, estimator, emit, min_conf=0.2, gate_conf=0.35,
-                 smooth=True, joints=None, label="pose"):
+                 smooth=True, joints=None, label="pose", rotation=0):
         self.estimator = estimator
         self.emit = emit
         self.min_conf = float(min_conf)
@@ -331,6 +369,8 @@ class PoseWorker(object):
         self.joints = frozenset(joints) if joints is not None else None
         self.smoother = JointSmoother() if smooth else None
         self.label = label
+        self._rotation = int(rotation or 0) % 360
+        self._last_rotation = self._rotation
         self.inferences = 0
         self.gated = 0                      # frames rejected by the gate
         self._present = False               # hysteresis state
@@ -345,9 +385,18 @@ class PoseWorker(object):
         self._thread.daemon = True
         self._thread.start()
 
-    def submit(self, color, depth, preletterboxed=None):
+    def set_rotation(self, rotation):
+        """Set clockwise image rotation (0/90/180/270) applied before inference."""
+        rot = int(rotation or 0) % 360
+        if rot not in (0, 90, 180, 270):
+            return
         with self._cond:
-            self._latest = (color, depth, preletterboxed)
+            self._rotation = rot
+
+    def submit(self, color, depth, preletterboxed=None, rotation=None):
+        with self._cond:
+            rot = self._rotation if rotation is None else (int(rotation) % 360)
+            self._latest = (color, depth, preletterboxed, rot)
             self._cond.notify()
 
     def stop(self):
@@ -363,19 +412,38 @@ class PoseWorker(object):
                     self._cond.wait(0.5)
                 if self._stop:
                     return
-                color, depth, pre = self._latest
+                color, depth, pre, rot = self._latest
                 self._latest = None
+            if rot != self._last_rotation:
+                self._last_rotation = rot
+                if self.smoother is not None:
+                    self.smoother.reset()
             t0 = time.time()
             try:
                 if pre is not None and hasattr(
                         self.estimator, "infer_preletterboxed"):
-                    kps = self.estimator.infer_preletterboxed(*pre)
+                    if rot:
+                        kps = self.estimator.infer_preletterboxed(
+                            pre[0], pre[1], pre[2], pre[3], rotation=rot)
+                    else:
+                        kps = self.estimator.infer_preletterboxed(*pre)
                 else:
                     if color.shape[2] >= 4:                # BGRA from pyk4a
                         rgb = np.ascontiguousarray(color[..., 2::-1])
                     else:
                         rgb = color
-                    kps = self.estimator.infer(rgb)
+                    if rot and hasattr(self.estimator, "infer_preletterboxed"):
+                        kps = self.estimator.infer(rgb, rotation=rot)
+                    elif rot:
+                        oh, ow = int(rgb.shape[0]), int(rgb.shape[1])
+                        raw_kps = self.estimator.infer(
+                            rotate_image_cw(rgb, rot))
+                        kps = []
+                        for jid, ur, vr, conf in raw_kps:
+                            u0, v0 = unrotate_point_cw(ur, vr, ow, oh, rot)
+                            kps.append((jid, u0, v0, conf))
+                    else:
+                        kps = self.estimator.infer(rgb)
             except Exception as exc:
                 print("%s: inference failed (%s) — pose worker stopped"
                       % (self.label, exc))
@@ -468,6 +536,7 @@ class PoseProcess(object):
         self._in_q = mp.Queue(1)               # newest frame only
         self._out_q = mp.Queue(64)             # keypoint results + status
         self._input_size = 192                 # updated when child loads model
+        self._rotation = 0                     # CW deg (0/90/180/270)
         self._shm_slots = [None, None]         # ping-pong depth SharedMemory
         self._shm_slot_idx = 0
         self._shm_shape = None
@@ -553,18 +622,25 @@ class PoseProcess(object):
             self._release_shm()
             return None
 
-    def submit(self, color, depth):
+    def set_rotation(self, rotation):
+        """Set clockwise image rotation (0/90/180/270) applied in the child."""
+        rot = int(rotation or 0) % 360
+        if rot in (0, 90, 180, 270):
+            self._rotation = rot
+
+    def submit(self, color, depth, rotation=None):
         """Capture thread: pre-letterbox color to input_size x input_size RGB
         (~110 KB) and hand off with 1x depth if the child is ready; otherwise
         drop immediately with zero work."""
         if self._in_q.full():
             return
+        rot = self._rotation if rotation is None else (int(rotation) % 360)
         pre = letterbox_to_rgb(color, self._input_size)
         depth_ref = self._pack_depth_shm(depth)
         if depth_ref is None:
             depth_ref = ("raw", depth)
         try:
-            self._in_q.put_nowait((pre, depth_ref))
+            self._in_q.put_nowait((pre, depth_ref, rot))
         except Exception:
             pass                                # child busy: keep freshest
 
@@ -608,7 +684,11 @@ def _pose_child_main(model_path, threads, trt, min_conf, gate_conf, smooth,
             item = in_q.get()
             if item is None:
                 break
-            first, second = item
+            if len(item) == 3:
+                first, second, rot = item
+            else:
+                first, second = item
+                rot = 0
             if isinstance(second, tuple) and len(second) >= 2 and \
                     second[0] in ("shm", "raw"):
                 pre = first
@@ -628,10 +708,10 @@ def _pose_child_main(model_path, threads, trt, min_conf, gate_conf, smooth,
                         copy=True)
                 else:
                     depth = second[1]
-                worker.submit(None, depth, preletterboxed=pre)
+                worker.submit(None, depth, preletterboxed=pre, rotation=rot)
             else:
                 # Backward-compatible raw (color, depth) tuple
-                worker.submit(first, second)
+                worker.submit(first, second, rotation=rot)
     finally:
         worker.stop()
         for shm in shm_cache.values():

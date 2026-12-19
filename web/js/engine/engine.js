@@ -26,8 +26,15 @@ import {
   m4Invert,
   m3FromRowMajor,
   m3FromM4,
+  m4FromRtRowMajor,
   composeDepthToWorld,
   composeGridToWorld,
+  parseRotationMode,
+  normalizeRotationCw,
+  rotationFromGravityView,
+  gravityViewForRotation,
+  rollPoseForRotation,
+  effectiveGravityView,
 } from './math3d.js';
 
 import {
@@ -90,6 +97,7 @@ import {
 
 import {
   detectFloorPlane,
+  detectFloorPlaneAtSeed,
   computeFloorSnapTransform,
 } from './floor_detector.js';
 
@@ -684,6 +692,7 @@ export class CryptEngine {
     this._liveVis = new Map();
     this._liveRigPoses = new Map();
     this._liveRigRef = null;
+    this._liveManualRotations = new Map(); // sid -> 0|90|180|270 (absent = 'auto')
     this._liveCablesMesh = null;
     this._liveCaptureMat = m4Identity();
     this._hasFloorSnap = false;
@@ -2036,6 +2045,10 @@ export class CryptEngine {
     const visible = this._liveVis.has(sid) ? this._liveVis.get(sid) : true;
     const poseEntry = this._liveRigPoses.get(sid) || null;
     const rig = poseEntry ? { R: poseEntry.R.slice(), t: poseEntry.t.slice() } : null;
+    const manualRot = this._liveManualRotations.has(sid) ? this._liveManualRotations.get(sid) : null;
+    const rotationMode = manualRot !== null ? manualRot : 'auto';
+    const rotation = manualRot !== null ? manualRot : 0;
+    const displayRig = rig || rollPoseForRotation(rotation);
 
     rec = {
       sensorId: sid,
@@ -2051,13 +2064,17 @@ export class CryptEngine {
       xyTex: null,
       xyKey: null,
       rig,
+      displayRig,
+      rotation,
+      rotationMode,
+      autoRotation: 0,
       rms: poseEntry ? poseEntry.rms : null,
       pairs: poseEntry ? poseEntry.pairs : null,
       calibrated: false,
       hasTripod: false,
       frameWidth: 0,
       frameHeight: 0,
-      d2w: composeDepthToWorld(rig, this._liveCaptureMat),
+      d2w: composeDepthToWorld(displayRig, this._liveCaptureMat),
       tD2w: [0, 0, 0],
       rMat3: new Float32Array(9),
       dFwd: [0, 0, -1],
@@ -2087,7 +2104,7 @@ export class CryptEngine {
     if (this._liveLayer) {
       this._liveLayer.setSensorStyle(sid, style, rec.slotIndex);
       this._liveLayer.setSensorVisible(sid, visible);
-      if (rig) this._liveLayer.setSensorRig(sid, rig);
+      if (displayRig) this._liveLayer.setSensorRig(sid, displayRig);
     }
 
     // If a second sensor joins while floor-snapped, the first sensor's single-cam
@@ -2105,8 +2122,62 @@ export class CryptEngine {
     return { rec, isNew: true };
   }
 
+  _computeDisplayRig(rec) {
+    return rec.rig || rollPoseForRotation(rec.rotation);
+  }
+
+  _calibWithDisplayRig(rec) {
+    if (!rec.calib) return null;
+    return rec.calib.rig === rec.displayRig ? rec.calib : { ...rec.calib, rig: rec.displayRig };
+  }
+
+  _getDisplayRigMap() {
+    const out = new Map();
+    for (const [sid, pose] of this._liveRigPoses) {
+      out.set(sid, pose);
+    }
+    for (let i = 0; i < this._liveSorted.length; i++) {
+      const rec = this._liveSorted[i];
+      if (rec.displayRig) out.set(rec.sensorId, rec.displayRig);
+      else out.delete(rec.sensorId);
+    }
+    return out;
+  }
+
+  _syncEnvRigPoses() {
+    if (!this._envLayer) return;
+    this._envLayer.updateRigPoses(this._getDisplayRigMap());
+    if (this._envLayer.hasContent()) {
+      if (this._envParticles && this._envParticles.getOptions().enabled && this._envParticles.isSupported()) {
+        const pts = this._envLayer.getPoints();
+        this._envParticles.seedFrom(pts.positions, pts.rgb, pts.count);
+        this._envParticlesNeedSeed = false;
+      } else {
+        this._envParticlesNeedSeed = true;
+      }
+    }
+  }
+
+  _effectiveGravityCap(rec) {
+    if (!rec || rec.rotationMode === 'auto') return rec ? rec.gravityCap : null;
+    const manualRot = rec.rotationMode;
+    if (rec.lastGravityRaw && rec.lastGravityRaw.kind === 'depth') {
+      const eg = effectiveGravityView(rec.lastGravityRaw.gravity, manualRot);
+      return eg ? gravityToCapture({ kind: 'depth', gravity: eg }, { rig: rec.displayRig }) : null;
+    }
+    const nominalRaw = gravityViewForRotation(manualRot);
+    const nominalCap = gravityToCapture({ kind: 'depth', gravity: nominalRaw }, { rig: rec.displayRig });
+    if (rec.gravityCap && v3IsFinite(rec.gravityCap) && v3Len(rec.gravityCap) > 1e-6 && nominalCap) {
+      const gn = v3Norm(rec.gravityCap, [0, -1, 0]);
+      const nn = v3Norm(nominalCap, [0, -1, 0]);
+      const dot = gn[0] * nn[0] + gn[1] * nn[1] + gn[2] * nn[2];
+      if (dot >= Math.cos((55 * Math.PI) / 180)) return gn;
+    }
+    return nominalCap;
+  }
+
   _rebuildLiveSensorRig(rec) {
-    const d2w = composeDepthToWorld(rec.rig, this._liveCaptureMat);
+    const d2w = composeDepthToWorld(rec.displayRig, this._liveCaptureMat);
     const calibrated = Boolean(rec.rig) || (this._hasFloorSnap && this._liveSensors.size === 1);
     rec.calibrated = calibrated;
     rec.d2w = d2w;
@@ -2186,7 +2257,7 @@ export class CryptEngine {
     rec.frustumLine = null;
     rec.frustumCone = null;
     if (!this._isGlReady() || !rec.calib || !rec.calib.xyTable) return;
-    const g2w = composeGridToWorld(rec.calib.extrinsic || null, rec.rig, this._liveCaptureMat);
+    const g2w = composeGridToWorld(rec.calib.extrinsic || null, rec.displayRig, this._liveCaptureMat);
     const clipFloor = Boolean(rec.calibrated || this._hasFloorSnap);
     const frustum = buildFrustumGeometry(
       { gridToWorld: g2w },
@@ -2317,6 +2388,9 @@ export class CryptEngine {
     const prevH = prevCalib && prevCalib.depth ? prevCalib.depth.h : 0;
     const prevExt = prevCalib ? prevCalib.extrinsic || null : null;
     const prevRig = rec.rig;
+    const prevDisplayRig = rec.displayRig;
+    const prevRot = rec.rotation;
+    const prevRotMode = rec.rotationMode;
 
     const prepared = this._prepareCalib(sid, normalizedCalib, prevCalib);
     if (!prepared) return;
@@ -2347,6 +2421,29 @@ export class CryptEngine {
     rec.calib = nextCalib;
     rec.rig = nextRig;
 
+    const rawRotMode = normalizedCalib.rotationMode !== undefined
+      ? normalizedCalib.rotationMode
+      : normalizedCalib.rotation_mode;
+    const parsedRotMode = parseRotationMode(rawRotMode);
+    if (parsedRotMode !== null) {
+      rec.rotationMode = parsedRotMode;
+      if (parsedRotMode === 'auto') {
+        this._liveManualRotations.delete(sid);
+      } else {
+        this._liveManualRotations.set(sid, parsedRotMode);
+      }
+    }
+    if (rec.rotationMode === 'auto') {
+      if (normalizedCalib.rotation !== undefined && normalizedCalib.rotation !== null) {
+        rec.autoRotation = normalizeRotationCw(normalizedCalib.rotation);
+      }
+      rec.rotation = rec.autoRotation;
+    } else {
+      rec.rotation = rec.rotationMode;
+    }
+    const nextDisplayRig = this._computeDisplayRig(rec);
+    rec.displayRig = nextDisplayRig;
+
     let xyChanged = false;
     const xyTable = nextCalib.xyTable || null;
     const nextKey = nextCalib.key || null;
@@ -2366,23 +2463,28 @@ export class CryptEngine {
     }
 
     if (this._liveLayer) {
-      this._liveLayer.setSensorCalib(sid, nextCalib, rec.xyTex);
+      this._liveLayer.setSensorCalib(sid, this._calibWithDisplayRig(rec), rec.xyTex);
     }
 
     const rigChanged = !sameRigidPose(prevRig, nextRig);
+    const displayRigChanged = !sameRigidPose(prevDisplayRig, nextDisplayRig);
+    const rotChanged = prevRot !== rec.rotation || prevRotMode !== rec.rotationMode;
     const extChanged = !sameRigidPose(prevExt, nextCalib.extrinsic || null);
-    if (rigChanged) {
+    if (rigChanged || displayRigChanged) {
       this._rebuildLiveSensorRig(rec);
       this._rebuildLiveCables();
       if (rec.lastGravityRaw && rec.lastGravityRaw.kind === 'depth') {
-        rec.gravityCap = gravityToCapture(rec.lastGravityRaw, nextCalib);
+        rec.gravityCap = gravityToCapture(rec.lastGravityRaw, { rig: nextDisplayRig });
       }
       this._syncGravityVectors();
+      if (displayRigChanged && this._envLayer && this._envLayer.hasContent()) {
+        this._syncEnvRigPoses();
+      }
     }
-    if (isNew || rigChanged || extChanged || xyChanged) {
+    if (isNew || rigChanged || displayRigChanged || extChanged || xyChanged) {
       this._rebuildLiveSensorFrustum(rec);
     }
-    if (xyChanged || isNew) {
+    if (xyChanged || isNew || displayRigChanged) {
       rec.beamDirty = true;
       if (this.state.source === 'live') this._subjectParticlesDirty = true;
     }
@@ -2392,7 +2494,7 @@ export class CryptEngine {
     const nextH = nextCalib.depth ? nextCalib.depth.h : 0;
     if (
       this.state.source === 'live' &&
-      (isNew || rigChanged || xyChanged || prevHadCalib !== hasCalib || prevW !== nextW || prevH !== nextH)
+      (isNew || rigChanged || displayRigChanged || rotChanged || xyChanged || prevHadCalib !== hasCalib || prevW !== nextW || prevH !== nextH)
     ) {
       this._emitSensorsChange();
       this._emitStats(nowMs(), true);
@@ -2430,36 +2532,86 @@ export class CryptEngine {
       const entry = nextMap.get(rec.sensorId) || null;
       const rig = entry ? { R: entry.R.slice(), t: entry.t.slice() } : null;
       rec.rig = rig;
+      rec.displayRig = this._computeDisplayRig(rec);
       rec.rms = entry ? entry.rms : null;
       rec.pairs = entry ? entry.pairs : null;
       if (rec.calib) {
         rec.calib = { ...rec.calib, rig };
       }
       if (this._liveLayer) {
-        this._liveLayer.setSensorRig(rec.sensorId, rig);
+        this._liveLayer.setSensorRig(rec.sensorId, rec.displayRig);
       }
       if (rec.lastGravityRaw && rec.lastGravityRaw.kind === 'depth') {
-        rec.gravityCap = gravityToCapture(rec.lastGravityRaw, rec.calib || { rig });
+        rec.gravityCap = gravityToCapture(rec.lastGravityRaw, { rig: rec.displayRig });
       }
     }
 
-    if (this._envLayer) {
-      this._envLayer.updateRigPoses(this._liveRigPoses);
-      if (this._envLayer.hasContent()) {
-        if (this._envParticles && this._envParticles.getOptions().enabled && this._envParticles.isSupported()) {
-          const pts = this._envLayer.getPoints();
-          this._envParticles.seedFrom(pts.positions, pts.rgb, pts.count);
-          this._envParticlesNeedSeed = false;
-        } else {
-          this._envParticlesNeedSeed = true;
-        }
-      }
-    }
+    this._syncEnvRigPoses();
 
     this._rebuildAllLiveRigs();
     this._syncGravityVectors();
     if (this.state.source === 'live') {
       this._subjectParticlesDirty = true;
+      this._emitSensorsChange();
+      this._emitStats(nowMs(), true);
+    }
+  }
+
+  setLiveSensorRotations(rotMap) {
+    if (this._disposed) return;
+    const nextMap = new Map();
+    if (rotMap && typeof rotMap === 'object') {
+      const entries = rotMap instanceof Map ? rotMap.entries() : Object.entries(rotMap);
+      for (const [k, v] of entries) {
+        const sid = Number(k);
+        const mode = parseRotationMode(v);
+        if (Number.isFinite(sid) && typeof mode === 'number') {
+          nextMap.set(sid, mode);
+        }
+      }
+    }
+    this._liveManualRotations = nextMap;
+
+    let anyChanged = false;
+    let anyDispChanged = false;
+    for (let i = 0; i < this._liveSorted.length; i++) {
+      const rec = this._liveSorted[i];
+      const manual = nextMap.has(rec.sensorId) ? nextMap.get(rec.sensorId) : null;
+      const nextMode = manual !== null ? manual : 'auto';
+      const nextRot = manual !== null ? manual : rec.autoRotation;
+      if (rec.rotationMode !== nextMode || rec.rotation !== nextRot) {
+        rec.rotationMode = nextMode;
+        rec.rotation = nextRot;
+        anyChanged = true;
+      }
+      const prevDisp = rec.displayRig;
+      const nextDisp = this._computeDisplayRig(rec);
+      if (!sameRigidPose(prevDisp, nextDisp)) {
+        rec.displayRig = nextDisp;
+        anyDispChanged = true;
+        if (this._liveLayer) {
+          this._liveLayer.setSensorRig(rec.sensorId, nextDisp);
+        }
+        if (rec.lastGravityRaw && rec.lastGravityRaw.kind === 'depth') {
+          rec.gravityCap = gravityToCapture(rec.lastGravityRaw, { rig: nextDisp });
+        }
+        this._rebuildLiveSensorRig(rec);
+        this._rebuildLiveSensorFrustum(rec);
+        rec.beamDirty = true;
+      }
+    }
+
+    if (anyDispChanged) {
+      this._rebuildLiveCables();
+      this._syncGravityVectors();
+      if (this._envLayer && this._envLayer.hasContent()) {
+        this._syncEnvRigPoses();
+      }
+      if (this.state.source === 'live') {
+        this._subjectParticlesDirty = true;
+      }
+    }
+    if ((anyChanged || anyDispChanged) && this.state.source === 'live') {
       this._emitSensorsChange();
       this._emitStats(nowMs(), true);
     }
@@ -2491,6 +2643,7 @@ export class CryptEngine {
       this._liveLayer.setFrame(sid, normalizedFrame, null);
     }
 
+    let rotChanged = false;
     if (normalizedFrame.gravity && v3IsFinite(normalizedFrame.gravity)) {
       rec.lastGravityRaw = {
         kind: normalizedFrame.kind,
@@ -2500,8 +2653,31 @@ export class CryptEngine {
           normalizedFrame.gravity[2],
         ],
       };
-      const calibForG = rec.calib || (rec.rig ? { rig: rec.rig } : null);
-      rec.gravityCap = gravityToCapture(normalizedFrame, calibForG);
+      if (normalizedFrame.kind === 'depth') {
+        // CPV3/CPV4 carry raw view-frame gravity; CPV1/CPV2 are already rolled by the relay.
+        const gRot = rotationFromGravityView(normalizedFrame.gravity);
+        if (gRot !== null && gRot !== rec.autoRotation) {
+          rec.autoRotation = gRot;
+          if (rec.rotationMode === 'auto' && rec.rotation !== gRot) {
+            rec.rotation = gRot;
+            rotChanged = true;
+            const prevDisp = rec.displayRig;
+            rec.displayRig = this._computeDisplayRig(rec);
+            if (!sameRigidPose(prevDisp, rec.displayRig)) {
+              if (this._liveLayer) this._liveLayer.setSensorRig(sid, rec.displayRig);
+              this._rebuildLiveSensorRig(rec);
+              this._rebuildLiveSensorFrustum(rec);
+              this._rebuildLiveCables();
+              if (this._envLayer && this._envLayer.hasContent()) {
+                this._syncEnvRigPoses();
+              }
+            }
+          }
+        }
+        rec.gravityCap = gravityToCapture(normalizedFrame, { rig: rec.displayRig });
+      } else {
+        rec.gravityCap = gravityToCapture(normalizedFrame, null);
+      }
       this._syncGravityVectors();
     }
 
@@ -2515,7 +2691,7 @@ export class CryptEngine {
 
     if (this.state.source === 'live') {
       this._subjectParticlesDirty = true;
-      if (isNew || dimsChanged) {
+      if (isNew || dimsChanged || rotChanged) {
         this._emitSensorsChange();
       }
       if (isNew) {
@@ -2563,6 +2739,7 @@ export class CryptEngine {
     this._liveSorted = [];
     this._liveRigPoses.clear();
     this._liveRigRef = null;
+    this._liveManualRotations.clear();
     if (this._liveLayer) this._liveLayer.clear();
     this.clearLiveSkeletons();
     if (this._overlays) {
@@ -2594,6 +2771,17 @@ export class CryptEngine {
     const sid = Number(sensorId);
     const rec = this._liveSensors.get(sid);
     return rec ? rec.calib : null;
+  }
+
+  getLiveSensorDisplayRig(sensorId) {
+    const sid = Number(sensorId);
+    if (!Number.isFinite(sid)) return null;
+    const rec = this._liveSensors.get(sid);
+    if (rec) return rec.displayRig ? cloneRigidPose(rec.displayRig) : null;
+    const pose = this._liveRigPoses.get(sid);
+    if (pose) return cloneRigidPose(pose);
+    const manual = this._liveManualRotations.get(sid);
+    return manual !== undefined ? rollPoseForRotation(manual) : null;
   }
 
   getLiveRigPoses() {
@@ -2702,7 +2890,14 @@ export class CryptEngine {
 
   setEnvironmentSnapshots(entries) {
     if (this._disposed || !this._envLayer) return;
-    this._envLayer.setSnapshots(entries, {
+    const resolved = Array.isArray(entries)
+      ? entries.map((e, i) => {
+          if (!e || e.rigAtCapture !== undefined) return e;
+          const sid = e.sensorId ?? (e.frame ? e.frame.sensorId : i);
+          return { ...e, rigAtCapture: this.getLiveSensorDisplayRig(sid) };
+        })
+      : entries;
+    this._envLayer.setSnapshots(resolved, {
       meshMaxEdge: this.state.meshMaxEdge,
       meshSmoothing: this.state.meshSmoothing,
     });
@@ -2821,47 +3016,48 @@ export class CryptEngine {
   // Floor detection & capture transform
   // -------------------------------------------------------------------------
 
-  detectAndSnapFloor() {
-    if (this._disposed) return { ok: false, message: 'Engine is disposed.' };
-    let positions = null;
-    let count = 0;
-    const cap = this._liveCaptureMat;
-
-    if (this._envLayer && this._envLayer.hasContent()) {
+  _sampleFloorWorldPoints(cap, { preferLive = false } = {}) {
+    const sampleEnv = () => {
+      if (!this._envLayer || !this._envLayer.hasContent()) return null;
       const env = this._envLayer.getPoints();
       const srcN = env ? env.count : 0;
-      if (srcN > 0 && env.positions) {
-        const take = Math.min(srcN, FLOOR_SAMPLE_MAX);
-        const takeAll = take === srcN;
-        positions = new Float32Array(take * 3);
-        const sp = env.positions;
-        const m0 = cap[0], m1 = cap[1], m2 = cap[2];
-        const m4 = cap[4], m5 = cap[5], m6 = cap[6];
-        const m8 = cap[8], m9 = cap[9], m10 = cap[10];
-        const m12 = cap[12], m13 = cap[13], m14 = cap[14];
-        for (let i = 0; i < take; i++) {
-          const si = (takeAll ? i : Math.min(srcN - 1, Math.floor(((i + 0.5) * srcN) / take))) * 3;
-          const x = sp[si], y = sp[si + 1], z = sp[si + 2];
-          const di = i * 3;
-          positions[di] = m0 * x + m4 * y + m8 * z + m12;
-          positions[di + 1] = m1 * x + m5 * y + m9 * z + m13;
-          positions[di + 2] = m2 * x + m6 * y + m10 * z + m14;
-        }
-        count = take;
+      if (!(srcN > 0) || !env.positions) return null;
+      const take = Math.min(srcN, FLOOR_SAMPLE_MAX);
+      const takeAll = take === srcN;
+      const positions = new Float32Array(take * 3);
+      const sp = env.positions;
+      const m0 = cap[0], m1 = cap[1], m2 = cap[2];
+      const m4 = cap[4], m5 = cap[5], m6 = cap[6];
+      const m8 = cap[8], m9 = cap[9], m10 = cap[10];
+      const m12 = cap[12], m13 = cap[13], m14 = cap[14];
+      for (let i = 0; i < take; i++) {
+        const si = (takeAll ? i : Math.min(srcN - 1, Math.floor(((i + 0.5) * srcN) / take))) * 3;
+        const x = sp[si], y = sp[si + 1], z = sp[si + 2];
+        const di = i * 3;
+        positions[di] = m0 * x + m4 * y + m8 * z + m12;
+        positions[di + 1] = m1 * x + m5 * y + m9 * z + m13;
+        positions[di + 2] = m2 * x + m6 * y + m10 * z + m14;
       }
-    } else if (this._liveLayer) {
+      return { positions, count: take };
+    };
+    const sampleLive = () => {
+      if (!this._liveLayer) return null;
       const sampled = this._liveLayer.sampleWorldPoints(FLOOR_SAMPLE_MAX, cap);
-      positions = sampled.positions;
-      count = sampled.count;
-    }
+      return sampled && sampled.positions ? sampled : null;
+    };
 
-    if (!positions || count < 50) {
-      return { ok: false, message: 'Not enough live or environment points to detect a floor plane.' };
+    if (preferLive) {
+      const live = sampleLive();
+      if (live && live.count >= 50) return live;
+      return sampleEnv() || live || { positions: null, count: 0 };
     }
+    return sampleEnv() || sampleLive() || { positions: null, count: 0 };
+  }
 
+  _computeFloorUpHint(cap) {
     let ux = 0, uy = 0, uz = 0;
     for (let i = 0; i < this._liveSorted.length; i++) {
-      const gCap = this._liveSorted[i].gravityCap;
+      const gCap = this._effectiveGravityCap(this._liveSorted[i]);
       if (!gCap || !v3IsFinite(gCap)) continue;
       const gWorld = m4TransformDir(cap, gCap);
       const len = v3Len(gWorld);
@@ -2870,13 +3066,10 @@ export class CryptEngine {
       uy -= gWorld[1] / len;
       uz -= gWorld[2] / len;
     }
-    const upHint = Math.hypot(ux, uy, uz) > 1e-4 ? v3Norm([ux, uy, uz], WORLD_UP) : [0, 1, 0];
+    return Math.hypot(ux, uy, uz) > 1e-4 ? v3Norm([ux, uy, uz], WORLD_UP) : [0, 1, 0];
+  }
 
-    const plane = detectFloorPlane(positions, count, upHint);
-    if (!plane) {
-      return { ok: false, message: 'No flat floor plane detected. Keep the floor visible and try again.' };
-    }
-
+  _applyFloorSnapPlane(plane, cap) {
     const tiltDeg = Math.acos(clamp(plane.normal[1], -1, 1)) * RAD2DEG;
     const shiftY = -plane.point[1];
     this._liveCaptureMat = computeFloorSnapTransform(plane, cap, 0);
@@ -2897,6 +3090,53 @@ export class CryptEngine {
       tiltDeg,
       shiftY,
     };
+  }
+
+  detectAndSnapFloor() {
+    if (this._disposed) return { ok: false, message: 'Engine is disposed.' };
+    const cap = this._liveCaptureMat;
+    const { positions, count } = this._sampleFloorWorldPoints(cap, { preferLive: false });
+
+    if (!positions || count < 50) {
+      return { ok: false, message: 'Not enough live or environment points to detect a floor plane.' };
+    }
+
+    const upHint = this._computeFloorUpHint(cap);
+    const plane = detectFloorPlane(positions, count, upHint);
+    if (!plane) {
+      return { ok: false, message: 'No flat floor plane detected. Keep the floor visible and try again.' };
+    }
+
+    return this._applyFloorSnapPlane(plane, cap);
+  }
+
+  snapFloorAtSeed(sensorId, seedRawView) {
+    if (this._disposed) return { ok: false, message: 'Engine is disposed.' };
+    if (!v3IsFinite(seedRawView)) {
+      return { ok: false, message: 'Invalid floor point.' };
+    }
+    const cap = this._liveCaptureMat;
+    const { positions, count } = this._sampleFloorWorldPoints(cap, { preferLive: true });
+    if (!positions || count < 50) {
+      return { ok: false, message: 'Not enough live points to fit a floor plane.' };
+    }
+
+    const dispRig = this.getLiveSensorDisplayRig(sensorId);
+    const mRig = dispRig ? m4FromRtRowMajor(dispRig.R, dispRig.t) : m4Identity();
+    const v2w = m4Mul(cap, mRig);
+    const seedWorld = m4TransformPoint(v2w, seedRawView);
+    const cameraOrigin = m4TransformPoint(v2w, [0, 0, 0]);
+    const upHint = this._computeFloorUpHint(cap);
+
+    const plane = detectFloorPlaneAtSeed(positions, count, seedWorld, {
+      cameraOrigin,
+      upHint,
+    });
+    if (!plane) {
+      return { ok: false, message: 'No flat floor plane found at that spot. Click a clear patch of floor.' };
+    }
+
+    return this._applyFloorSnapPlane(plane, cap);
   }
 
   resetFloorSnap() {
@@ -3484,6 +3724,8 @@ export class CryptEngine {
           height: (d && d.h) || c.frameHeight || 0,
           rms: c.rms ?? null,
           pairs: c.pairs ?? null,
+          rotation: c.rotation || 0,
+          rotationMode: c.rotationMode ?? 'auto',
         };
       } else {
         const mc = c.modes[this.state.depthMode] || c.modes[MODE_UNBINNED] || null;
@@ -3502,6 +3744,8 @@ export class CryptEngine {
           height: mc ? mc.h : 0,
           rms: null,
           pairs: null,
+          rotation: 0,
+          rotationMode: 'auto',
         };
       }
     }
@@ -6204,9 +6448,9 @@ export class CryptEngine {
         this._liveLayer.setSensorStyle(rec.sensorId, rec.style, rec.slotIndex);
         this._liveLayer.setSensorVisible(rec.sensorId, rec.visible);
         if (rec.calib) {
-          this._liveLayer.setSensorCalib(rec.sensorId, rec.calib, rec.xyTex);
-        } else if (rec.rig) {
-          this._liveLayer.setSensorRig(rec.sensorId, rec.rig);
+          this._liveLayer.setSensorCalib(rec.sensorId, this._calibWithDisplayRig(rec), rec.xyTex);
+        } else if (rec.displayRig) {
+          this._liveLayer.setSensorRig(rec.sensorId, rec.displayRig);
         }
         const fr = savedLiveFrames.get(rec.sensorId);
         if (fr) this._liveLayer.setFrame(rec.sensorId, fr, null);
