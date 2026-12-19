@@ -421,6 +421,7 @@ MIME_TYPES = {
     ".ply": "application/octet-stream",
     ".k4as": "application/octet-stream",
     ".cpr": "application/octet-stream",
+    ".cpg1": "application/octet-stream",
     ".bin": "application/octet-stream",
 }
 
@@ -563,11 +564,12 @@ def http_respond(conn, status, ctype, body, head_only=False,
 
 def http_send_file(conn, path, ctype="application/octet-stream",
                    head_only=False, range_header=None, allow_range=False,
-                   keep_alive=False, immutable=False, if_none_match=None):
+                   keep_alive=False, immutable=False, if_none_match=None,
+                   emit_etag=False, extra_headers=None):
     """Stream a file over HTTP/1.1 (supports HEAD, optional byte Range,
-    optional immutable ETag/304, Keep-Alive, and zero-copy `socket.sendfile()`
-    on plain TCP sockets with clean TLS/fallback loop). Never emits
-    Content-Encoding: gzip so .gz files arrive verbatim."""
+    optional ETag/304 (immutable or revalidated no-cache), Keep-Alive, and
+    zero-copy `socket.sendfile()` on plain TCP sockets with clean TLS/fallback
+    loop). Never emits Content-Encoding: gzip so .gz files arrive verbatim."""
     try:
         f = open(path, "rb")
     except OSError:
@@ -577,9 +579,9 @@ def http_send_file(conn, path, ctype="application/octet-stream",
         st = os.fstat(f.fileno())
         size = st.st_size
         cache_ctrl = HTTP_IMMUTABLE_CACHE if immutable else "no-cache"
-        extra = []
+        extra = list(extra_headers) if extra_headers else []
         etag = None
-        if immutable:
+        if immutable or emit_etag:
             etag = '"%x-%x"' % (size, st.st_mtime_ns)
             extra.append(("ETag", etag))
             if _etag_matches(if_none_match, etag):
@@ -686,22 +688,136 @@ def _serve_static(conn, root_dir, rel_path, head_only, range_header,
         return False, True
     ctype = content_type_for(target)
     ext = os.path.splitext(target)[1].lower()
-    allow_range = ext in (".gz", ".cpr", ".k4as", ".bin", ".ply")
+    allow_range = ext in (".gz", ".cpr", ".cpg1", ".k4as", ".bin", ".ply")
     ok = http_send_file(conn, target, ctype=ctype, head_only=head_only,
                         range_header=range_header, allow_range=allow_range,
                         keep_alive=keep_alive)
     return True, ok
 
 
+def _serve_avatars(conn, path, raw_query, avatars_dir, head_only,
+                   range_header, if_none_match, keep_alive):
+    """Serve GET/HEAD /avatars, /avatars/<id>?tier=high|standalone,
+    /avatars/<id>/meta, and /avatars/<id>.ply with CORS, ETag, and strict
+    path-traversal / symlink-escape protection."""
+    from central import avatar_3dgs
+
+    store = avatar_3dgs.AvatarStore(avatars_dir)
+    if path in ("/avatars", "/avatars/"):
+        body = json.dumps(store.list_avatars()).encode("utf-8")
+        return http_respond(conn, "200 OK", "application/json", body,
+                            head_only=head_only, keep_alive=keep_alive)
+
+    rest = path[len("/avatars/"):]
+    if "\\" in rest or any(seg == ".." for seg in rest.split("/")):
+        return http_respond(conn, "403 Forbidden", "text/plain", b"forbidden",
+                            head_only=head_only, keep_alive=keep_alive)
+
+    if rest.endswith("/meta"):
+        raw_id = rest[:-len("/meta")]
+        if "/" in raw_id or avatar_3dgs.safe_avatar_id(raw_id) is None:
+            return http_respond(conn, "403 Forbidden" if ("/" in raw_id or ".." in raw_id)
+                                else "404 Not Found",
+                                "text/plain", b"invalid avatar id",
+                                head_only=head_only, keep_alive=keep_alive)
+        if not avatars_dir or not os.path.isdir(avatars_dir):
+            return http_respond(conn, "404 Not Found", "text/plain",
+                                b"no such avatar", head_only=head_only,
+                                keep_alive=keep_alive)
+        kind, _target = _resolve_safe_path(avatars_dir, "%s/meta.json" % raw_id)
+        if kind == "forbidden":
+            return http_respond(conn, "403 Forbidden", "text/plain",
+                                b"forbidden", head_only=head_only,
+                                keep_alive=keep_alive)
+        meta = store.read_meta(raw_id)
+        if meta is None:
+            return http_respond(conn, "404 Not Found", "text/plain",
+                                b"no such avatar", head_only=head_only,
+                                keep_alive=keep_alive)
+        body = json.dumps(meta).encode("utf-8")
+        return http_respond(conn, "200 OK", "application/json", body,
+                            head_only=head_only, keep_alive=keep_alive)
+
+    if "/" in rest:
+        return http_respond(conn, "404 Not Found", "text/plain",
+                            b"no such avatar", head_only=head_only,
+                            keep_alive=keep_alive)
+
+    if rest.endswith(".ply"):
+        raw_id = rest[:-len(".ply")]
+        aid = avatar_3dgs.safe_avatar_id(raw_id)
+        if aid is None:
+            return http_respond(conn, "404 Not Found", "text/plain",
+                                b"no such avatar", head_only=head_only,
+                                keep_alive=keep_alive)
+        if not avatars_dir or not os.path.isdir(avatars_dir):
+            return http_respond(conn, "404 Not Found", "text/plain",
+                                b"no such avatar", head_only=head_only,
+                                keep_alive=keep_alive)
+        kind, target = _resolve_safe_path(
+            avatars_dir, "%s/avatar_high.ply" % aid)
+        if kind == "forbidden":
+            return http_respond(conn, "403 Forbidden", "text/plain",
+                                b"forbidden", head_only=head_only,
+                                keep_alive=keep_alive)
+        if kind == "missing":
+            return http_respond(conn, "404 Not Found", "text/plain",
+                                b"no such avatar ply", head_only=head_only,
+                                keep_alive=keep_alive)
+        return http_send_file(
+            conn, target, ctype="application/octet-stream",
+            head_only=head_only, range_header=range_header,
+            allow_range=True, keep_alive=keep_alive,
+            emit_etag=True, if_none_match=if_none_match,
+            extra_headers=[("Content-Disposition",
+                            'attachment; filename="%s.ply"' % aid)],
+        )
+
+    raw_id = rest[:-len(".cpg1")] if rest.endswith(".cpg1") else rest
+    aid = avatar_3dgs.safe_avatar_id(raw_id)
+    if aid is None:
+        return http_respond(conn, "404 Not Found", "text/plain",
+                            b"no such avatar", head_only=head_only,
+                            keep_alive=keep_alive)
+    qs = urllib.parse.parse_qs(raw_query, keep_blank_values=False)
+    tier = (qs.get("tier", ["high"])[0] or "high").strip().lower()
+    if tier not in avatar_3dgs.VALID_TIERS:
+        return http_respond(conn, "400 Bad Request", "text/plain",
+                            b"invalid tier (expected high or standalone)",
+                            head_only=head_only, keep_alive=keep_alive)
+    if not avatars_dir or not os.path.isdir(avatars_dir):
+        return http_respond(conn, "404 Not Found", "text/plain",
+                            b"no such avatar", head_only=head_only,
+                            keep_alive=keep_alive)
+    kind, target = _resolve_safe_path(
+        avatars_dir, "%s/avatar_%s.cpg1" % (aid, tier))
+    if kind == "forbidden":
+        return http_respond(conn, "403 Forbidden", "text/plain",
+                            b"forbidden", head_only=head_only,
+                            keep_alive=keep_alive)
+    if kind == "missing":
+        return http_respond(conn, "404 Not Found", "text/plain",
+                            b"no such avatar", head_only=head_only,
+                            keep_alive=keep_alive)
+    return http_send_file(
+        conn, target, ctype="application/octet-stream",
+        head_only=head_only, range_header=range_header,
+        allow_range=True, keep_alive=keep_alive,
+        emit_etag=True, if_none_match=if_none_match,
+    )
+
+
 def serve_http_request(conn, request_line, headers=None,
                        recordings_dir="recordings", web_dir=None,
-                       demo_dir=None, health_fn=None, keep_alive=False):
+                       demo_dir=None, health_fn=None, keep_alive=False,
+                       avatars_dir="avatars"):
     """Handle one plain HTTP/1.1 request on the relay's browser port.
     Returns True if the response succeeded and the connection may stay open."""
     parts = request_line.split()
     method = parts[0].upper() if parts else ""
     raw_target = parts[1] if len(parts) > 1 else ""
-    raw_path = raw_target.split("?", 1)[0].split("#", 1)[0]
+    no_frag = raw_target.split("#", 1)[0]
+    raw_path, _sep, raw_query = no_frag.partition("?")
 
     if method == "OPTIONS":
         return http_respond(conn, "204 No Content", None, b"",
@@ -763,6 +879,11 @@ def serve_http_request(conn, request_line, headers=None,
         return http_respond(conn, "404 Not Found", "text/plain",
                             b"no such recording", head_only=head_only,
                             keep_alive=keep_alive)
+
+    if path == "/avatars" or path.startswith("/avatars/"):
+        return _serve_avatars(
+            conn, path, raw_query, avatars_dir, head_only,
+            range_header, if_none_match, keep_alive)
 
     if path == "/data" or path.startswith("/data/"):
         if demo_dir and os.path.isdir(demo_dir):

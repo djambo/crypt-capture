@@ -3,7 +3,7 @@
 // CprPlayer (simultaneous CPR1 overlay replay), K4aDataset (offline demo),
 // and the modular UI shell (hud, drawer, feeds, transport).
 
-import { CryptEngine, DEFAULT_STATE } from './engine/engine.js';
+import { CryptEngine, DEFAULT_STATE, resolveAvatarTier } from './engine/engine.js';
 import { getSensorStyle } from './engine/palette.js';
 import { SUBJECT_PARTICLE_DEFAULTS, ENV_PARTICLE_DEFAULTS } from './engine/particles.js';
 import {
@@ -15,6 +15,7 @@ import {
   MODE_BINNED,
 } from './protocol/k4a_data.js';
 import { parseFrame } from './protocol/cpv.js';
+import { parseCpg1 } from './protocol/cpg.js';
 import { CprPlayer } from './protocol/cpr.js';
 import { getDecodeWorker } from './protocol/decode_worker.js';
 import { RelayClient, defaultWsUrl, wsUrlToHttpBase } from './protocol/relay_client.js';
@@ -310,6 +311,28 @@ function scheduleTakeScrub(tSec) {
 let lastTransportTickMs = 0;
 const recordingParticleIds = new Set();
 
+// 3DGS rigged avatar state (Demo lazy-load + Live relay APIs + frame-locked pose ring)
+const DEMO_AVATAR_ID = 'demo-mannequin';
+const LIVE_SKEL_RING_MAX = 128;
+const LIVE_SKEL_DIRECT_SILENCE_MS = 1500;
+let liveAvatars = [];
+let latchedLiveAvatarId = '';
+let selectedLiveAvatarId = '';
+let avatarLoadSeq = 0;
+let avatarAbortCtrl = null;
+let avatarLoadedKey = '';
+let avatarLoadingKey = '';
+let avatarLoading = false;
+let avatarErrorText = '';
+let avatarFitState = { fitting: false, note: '', tone: '' };
+let lastSentClientTier = '';
+let demoWalkSkelLoaded = false;
+let demoWalkSkelPromise = null;
+let demoAvatarUnavailable = false;
+const liveFusedSkelRing = [];
+let lastLiveRawFrameMs = 0;
+let hasAppliedLiveAvatarPose = false;
+
 // --- Loading overlay -------------------------------------------------------
 function setLoadingProgress(label, frac) {
   if (label) loadingText.textContent = label;
@@ -529,6 +552,30 @@ const drawer = createDrawer({
   onFlashlightOptions: (opts) => {
     if (engine) engine.setFlashlightOptions(opts);
   },
+  onPcDepthEnhance: (enabled) => {
+    if (relay.getState() === 'connected') {
+      relay.setEnhance({ enabled: Boolean(enabled), hole_fill_px: 2, smooth_sigma: 25.0 });
+    }
+    drawer.setPcDepthEnhance(Boolean(enabled));
+  },
+  onSelectAvatar: (avatarId) => handleSelectAvatar(avatarId),
+  onFitAvatar: (takeId) => handleFitAvatar(takeId),
+  onExportAvatarPly: (avatarId) => handleExportAvatarPly(avatarId),
+  onAddEcho: () => {
+    void triggerAddEcho();
+  },
+  onClearEchoes: () => {
+    if (engine) engine.clearEchoes();
+    drawer.setEchoStatus(0);
+  },
+  onForkClones: () => {
+    triggerForkParallelPaths();
+  },
+  onClearClones: () => {
+    if (relay.getState() === 'connected') relay.clearBranches();
+    if (engine) engine.clearParallelPaths();
+    drawer.setParallelPathsStatus(0);
+  },
 });
 
 // --- CPR1 player -----------------------------------------------------------
@@ -591,9 +638,12 @@ const relay = new RelayClient(
     onSkeleton: handleSkeleton,
     onRecordStatus: handleRecordStatus,
     onRecordings: handleRecordings,
+    onAvatars: handleAvatars,
+    onAvatarStatus: handleAvatarStatus,
     onNodeStatus: handleNodeStatus,
     onRelayState: handleRelayStateMsg,
     onXrPose: handleXrPose,
+    onMotionBranch: handleMotionBranch,
     onCmdError: handleCmdError,
     onWatchdogTimeout: handleWatchdogTimeout,
     onStats: handleRelayStats,
@@ -1066,6 +1116,17 @@ function setState(partial, { fromUser = false, skipTextureSync = false } = {}) {
   syncHudMeta();
   syncTransport();
 
+  const avatarInputsChanged =
+    prev.avatarMode !== state.avatarMode ||
+    prev.avatarTier !== state.avatarTier ||
+    prev.avatarId !== state.avatarId;
+  if (avatarInputsChanged) {
+    if (state.source === 'live' && 'avatarId' in nextPartial) {
+      selectedLiveAvatarId = state.avatarId || '';
+    }
+    void ensureActiveAvatarLoaded();
+  }
+
   if (state.source === 'demo') {
     if (prev.depthMode !== state.depthMode) {
       updateDemoLutReproj();
@@ -1262,7 +1323,8 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
       drawer.setXrOffset(engine.getXrOffset());
     }
 
-    const patch = { source: 'demo' };
+    const patch = { source: 'demo', avatarId: DEMO_AVATAR_ID };
+    avatarErrorText = '';
     if (!userPickedColorMode) patch.colorMode = 'sensor';
     if (!userPickedDepthRamp) {
       patch.depthMinM = DEMO_DEPTH_MIN_M;
@@ -1288,6 +1350,7 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
     syncRelayUi();
     syncRecordUi();
     syncTakesUi();
+    void ensureActiveAvatarLoaded();
     syncIntrinsics();
     syncCameraPresets();
     syncHudMeta();
@@ -1312,7 +1375,8 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
     drawer.setXrOffset(engine.getXrOffset());
   }
 
-  const patch = { source: 'live' };
+  const patch = { source: 'live', avatarId: selectedLiveAvatarId };
+  avatarErrorText = '';
   if (!userPickedColorMode) patch.colorMode = 'rgb';
   if (!userPickedDepthRamp) {
     patch.depthMinM = LIVE_DEPTH_MIN_M;
@@ -1335,6 +1399,7 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
   syncRelayUi();
   syncRecordUi();
   syncTakesUi();
+  void ensureActiveAvatarLoaded();
   syncIntrinsics();
   syncCameraPresets();
   syncHudMeta();
@@ -1346,6 +1411,9 @@ async function setSource(nextSource, { connect = true, fallbackToLive = false, s
     relay.connect(wsUrl);
   } else if (relay.getState() === 'connected') {
     syncTexture({ force: true });
+    lastSentClientTier = '';
+    syncClientTier({ force: true });
+    void refreshAvatars();
   }
   return true;
 }
@@ -1964,6 +2032,9 @@ function handleRelayStateChange(next, info = {}) {
       recordStatus = { state: 'idle' };
     }
     syncTexture({ force: true });
+    lastSentClientTier = '';
+    syncClientTier({ force: true });
+    void refreshAvatars();
     clearIrSyncTimer();
     irSyncTimer = window.setTimeout(() => {
       irSyncTimer = null;
@@ -1980,6 +2051,13 @@ function handleRelayStateChange(next, info = {}) {
       }
       if (next === 'disconnected') {
         relayStats = null;
+        lastSentClientTier = '';
+        liveFusedSkelRing.length = 0;
+        lastLiveRawFrameMs = 0;
+        hasAppliedLiveAvatarPose = false;
+        if (avatarFitState.fitting) {
+          avatarFitState = { fitting: false, note: 'Disconnected while fitting avatar.', tone: 'warn' };
+        }
       }
     }
   }
@@ -1990,10 +2068,12 @@ function handleRelayStateChange(next, info = {}) {
   syncBackgroundUi();
   syncRecordUi();
   syncTakesUi();
+  syncAvatarUi();
   syncTransport();
 }
 
 function handleRawFrame(sid, arrayBuffer, header) {
+  lastLiveRawFrameMs = performance.now();
   if (envCapture) {
     collectEnvFrame(sid, arrayBuffer, header);
   }
@@ -2242,7 +2322,23 @@ function handleSkeleton(msg) {
   if (!engine || !msg) return;
   const key = msg.sensor === 'fused' ? 'fused' : Number(msg.sensor);
   if (key !== 'fused' && !Number.isFinite(key)) return;
-  engine.updateLiveSkeleton(key, msg.joints || {}, performance.now());
+  const now = performance.now();
+  const joints = msg.joints && typeof msg.joints === 'object' ? msg.joints : {};
+  engine.updateLiveSkeleton(key, joints, now);
+  if (key === 'fused' && Object.keys(joints).length > 0) {
+    liveFusedSkelRing.push({ t: now, joints });
+    if (liveFusedSkelRing.length > LIVE_SKEL_RING_MAX) {
+      liveFusedSkelRing.shift();
+    }
+    if (
+      state.source === 'live' &&
+      !(state.timeFreeze && hasAppliedLiveAvatarPose) &&
+      (!hasAppliedLiveAvatarPose || now - lastLiveRawFrameMs > LIVE_SKEL_DIRECT_SILENCE_MS)
+    ) {
+      engine.setAvatarPose(joints);
+      hasAppliedLiveAvatarPose = true;
+    }
+  }
 }
 
 function handleRecordStatus(msg) {
@@ -2346,6 +2442,25 @@ function handleRelayStateMsg(msg) {
   if (Number.isFinite(settings.bg_margin_mm)) liveSettings.bgMargin = settings.bg_margin_mm;
   if (Number.isFinite(settings.denoise)) liveSettings.denoise = settings.denoise;
   if (Number.isFinite(settings.erode_px)) liveSettings.erode = settings.erode_px;
+  if (settings.enhance && typeof settings.enhance === 'object') {
+    drawer.setPcDepthEnhance(Boolean(settings.enhance.enabled));
+  }
+  if ('avatar_id' in settings) {
+    latchedLiveAvatarId = typeof settings.avatar_id === 'string' ? settings.avatar_id : '';
+    if (
+      latchedLiveAvatarId &&
+      (isInitial || !selectedLiveAvatarId) &&
+      liveAvatars.some((a) => String(a.id) === latchedLiveAvatarId) &&
+      selectedLiveAvatarId !== latchedLiveAvatarId
+    ) {
+      selectedLiveAvatarId = latchedLiveAvatarId;
+      if (state.source === 'live') {
+        state = { ...state, avatarId: selectedLiveAvatarId };
+        if (engine) engine.setState({ avatarId: selectedLiveAvatarId });
+        void ensureActiveAvatarLoaded();
+      }
+    }
+  }
 
   if (settings.camera && typeof settings.camera === 'object') {
     const prevCam = liveSettings.camera;
@@ -2404,6 +2519,95 @@ function handleRelayStateMsg(msg) {
   syncTransport();
 }
 
+let branchFallbackTimer = null;
+
+function handleMotionBranch(msg) {
+  if (!msg || typeof msg !== 'object' || !engine) return;
+  if (branchFallbackTimer !== null) {
+    window.clearTimeout(branchFallbackTimer);
+    branchFallbackTimer = null;
+  }
+  if (msg.action === 'clear') {
+    engine.clearParallelPaths();
+    drawer.setParallelPathsStatus(0);
+    return;
+  }
+  const branches = Array.isArray(msg.branches) ? msg.branches : [];
+  const n = engine.forkParallelPaths({
+    branches: branches.length > 0 ? branches : null,
+    cloneCount: state.parallelCloneCount,
+    blendStyle: state.parallelCloneStyle,
+  });
+  drawer.setParallelPathsStatus(n);
+}
+
+function triggerForkParallelPaths() {
+  if (!engine) return;
+  if (branchFallbackTimer !== null) {
+    window.clearTimeout(branchFallbackTimer);
+    branchFallbackTimer = null;
+  }
+  if (state.source === 'live' && relay.getState() === 'connected') {
+    const sent = relay.spawnBranch({
+      count: state.parallelCloneCount ?? 2,
+      style: 'diverge',
+      horizon_s: 4.0,
+    });
+    if (sent) {
+      branchFallbackTimer = window.setTimeout(() => {
+        branchFallbackTimer = null;
+        if (!engine) return;
+        const n = engine.forkParallelPaths({
+          cloneCount: state.parallelCloneCount,
+          blendStyle: state.parallelCloneStyle,
+        });
+        drawer.setParallelPathsStatus(n);
+      }, 350);
+      return;
+    }
+  }
+  const n = engine.forkParallelPaths({
+    cloneCount: state.parallelCloneCount,
+    blendStyle: state.parallelCloneStyle,
+  });
+  drawer.setParallelPathsStatus(n);
+  if (n > 0) {
+    hud.showToast(`Forked ${n} parallel path${n === 1 ? '' : 's'}`, 1400);
+  }
+}
+
+async function triggerAddEcho() {
+  if (!engine) return;
+  if (state.source === 'live' && Array.isArray(recordings) && recordings.length > 0) {
+    // Prefer layering a saved CPV1/XYZ take as a true multi-self echo if available.
+    const xyzTake = recordings.find((r) => {
+      const fmts = Array.isArray(r.wire_formats) ? r.wire_formats : [];
+      return fmts.includes('CPV1') || fmts.includes('CPV2');
+    });
+    if (xyzTake && relay.getState() === 'connected') {
+      try {
+        const buf = await relay.fetchRecording(xyzTake.id);
+        const echoPlayer = new CprPlayer({ loop: true, speed: state.echoSpeed ?? 1.0 });
+        if (echoPlayer.load(buf)) {
+          const added = engine.addEcho({ player: echoPlayer, name: xyzTake.name || xyzTake.id });
+          if (added) {
+            drawer.setEchoStatus(engine.getEchoCount());
+            return;
+          }
+        }
+      } catch {
+        // Fall through to live-captured volumetric echo below.
+      }
+    }
+  }
+  const added = engine.addEcho();
+  const count = engine.getEchoCount();
+  drawer.setEchoStatus(count, added ? '' : 'No active cloud to echo yet.');
+  if (added) {
+    hud.showToast(`Echo ${count} added`, 1400);
+  }
+}
+
 function handleXrPose(msg) {
   if (!engine || !msg) return;
   engine.updateRemoteXrPose(msg.sid ?? -1, msg, performance.now());
@@ -2426,6 +2630,19 @@ function handleCmdError(msg) {
     recordNote = text;
     recordNoteTone = 'error';
     syncRecordUi();
+  } else if (
+    cmd === 'fit_avatar' ||
+    cmd === 'list_avatars' ||
+    cmd === 'select_avatar' ||
+    cmd === 'delete_avatar' ||
+    cmd === 'set_client_tier'
+  ) {
+    if (cmd === 'fit_avatar') {
+      avatarFitState = { fitting: false, note: text, tone: 'error' };
+      syncAvatarUi();
+    } else if (cmd !== 'set_client_tier') {
+      hud.showToast(text, 4000);
+    }
   } else if (cmd.startsWith('calibrate_') || cmd === 'clear_rig_calib' || cmd === 'reload_rig_calib') {
     calibCollecting = false;
     drawer.setCalibDisplay({ text, tone: 'error' });
@@ -2441,6 +2658,11 @@ function handleWatchdogTimeout(key, cmdObj) {
     recordNote = text;
     recordNoteTone = 'warn';
     syncRecordUi();
+  } else if (key === 'avatar_status' || key === 'avatars') {
+    if (key === 'avatar_status') {
+      avatarFitState = { fitting: false, note: text, tone: 'warn' };
+      syncAvatarUi();
+    }
   } else if (cmd === 'calibrate_floor') {
     drawer.setFloorStatus(text, 'warn');
   } else {
@@ -2995,7 +3217,385 @@ function handleSensorsChange(sensors) {
   }
 }
 
-function commitLiveFrameBundle(frames) {
+// --- 3DGS Avatar orchestration --------------------------------------------
+function getResolvedAvatarTier() {
+  return resolveAvatarTier(state.avatarTier || 'auto', {
+    isXr: xrPresenting,
+    viewportW: typeof window !== 'undefined' ? window.innerWidth : 1280,
+  });
+}
+
+function syncClientTier({ force = false } = {}) {
+  if (state.source !== 'live' || relay.getState() !== 'connected') return;
+  const tier = getResolvedAvatarTier();
+  if (!force && tier === lastSentClientTier) return;
+  if (relay.setClientTier(tier)) {
+    lastSentClientTier = tier;
+  }
+}
+
+function abortAvatarFetch() {
+  avatarLoadSeq++;
+  if (avatarAbortCtrl) {
+    try {
+      avatarAbortCtrl.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+    avatarAbortCtrl = null;
+  }
+  avatarLoading = false;
+  avatarLoadingKey = '';
+}
+
+function clearLoadedAvatar() {
+  avatarLoadedKey = '';
+  if (engine) engine.clearAvatar();
+}
+
+function formatAvatarStatus(isLive, tier) {
+  const tierLabel = tier === 'standalone' ? 'Standalone' : 'High';
+  if (avatarLoading) {
+    return { text: `Loading ${tierLabel.toLowerCase()} avatar...`, tone: '' };
+  }
+  if (avatarErrorText) {
+    return { text: avatarErrorText, tone: 'warn' };
+  }
+  const info = engine ? engine.getAvatarInfo() : null;
+  if (
+    info &&
+    info.loaded &&
+    info.source === state.source &&
+    info.tier === tier &&
+    (!isLive || info.id === selectedLiveAvatarId)
+  ) {
+    const loadedTier = info.tier === 'standalone' ? 'Standalone' : 'High';
+    const parts = [`${formatPointsShort(info.count)} splats`, loadedTier];
+    if (info.backend) parts.push(info.backend);
+    return { text: parts.join(' \u00b7 '), tone: '' };
+  }
+  if (isLive) {
+    const meta = liveAvatars.find((a) => String(a.id) === selectedLiveAvatarId);
+    if (meta) {
+      const tierMeta = meta.tiers && meta.tiers[tier];
+      const count = Number.isFinite(tierMeta?.num_gaussians)
+        ? tierMeta.num_gaussians
+        : (Number.isFinite(meta.num_gaussians) ? meta.num_gaussians : 0);
+      const parts = [];
+      if (count > 0) parts.push(`${formatPointsShort(count)} splats`);
+      parts.push(tierLabel);
+      if (meta.backend) parts.push(meta.backend);
+      return { text: parts.join(' \u00b7 '), tone: '' };
+    }
+    if (connState !== 'connected') {
+      return { text: 'Connect to relay to load or fit avatars.', tone: '' };
+    }
+    return { text: 'No avatar fitted yet. Fit one from a saved take below.', tone: '' };
+  }
+  if (demoAvatarUnavailable) {
+    return { text: 'Demo avatar file is not available on this server.', tone: 'warn' };
+  }
+  return { text: `Ready (${tierLabel}). Pick Hybrid Fill or Avatar Only to load.`, tone: '' };
+}
+
+function syncAvatarUi() {
+  const isLive = state.source === 'live';
+  const tier = getResolvedAvatarTier();
+  const info = engine ? engine.getAvatarInfo() : null;
+  const loadedMatches = Boolean(
+    info &&
+    info.loaded &&
+    info.source === state.source &&
+    info.tier === tier &&
+    (!isLive || info.id === selectedLiveAvatarId)
+  );
+  const items = isLive
+    ? liveAvatars
+    : (demoAvatarUnavailable ? [] : [{ id: DEMO_AVATAR_ID, name: 'Demo Mannequin' }]);
+  const selectedId = isLive ? selectedLiveAvatarId : (demoAvatarUnavailable ? '' : DEMO_AVATAR_ID);
+  const selectedMeta = isLive ? liveAvatars.find((a) => String(a.id) === selectedId) : null;
+  const canExportPly = Boolean(isLive && selectedMeta && selectedMeta.has_ply !== false);
+  const status = formatAvatarStatus(isLive, tier);
+
+  drawer.setAvatarUi({
+    items,
+    selectedId,
+    statusText: status.text,
+    statusTone: status.tone,
+    resolvedTier: tier,
+    loadedCount: loadedMatches ? info.count : 0,
+    loading: avatarLoading,
+    canExportPly,
+    canFit: isLive && connState === 'connected',
+    fitting: avatarFitState.fitting,
+    fitNote: avatarFitState.note,
+    fitTone: avatarFitState.tone,
+  });
+}
+
+async function ensureDemoWalkSkeletons() {
+  if (demoWalkSkelLoaded) return;
+  if (demoWalkSkelPromise) return demoWalkSkelPromise;
+  demoWalkSkelPromise = (async () => {
+    try {
+      const res = await window.fetch('data/walk_skeletons.json');
+      if (!res.ok) return;
+      const doc = await res.json();
+      if (doc && (Array.isArray(doc) || Array.isArray(doc.frames))) {
+        demoWalkSkelLoaded = true;
+        if (engine) engine.setDemoAvatarSkeletons(doc);
+      }
+    } catch {
+      // Gracefully hold rest pose if walk_skeletons.json is absent.
+    } finally {
+      demoWalkSkelPromise = null;
+    }
+  })();
+  return demoWalkSkelPromise;
+}
+
+async function ensureActiveAvatarLoaded({ force = false } = {}) {
+  const isLive = state.source === 'live';
+  const mode = state.avatarMode || 'off';
+  const tier = getResolvedAvatarTier();
+  const sourcePrefix = isLive ? 'live:' : 'demo:';
+
+  syncClientTier();
+
+  if (avatarLoadedKey && !avatarLoadedKey.startsWith(sourcePrefix)) {
+    clearLoadedAvatar();
+    avatarErrorText = '';
+  }
+
+  if (mode === 'off') {
+    if (avatarLoading) abortAvatarFetch();
+    syncAvatarUi();
+    return;
+  }
+  if (!engine) {
+    syncAvatarUi();
+    return;
+  }
+
+  const targetId = isLive ? (selectedLiveAvatarId || state.avatarId || '') : DEMO_AVATAR_ID;
+  if (!targetId) {
+    if (avatarLoading) abortAvatarFetch();
+    if (avatarLoadedKey) clearLoadedAvatar();
+    syncAvatarUi();
+    return;
+  }
+
+  const key = `${sourcePrefix}${targetId}:${tier}`;
+  if (!force && (avatarLoadedKey === key || (avatarLoading && avatarLoadingKey === key))) {
+    if (!isLive && !demoWalkSkelLoaded) void ensureDemoWalkSkeletons();
+    syncAvatarUi();
+    return;
+  }
+
+  abortAvatarFetch();
+  const seq = avatarLoadSeq;
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  avatarAbortCtrl = ctrl;
+  avatarLoading = true;
+  avatarLoadingKey = key;
+  avatarErrorText = '';
+  syncAvatarUi();
+
+  try {
+    let buf;
+    if (isLive) {
+      buf = await relay.fetchAvatarCpg(targetId, tier, ctrl ? { signal: ctrl.signal } : {});
+    } else {
+      const [, res] = await Promise.all([
+        ensureDemoWalkSkeletons(),
+        window.fetch(`data/demo_avatar_${tier}.cpg1`, ctrl ? { signal: ctrl.signal } : undefined),
+      ]);
+      if (!res.ok) {
+        if (res.status === 404 && seq === avatarLoadSeq) demoAvatarUnavailable = true;
+        throw new Error(`Demo avatar unavailable (HTTP ${res.status})`);
+      }
+      buf = await res.arrayBuffer();
+    }
+    if (seq !== avatarLoadSeq) return;
+    const parsed = parseCpg1(buf);
+    if (seq !== avatarLoadSeq || !engine) return;
+
+    const listMeta = isLive ? liveAvatars.find((a) => String(a.id) === targetId) : null;
+    const ok = engine.loadAvatar(parsed, {
+      id: targetId,
+      name: listMeta?.name || parsed.meta?.name || (isLive ? targetId : 'Demo Mannequin'),
+      tier,
+      backend: parsed.meta?.backend || listMeta?.backend || '',
+      source: isLive ? 'live' : 'demo',
+    });
+    if (seq !== avatarLoadSeq) return;
+    avatarLoading = false;
+    avatarLoadingKey = '';
+    avatarAbortCtrl = null;
+    if (ok) {
+      avatarLoadedKey = key;
+      if (!isLive) demoAvatarUnavailable = false;
+      avatarErrorText = '';
+    } else {
+      avatarLoadedKey = '';
+      avatarErrorText = 'Failed to upload 3DGS avatar to GPU.';
+    }
+    syncAvatarUi();
+  } catch (err) {
+    if (seq !== avatarLoadSeq || (err && err.name === 'AbortError')) return;
+    avatarLoading = false;
+    avatarLoadingKey = '';
+    avatarAbortCtrl = null;
+    avatarErrorText = err && err.message ? err.message : 'Failed to load 3DGS avatar.';
+    syncAvatarUi();
+  }
+}
+
+async function refreshAvatars() {
+  try {
+    const items = await relay.fetchAvatars();
+    handleAvatars(items);
+  } catch {
+    // WS replays `avatars` on connect; ignore transient HTTP errors.
+  }
+}
+
+function handleAvatars(msg) {
+  const raw = Array.isArray(msg) ? msg : (Array.isArray(msg?.items) ? msg.items : []);
+  liveAvatars = raw.filter((it) => it && typeof it === 'object' && it.id);
+
+  const hasId = (id) => Boolean(id) && liveAvatars.some((a) => String(a.id) === id);
+  if (!hasId(selectedLiveAvatarId)) {
+    if (hasId(latchedLiveAvatarId)) {
+      selectedLiveAvatarId = latchedLiveAvatarId;
+    } else if (liveAvatars.length > 0) {
+      selectedLiveAvatarId = String(liveAvatars[0].id);
+    } else {
+      selectedLiveAvatarId = '';
+    }
+  }
+
+  if (state.source === 'live' && state.avatarId !== selectedLiveAvatarId) {
+    state = { ...state, avatarId: selectedLiveAvatarId };
+    if (engine) engine.setState({ avatarId: selectedLiveAvatarId });
+  }
+
+  if (state.source === 'live' && state.avatarMode !== 'off') {
+    void ensureActiveAvatarLoaded();
+  } else {
+    syncAvatarUi();
+  }
+}
+
+function handleAvatarStatus(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const st = typeof msg.state === 'string' ? msg.state : '';
+  const pct = Number.isFinite(msg.progress) ? Math.round(clamp(msg.progress, 0, 1) * 100) : null;
+  const detail = typeof msg.message === 'string' ? msg.message.trim() : '';
+
+  if (st === 'fitting') {
+    const note = pct !== null
+      ? (detail ? `Fitting (${pct}%): ${detail}` : `Fitting avatar... ${pct}%`)
+      : (detail || 'Fitting avatar...');
+    avatarFitState = { fitting: true, note, tone: '' };
+    syncAvatarUi();
+    return;
+  }
+
+  if (st === 'done') {
+    const av = msg.avatar && typeof msg.avatar === 'object' && msg.avatar.id ? msg.avatar : null;
+    if (av) {
+      const newId = String(av.id);
+      const idx = liveAvatars.findIndex((a) => String(a.id) === newId);
+      if (idx >= 0) liveAvatars[idx] = av;
+      else liveAvatars = [av, ...liveAvatars];
+      selectedLiveAvatarId = newId;
+      latchedLiveAvatarId = newId;
+      if (relay.getState() === 'connected') {
+        relay.selectAvatar(newId);
+      }
+      if (state.source === 'live') {
+        state = { ...state, avatarId: newId };
+        if (engine) engine.setState({ avatarId: newId });
+      }
+    }
+    const label = av ? (av.name || av.id) : 'avatar';
+    avatarFitState = { fitting: false, note: detail || `Fitted ${label}.`, tone: 'ok' };
+    if (!drawer.isOpen()) hud.showToast(`Fitted ${label}`);
+    if (state.source === 'live' && state.avatarMode !== 'off') {
+      void ensureActiveAvatarLoaded({ force: true });
+    } else {
+      syncAvatarUi();
+    }
+    return;
+  }
+
+  if (st === 'error') {
+    avatarFitState = { fitting: false, note: detail || 'Avatar fit failed.', tone: 'error' };
+    syncAvatarUi();
+  }
+}
+
+function handleSelectAvatar(avatarId) {
+  const chosen = avatarId ? String(avatarId) : '';
+  avatarErrorText = '';
+  if (state.source === 'live') {
+    selectedLiveAvatarId = chosen;
+    if (relay.getState() === 'connected') {
+      relay.selectAvatar(chosen || null);
+    }
+  }
+  setState({ avatarId: chosen }, { fromUser: true });
+}
+
+function handleFitAvatar(takeId) {
+  if (!takeId) return;
+  if (relay.getState() !== 'connected') {
+    avatarFitState = { fitting: false, note: 'Connect to the relay to fit an avatar.', tone: 'warn' };
+    syncAvatarUi();
+    return;
+  }
+  avatarFitState = { fitting: true, note: 'Starting 3DGS avatar fit...', tone: '' };
+  syncAvatarUi();
+  const sent = relay.fitAvatar({ takeId, backend: 'auto' });
+  if (!sent) {
+    avatarFitState = { fitting: false, note: 'Failed to send fit request.', tone: 'error' };
+    syncAvatarUi();
+  }
+}
+
+function handleExportAvatarPly(avatarId) {
+  if (state.source !== 'live') return;
+  const targetId = avatarId || selectedLiveAvatarId;
+  if (!targetId) return;
+  const a = document.createElement('a');
+  a.href = relay.avatarPlyUrl(targetId);
+  a.download = `${targetId}.ply`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function syncLiveAvatarPoseForBundle(bundleArrivedMs) {
+  if (!engine || state.source !== 'live' || liveFusedSkelRing.length === 0) return;
+  if (state.timeFreeze && hasAppliedLiveAvatarPose) return;
+  let best = liveFusedSkelRing[liveFusedSkelRing.length - 1];
+  if (Number.isFinite(bundleArrivedMs) && bundleArrivedMs > 0) {
+    let bestDt = Math.abs(best.t - bundleArrivedMs);
+    for (let i = liveFusedSkelRing.length - 2; i >= 0; i--) {
+      const cur = liveFusedSkelRing[i];
+      const dt = Math.abs(cur.t - bundleArrivedMs);
+      if (dt < bestDt) {
+        bestDt = dt;
+        best = cur;
+      }
+    }
+  }
+  engine.setAvatarPose(best.joints);
+  hasAppliedLiveAvatarPose = true;
+}
+
+function commitLiveFrameBundle(frames, bundleArrivedMs = 0) {
   if (!engine || !frames || frames.length === 0) return;
   let wireChanged = false;
   for (let i = 0; i < frames.length; i++) {
@@ -3016,6 +3616,7 @@ function commitLiveFrameBundle(frames) {
       floorSnapSeenSensors.add(sid);
     }
   }
+  syncLiveAvatarPoseForBundle(bundleArrivedMs);
   if (wireChanged) {
     syncHudMeta();
     syncRelayUi();
@@ -3032,6 +3633,12 @@ function handleEngineTick(dt, nowMs) {
     } else {
       const rawEntries = relay.drainCoherentFrames({ maxWaitMs: 90, raw: true });
       if (rawEntries.length > 0) {
+        let bundleArrivedMs = 0;
+        for (let i = 0; i < rawEntries.length; i++) {
+          const t = rawEntries[i].arrivedMs;
+          if (Number.isFinite(t) && t > bundleArrivedMs) bundleArrivedMs = t;
+        }
+        if (!(bundleArrivedMs > 0)) bundleArrivedMs = nowMs;
         const hasCpv4 = rawEntries.some((e) => e.header && e.header.magic === 'CPV4');
         if (hasCpv4) {
           const seq = ++liveCpv4BundleSeq;
@@ -3054,7 +3661,7 @@ function handleEngineTick(dt, nowMs) {
               return;
             }
             liveCpv4CommittedSeq = seq;
-            commitLiveFrameBundle(decoded);
+            commitLiveFrameBundle(decoded, bundleArrivedMs);
           }).catch(() => {});
         } else {
           const frames = [];
@@ -3063,7 +3670,7 @@ function handleEngineTick(dt, nowMs) {
             const f = e.parsed || parseFrame(e.buffer, 0, undefined, { pool: relay._cpvPool });
             if (f) frames.push(f);
           }
-          commitLiveFrameBundle(frames);
+          commitLiveFrameBundle(frames, bundleArrivedMs);
         }
       }
     }
@@ -3158,6 +3765,8 @@ function bindGlobalEvents() {
       setFeedsOpen(!feeds.isOpen());
     } else if (key === 'c') {
       setDrawerOpen(!drawer.isOpen());
+    } else if (key === 'b') {
+      triggerForkParallelPaths();
     } else if (key === 'r') {
       resetCamera();
     }
@@ -3166,6 +3775,7 @@ function bindGlobalEvents() {
   window.addEventListener('resize', () => {
     drawer.handleResize();
     if (engine) engine.resize();
+    void ensureActiveAvatarLoaded();
   });
 
   window.addEventListener('beforeunload', () => {
@@ -3194,6 +3804,7 @@ async function boot() {
   syncRelayUi();
   syncRecordUi();
   syncTakesUi();
+  syncAvatarUi();
   syncXrUi();
   syncTransport();
   bindGlobalEvents();
@@ -3221,6 +3832,7 @@ async function boot() {
       onXrSessionChange: (presenting) => {
         xrPresenting = Boolean(presenting);
         syncXrUi();
+        void ensureActiveAvatarLoaded();
       },
       onXrStatus: (status) => {
         if (typeof status === 'string') {

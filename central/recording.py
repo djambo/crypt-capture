@@ -14,9 +14,11 @@ the disk can't keep up past a generous buffer cap, frames are DROPPED AND
 COUNTED (reported in the meta + status) rather than stalling the live path.
 """
 
+import bisect
 import copy
 import io
 import json
+import math
 import os
 import re
 import struct
@@ -72,6 +74,65 @@ def take_path(directory, rec_id):
     if not rid.endswith(".cpr"):
         rid += ".cpr"
     return os.path.join(directory, rid)
+
+
+def skeleton_path(directory, rec_id):
+    """Path of a take's companion `.skel.json` track for a validated id, or None."""
+    rid = _safe_id(rec_id)
+    if rid is None:
+        return None
+    if rid.endswith(".skel.json"):
+        rid = rid[:-len(".skel.json")]
+    elif rid.endswith(".cpr"):
+        rid = rid[:-4]
+    elif rid.endswith(".json"):
+        rid = rid[:-5]
+    if not rid or rid == ".":
+        return None
+    return os.path.join(directory, rid + ".skel.json")
+
+
+MAX_SKELETON_SAMPLES = 200000
+
+
+def _normalize_skeleton_joints(joints):
+    """Normalize COCO-17 joints into compact `{str(jid): [x, y, z, conf]}`."""
+    out = {}
+    if isinstance(joints, dict):
+        items = joints.items()
+    elif isinstance(joints, (list, tuple)):
+        items = enumerate(joints)
+    else:
+        return out
+    for k, val in items:
+        if val is None:
+            continue
+        try:
+            jid = int(k)
+        except (TypeError, ValueError):
+            continue
+        if jid < 0 or jid > 16:
+            continue
+        try:
+            if (isinstance(val, (tuple, list)) and len(val) == 2
+                    and hasattr(val[0], "__len__")):
+                p = val[0]
+                if len(p) < 3:
+                    continue
+                x, y, z = float(p[0]), float(p[1]), float(p[2])
+                conf = float(val[1])
+            elif hasattr(val, "__len__") and len(val) >= 3:
+                x, y, z = float(val[0]), float(val[1]), float(val[2])
+                conf = float(val[3]) if len(val) >= 4 else 1.0
+            else:
+                continue
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)
+                and math.isfinite(z) and math.isfinite(conf)):
+            continue
+        out[str(jid)] = [round(x, 5), round(y, 5), round(z, 5), round(conf, 4)]
+    return out
 
 
 def read_meta(directory, rec_id):
@@ -237,28 +298,38 @@ class TakeRecorder:
     def recording(self):
         return self._active is not None
 
-    def start(self, name=None, calibrations=None, rig_poses=None):
+    def start(self, name=None, calibrations=None, rig_poses=None, rec_id=None):
         """Begin a new take. Returns its meta dict, or the CURRENT take's meta
         if one is already recording (idempotent -- a second Record press from
         another viewer must not clobber a running take).
 
         `calibrations` (optional {str(sid): sensor_calib_dict}) and `rig_poses`
         (optional rig_poses message dict) are snapshotted into both the sidecar
-        JSON and (in CPR2) the file's embedded calib block."""
+        JSON and (in CPR2) the file's embedded calib block. Optional `rec_id`
+        selects a deterministic validated take id (for offline generators)."""
         with self._lock:
             if self._active is not None:
                 return dict(self._active["meta"])
             os.makedirs(self.directory, exist_ok=True)
             t0 = time.time()
-            rec_id = time.strftime("take-%Y%m%d-%H%M%S", time.localtime(t0))
-            path = os.path.join(self.directory, rec_id + ".cpr")
-            n = 1
-            while os.path.exists(path):       # same-second restart
-                n += 1
-                rec_id_n = "%s-%d" % (rec_id, n)
-                path = os.path.join(self.directory, rec_id_n + ".cpr")
-            if n > 1:
-                rec_id = "%s-%d" % (rec_id, n)
+            if rec_id is not None:
+                rid = _safe_id(rec_id)
+                if rid is not None and rid.endswith(".cpr"):
+                    rid = rid[:-4]
+                if not rid or rid == ".":
+                    raise ValueError("invalid recording id: %r" % (rec_id,))
+                rec_id = rid
+                path = os.path.join(self.directory, rec_id + ".cpr")
+            else:
+                rec_id = time.strftime("take-%Y%m%d-%H%M%S", time.localtime(t0))
+                path = os.path.join(self.directory, rec_id + ".cpr")
+                n = 1
+                while os.path.exists(path):       # same-second restart
+                    n += 1
+                    rec_id_n = "%s-%d" % (rec_id, n)
+                    path = os.path.join(self.directory, rec_id_n + ".cpr")
+                if n > 1:
+                    rec_id = "%s-%d" % (rec_id, n)
             is_cpr2 = self.fmt == "CPR2"
             meta = {
                 "id": rec_id,
@@ -304,6 +375,7 @@ class TakeRecorder:
                 "sensors": set(), "wire_formats": set(),
                 "calibrations": calib_snap, "rig_poses": rig_snap,
                 "max_count": 0, "last_t": 0.0,
+                "skeletons": [],
             }
             self._thread = threading.Thread(target=self._writer,
                                             args=(self._active,), daemon=True)
@@ -325,12 +397,14 @@ class TakeRecorder:
                 return
             state["calibrations"][str(sid)] = snap
 
-    def add_frame(self, payload, timestamp_ns=None):
+    def add_frame(self, payload, timestamp_ns=None, t_sec=None):
         """Tee one outgoing CPV message into the active take. Non-blocking:
         stores a reference + timestamp; the writer thread does the disk I/O.
         No-op when not recording (guard is one attribute read).
 
-        When hardware `timestamp_ns` (nanoseconds, >= 1 ms) is provided and
+        When explicit `t_sec` (take-relative seconds) is given, it is used
+        directly (useful for offline synthetic take generators). Otherwise,
+        when hardware `timestamp_ns` (nanoseconds, >= 1 ms) is provided and
         stays within 2.0 s of wall-clock arrival, it is normalized to recording
         start so takes record smooth capture cadence instead of arrival jitter.
         Unsynced or missing timestamps fall back cleanly to wall-clock time."""
@@ -342,7 +416,11 @@ class TakeRecorder:
             if state["stopping"]:
                 return
             t = wall_t
-            if timestamp_ns is not None and timestamp_ns >= 1_000_000:
+            if t_sec is not None:
+                tf = float(t_sec)
+                if math.isfinite(tf):
+                    t = max(0.0, tf)
+            elif timestamp_ns is not None and timestamp_ns >= 1_000_000:
                 ts_ns = int(timestamp_ns)
                 if state["ts_origin_ns"] is None:
                     state["ts_origin_ns"] = ts_ns
@@ -358,6 +436,36 @@ class TakeRecorder:
             state["queue"].append((t, payload))
             state["queued_bytes"] += len(payload)
             self._cv.notify()
+
+    def record_skeleton(self, t_sec, joints):
+        """Append one fused COCO-17 3D skeleton sample to the active take's
+        companion `<take_id>.skel.json` track (leaving CPR1/CPR2 binary bytes
+        100% unchanged). Non-blocking; no-op when not recording.
+
+        `t_sec` may be take-relative seconds, a wall-clock Unix epoch timestamp
+        (> 1e8, normalized against recording start `t0`), or None (uses now)."""
+        state = self._active
+        if state is None:
+            return
+        norm = _normalize_skeleton_joints(joints)
+        if not norm:
+            return
+        if t_sec is None:
+            t = max(0.0, time.time() - state["t0"])
+        else:
+            try:
+                tf = float(t_sec)
+            except (TypeError, ValueError):
+                return
+            if not math.isfinite(tf):
+                return
+            t = max(0.0, tf - state["t0"]) if tf > 1e8 else max(0.0, tf)
+        with self._cv:
+            if self._active is not state or state["stopping"]:
+                return
+            skels = state["skeletons"]
+            if len(skels) < MAX_SKELETON_SAMPLES:
+                skels.append({"t": round(t, 5), "joints": norm})
 
     def status(self):
         """Live stats for the record_status broadcast (None when idle)."""
@@ -405,6 +513,32 @@ class TakeRecorder:
             meta["calib_offset"] = _CPR2_HEADER.size
             meta["calib_len"] = state["calib_len"]
             meta["seek_index"] = list(state["seek_index"])
+        skels = list(state.get("skeletons") or ())
+        if skels:
+            skels.sort(key=lambda s: s["t"])
+            skel_path = os.path.join(self.directory, meta["id"] + ".skel.json")
+            skel_tmp = "%s.tmp.%d.%d" % (skel_path, os.getpid(),
+                                         threading.get_ident())
+            skel_obj = {
+                "format": "CPSK1",
+                "version": 1,
+                "take_id": meta["id"],
+                "joint_format": "coco17",
+                "frames": skels,
+            }
+            try:
+                with open(skel_tmp, "w", encoding="utf-8") as sf:
+                    json.dump(skel_obj, sf, separators=(",", ":"))
+                    sf.flush()
+                os.replace(skel_tmp, skel_path)
+            except BaseException:
+                try:
+                    os.remove(skel_tmp)
+                except OSError:
+                    pass
+                raise
+            meta["has_skeleton"] = True
+            meta["skeleton_frames"] = len(skels)
         sidecar = os.path.join(self.directory, meta["id"] + ".json")
         tmp_path = "%s.tmp.%d.%d" % (sidecar, os.getpid(),
                                      threading.get_ident())
@@ -901,6 +1035,359 @@ def convert_cpr1_to_cpr2(src_path, dst_path, meta=None, reencode_cpv4=False,
     return out_meta
 
 
+def read_skeleton_track(path):
+    """Load a take's companion `.skel.json` track (accepts `.cpr`, `.json`, or
+    `.skel.json` path). Returns a timestamp-sorted list of
+    `{"t": float, "joints": {str(jid): [x, y, z, conf]}}` (empty if absent)."""
+    if path.endswith(".skel.json"):
+        skel_path = path
+    elif path.endswith(".cpr"):
+        skel_path = path[:-4] + ".skel.json"
+    elif path.endswith(".json"):
+        skel_path = path[:-5] + ".skel.json"
+    else:
+        skel_path = path + ".skel.json"
+    if not os.path.isfile(skel_path):
+        return []
+    try:
+        with open(skel_path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except (OSError, ValueError):
+        return []
+    raw_frames = obj.get("frames") if isinstance(obj, dict) else obj
+    if not isinstance(raw_frames, list):
+        return []
+    out = []
+    for entry in raw_frames:
+        if not isinstance(entry, dict) or "t" not in entry:
+            continue
+        try:
+            t = float(entry["t"])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(t):
+            continue
+        joints = _normalize_skeleton_joints(entry.get("joints"))
+        if joints:
+            out.append({"t": t, "joints": joints})
+    out.sort(key=lambda s: s["t"])
+    return out
+
+
+def read_take_context(cpr_path):
+    """Load a take's sidecar metadata, per-sensor calibrations, rig_poses, and
+    companion skeleton track. For CPR2 takes, falls back to the embedded
+    calibration JSON block when the sidecar is absent or lacks calibrations."""
+    stem = cpr_path[:-4] if cpr_path.endswith(".cpr") else cpr_path
+    sidecar = stem + ".json"
+    meta = {}
+    if os.path.isfile(sidecar):
+        try:
+            with open(sidecar, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, ValueError):
+            meta = {}
+
+    calibs = copy.deepcopy(meta.get("calibrations") or {})
+    rig_poses = copy.deepcopy(meta.get("rig_poses"))
+
+    if (not calibs or rig_poses is None) and os.path.isfile(cpr_path):
+        try:
+            with open(cpr_path, "rb") as f:
+                magic = f.read(4)
+            if magic == CPR2_MAGIC:
+                info = read_cpr2_info(cpr_path)
+                emb = info.get("calib") or {}
+                if not calibs and isinstance(emb.get("calibrations"), dict):
+                    calibs = copy.deepcopy(emb["calibrations"])
+                if rig_poses is None and emb.get("rig_poses") is not None:
+                    rig_poses = copy.deepcopy(emb["rig_poses"])
+        except (OSError, ValueError):
+            pass
+
+    # Ensure each sensor_calib has its `rig` entry filled from `rig_poses` if
+    # missing (keeps downstream unprojection consistent).
+    rig_sensors = (rig_poses.get("sensors")
+                   if isinstance(rig_poses, dict) else None)
+    if isinstance(rig_sensors, dict):
+        for sid_s, rinfo in rig_sensors.items():
+            if not isinstance(rinfo, dict) or "R" not in rinfo or "t" not in rinfo:
+                continue
+            cdict = calibs.get(str(sid_s))
+            if isinstance(cdict, dict) and cdict.get("rig") is None:
+                cdict["rig"] = {"R": rinfo["R"], "t": rinfo["t"]}
+
+    return {
+        "meta": meta,
+        "calibrations": calibs,
+        "rig_poses": rig_poses,
+        "skeletons": read_skeleton_track(cpr_path),
+    }
+
+
+def decode_cpv_frame(payload, decode_color=True):
+    """Decode one `CPV1`, `CPV2`, `CPV3`, or `CPV4` binary preview payload.
+
+    Returns a dict with keys:
+      `wire, sensor_id, frame_id, count, depth_u16, rgb_u8, xyz_world,
+       grid_w, grid_h, step_u, step_v, gravity, ir_gray, grid_indices`.
+    For `CPV3`/`CPV4`, `depth_u16` is `(grid_h, grid_w)` uint16 (mm) and
+    `rgb_u8` is `(grid_h, grid_w, 3)` uint8 (or None), `xyz_world` is None.
+    For `CPV1`/`CPV2`, `xyz_world` is `(count, 3)` float32 (already in the
+    relay's emitted view/world frame), `rgb_u8` is `(count, 3)` uint8 (or
+    None), and `depth_u16` is None.
+    """
+    import numpy as np
+    from central import geometry, wire_preview
+    from protocol import rvl
+
+    if len(payload) < 20:
+        raise ValueError("truncated CPV payload (%d bytes)" % len(payload))
+    magic = bytes(payload[:4])
+
+    if magic == wire_preview.PREVIEW_MAGIC_V4:
+        if len(payload) < wire_preview._CPV4_HEADER.size:
+            raise ValueError("truncated CPV4 header")
+        (_m, ver, flags, sid, fid, count, gw, gh,
+         su, sv, _res) = wire_preview._CPV4_HEADER.unpack_from(payload, 0)
+        if ver != wire_preview.CPV4_VERSION:
+            raise ValueError("unsupported CPV4 version %d" % ver)
+        off = wire_preview._CPV4_HEADER.size
+        gravity = None
+        if flags & wire_preview.CPV4_FLAG_HAS_GRAVITY:
+            gravity = wire_preview._CPV4_GRAVITY.unpack_from(payload, off)
+            off += wire_preview._CPV4_GRAVITY.size
+        dlen, clen, cx0, cy0, cbw, cbh = wire_preview._CPV4_DESC.unpack_from(
+            payload, off)
+        off += wire_preview._CPV4_DESC.size
+        if off + dlen > len(payload):
+            raise ValueError("truncated CPV4 depth section")
+        dbytes = bytes(payload[off:off + dlen])
+        off += dlen + (_pad4(dlen) if dlen else 0)
+        cbytes = b""
+        if clen:
+            if off + clen > len(payload):
+                raise ValueError("truncated CPV4 color section")
+            cbytes = bytes(payload[off:off + clen])
+        depth = np.zeros((gh, gw), dtype=np.uint16)
+        if gw > 0 and gh > 0 and dlen > 0:
+            if flags & wire_preview.CPV4_FLAG_DEPTH_RVL:
+                rvl.decompress_into(dbytes, depth)
+            elif dlen >= gw * gh * 2:
+                depth = np.frombuffer(
+                    dbytes, dtype="<u2", count=gw * gh).reshape(gh, gw).copy()
+        rgb = None
+        if decode_color and clen > 0 and (flags & wire_preview.CPV4_FLAG_HAS_RGB):
+            if flags & wire_preview.CPV4_FLAG_COLOR_JPEG:
+                img = geometry._decode_jpeg_rgb(cbytes)
+                if img is not None:
+                    if (cbw > 0 and cbh > 0 and cx0 + cbw <= gw
+                            and cy0 + cbh <= gh and img.shape[:2] == (cbh, cbw)):
+                        rgb = np.zeros((gh, gw, 3), dtype=np.uint8)
+                        rgb[cy0:cy0 + cbh, cx0:cx0 + cbw] = img
+                    elif img.shape[:2] == (gh, gw):
+                        rgb = np.ascontiguousarray(img, dtype=np.uint8)
+            else:
+                valid = depth != 0
+                n_valid = int(np.count_nonzero(valid))
+                if clen == n_valid * 3:
+                    rgb = np.zeros((gh, gw, 3), dtype=np.uint8)
+                    rgb[valid] = np.frombuffer(
+                        cbytes, dtype=np.uint8).reshape(n_valid, 3)
+                elif clen == gw * gh * 3:
+                    rgb = np.frombuffer(
+                        cbytes, dtype=np.uint8).reshape(gh, gw, 3).copy()
+        return {
+            "wire": "CPV4",
+            "sensor_id": int(sid),
+            "frame_id": int(fid),
+            "count": int(count) if count else int(np.count_nonzero(depth)),
+            "depth_u16": depth,
+            "rgb_u8": rgb,
+            "xyz_world": None,
+            "grid_w": int(gw),
+            "grid_h": int(gh),
+            "step_u": max(1, int(su)),
+            "step_v": max(1, int(sv)),
+            "gravity": gravity,
+            "ir_gray": bool(flags & wire_preview.CPV4_FLAG_IR_GRAY),
+            "grid_indices": None,
+        }
+
+    _m, flags, sid, fid, count = wire_preview._PREVIEW_HEADER.unpack_from(
+        payload, 0)
+    off = wire_preview._PREVIEW_HEADER.size
+
+    if magic == wire_preview.PREVIEW_MAGIC_V3:
+        su, sv = struct.unpack_from("<HH", payload, off)
+        off += 4
+        dvals = np.frombuffer(payload, dtype="<u2", count=count, offset=off)
+        off += count * 2
+        rgb_pts = None
+        if flags & wire_preview.FLAG_RGB:
+            if decode_color:
+                rgb_pts = np.frombuffer(
+                    payload, dtype=np.uint8, count=count * 3,
+                    offset=off).reshape(count, 3)
+            off += count * 3
+        gravity = None
+        if flags & wire_preview.FLAG_GRAVITY:
+            gravity = struct.unpack_from("<fff", payload, off)
+            off += 12
+        if not (flags & wire_preview.FLAG_GRID):
+            raise ValueError("CPV3 frame missing FLAG_GRID")
+        gw, gh = struct.unpack_from("<HH", payload, off)
+        off += 4
+        nbytes = (gw * gh + 7) // 8
+        bm = np.unpackbits(
+            np.frombuffer(payload, dtype=np.uint8, count=nbytes, offset=off),
+            bitorder="little")[:gw * gh]
+        valid = bm.astype(bool).reshape(gh, gw)
+        depth = np.zeros((gh, gw), dtype=np.uint16)
+        depth[valid] = dvals
+        rgb = None
+        if rgb_pts is not None:
+            rgb = np.zeros((gh, gw, 3), dtype=np.uint8)
+            rgb[valid] = rgb_pts
+        return {
+            "wire": "CPV3",
+            "sensor_id": int(sid),
+            "frame_id": int(fid),
+            "count": int(count),
+            "depth_u16": depth,
+            "rgb_u8": rgb,
+            "xyz_world": None,
+            "grid_w": int(gw),
+            "grid_h": int(gh),
+            "step_u": max(1, int(su)),
+            "step_v": max(1, int(sv)),
+            "gravity": gravity,
+            "ir_gray": False,
+            "grid_indices": None,
+        }
+
+    if magic in (wire_preview.PREVIEW_MAGIC, wire_preview.PREVIEW_MAGIC_V2):
+        is_v2 = magic == wire_preview.PREVIEW_MAGIC_V2
+        if is_v2:
+            ox, oy, oz, scale = wire_preview._CPV2_QUANT.unpack_from(payload, off)
+            off += wire_preview._CPV2_QUANT.size
+            q = np.frombuffer(
+                payload, dtype="<u2", count=count * 3,
+                offset=off).reshape(count, 3)
+            off += count * 6
+            xyz = (q.astype(np.float32) * np.float32(scale)
+                   + np.array((ox, oy, oz), dtype=np.float32))
+        else:
+            xyz = np.frombuffer(
+                payload, dtype="<f4", count=count * 3,
+                offset=off).reshape(count, 3).astype(np.float32, copy=True)
+            off += count * 12
+        rgb = None
+        if flags & wire_preview.FLAG_RGB:
+            if decode_color:
+                rgb = np.frombuffer(
+                    payload, dtype=np.uint8, count=count * 3,
+                    offset=off).reshape(count, 3).copy()
+            off += count * 3
+        gravity = None
+        if flags & wire_preview.FLAG_GRAVITY:
+            gravity = struct.unpack_from("<fff", payload, off)
+            off += 12
+        gw = gh = 0
+        grid_indices = None
+        if flags & wire_preview.FLAG_GRID:
+            gw, gh = struct.unpack_from("<HH", payload, off)
+            off += 4
+            if is_v2:
+                nbytes = (gw * gh + 7) // 8
+                bm = np.unpackbits(
+                    np.frombuffer(payload, dtype=np.uint8, count=nbytes,
+                                  offset=off),
+                    bitorder="little")[:gw * gh]
+                grid_indices = np.flatnonzero(bm).astype(np.uint32)
+            else:
+                grid_indices = np.frombuffer(
+                    payload, dtype="<u4", count=count,
+                    offset=off).astype(np.uint32, copy=True)
+        return {
+            "wire": "CPV2" if is_v2 else "CPV1",
+            "sensor_id": int(sid),
+            "frame_id": int(fid),
+            "count": int(count),
+            "depth_u16": None,
+            "rgb_u8": rgb,
+            "xyz_world": xyz,
+            "grid_w": int(gw),
+            "grid_h": int(gh),
+            "step_u": 1,
+            "step_v": 1,
+            "gravity": gravity,
+            "ir_gray": False,
+            "grid_indices": grid_indices,
+        }
+
+    raise ValueError("unsupported CPV magic %r" % (magic,))
+
+
+def _nearest_skeleton(skeletons, skel_ts, t, max_dt):
+    if not skeletons:
+        return None, None, None
+    pos = bisect.bisect_left(skel_ts, t)
+    best_i = None
+    best_dt = None
+    for cand in (pos - 1, pos):
+        if 0 <= cand < len(skel_ts):
+            dt = abs(skel_ts[cand] - t)
+            if best_dt is None or dt < best_dt:
+                best_dt = dt
+                best_i = cand
+    if best_i is None:
+        return None, None, None
+    if max_dt is not None and best_dt > max_dt:
+        return None, None, None
+    entry = skeletons[best_i]
+    return entry["joints"], entry["t"], best_dt
+
+
+def iter_take_frames(cpr_path, max_skel_dt=0.25, decode_color=True,
+                     frame_indices=None):
+    """Stream decoded `CPV1/CPV2/CPV3/CPV4` frames from a `CPR1`/`CPR2` take,
+    enriched with sidecar/embedded `calibrations`, `rig_poses`, and the
+    nearest companion `.skel.json` skeleton sample within `max_skel_dt` s.
+
+    Optional `frame_indices` (iterable of 0-based indices) skips decoding
+    unselected frames for fast subsampling of long takes.
+    """
+    ctx = read_take_context(cpr_path)
+    calibs = ctx["calibrations"]
+    rig_poses = ctx["rig_poses"]
+    skeletons = ctx["skeletons"]
+    skel_ts = [s["t"] for s in skeletons]
+    want = set(frame_indices) if frame_indices is not None else None
+    max_want = max(want) if want else -1
+
+    for idx, (t, payload) in enumerate(read_take(cpr_path)):
+        if want is not None:
+            if idx > max_want:
+                break
+            if idx not in want:
+                continue
+        decoded = decode_cpv_frame(payload, decode_color=decode_color)
+        sid_s = str(decoded["sensor_id"])
+        joints, sk_t, sk_dt = _nearest_skeleton(
+            skeletons, skel_ts, t, max_skel_dt)
+        decoded["t"] = float(t)
+        decoded["calibration"] = calibs.get(sid_s)
+        decoded["calibrations"] = calibs
+        decoded["rig_poses"] = rig_poses
+        decoded["skeleton_joints"] = joints
+        decoded["skeleton_t"] = sk_t
+        decoded["skeleton_dt"] = sk_dt
+        yield decoded
+
+
 def list_recordings(directory="recordings"):
     """All finished takes (sidecar metas), newest first."""
     items = []
@@ -909,7 +1396,7 @@ def list_recordings(directory="recordings"):
     except OSError:
         return items
     for name in names:
-        if not name.endswith(".json"):
+        if not name.endswith(".json") or name.endswith(".skel.json"):
             continue
         try:
             with open(os.path.join(directory, name)) as f:
@@ -928,7 +1415,7 @@ def delete_recording(directory, rec_id):
     if rid is None:
         return False
     removed = False
-    for suffix in (".cpr", ".json"):
+    for suffix in (".cpr", ".json", ".skel.json"):
         try:
             os.remove(os.path.join(directory, rid + suffix))
             removed = True

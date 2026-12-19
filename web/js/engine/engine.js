@@ -47,6 +47,7 @@ import {
   DEFAULT_LIGHTING,
   bindDirectOutputUniforms,
   bindLightingUniforms,
+  bindWorldMorphUniforms,
 } from './shader_common.js';
 
 import {
@@ -104,6 +105,7 @@ import {
   SubjectLayer,
   disposeCachedRendererPrograms,
 } from './renderers/subject_layer.js';
+import { Avatar3DGSRenderer } from './renderers/avatar_3dgs.js';
 
 import {
   IDENTITY_M4,
@@ -112,6 +114,10 @@ import {
 } from './renderers/frame_geom.js';
 
 import { EnvironmentLayer } from './environment.js';
+import { TimeTrailLayer, MultiEchoManager } from './time_sculpt.js';
+import { PerspectiveController, extractPoseFromSkeleton } from './perspectives.js';
+import { ParallelPathLayer } from './parallel_paths.js';
+import { WorldMorphController } from './world_morph.js';
 
 import {
   MODE_UNBINNED,
@@ -209,12 +215,40 @@ export const DEFAULT_STATE = Object.freeze({
   // XR
   xrUseSkeleton: false,
   xrDesktopMirror: false,
+  // 3DGS Avatar & World Morph
+  avatarMode: 'off',            // 'off' | 'hybrid' | 'avatar'
+  avatarTier: 'auto',           // 'auto' | 'standalone' | 'high'
+  avatarOpacity: 1.0,           // 0..1
+  avatarDepthBiasM: 0.018,      // 0..0.06 m (hybrid mode)
+  avatarId: '',
+  worldMorph: 'real',           // 'real' | 'obsidian' | 'blueprint' | 'void' | 'mist'
+  worldMorphAmount: 1.0,        // 0..1
+  // Time Sculpt & Echoes
+  timeTrailEnabled: false,
+  timeTrailStyle: 'hologram',   // 'hologram' | 'marble' | 'ghost'
+  timeTrailGhosts: 6,           // 2..12
+  timeTrailInterval: 0.35,      // 0.1..1.5 s
+  timeFreeze: false,
+  echoSpeed: 1.0,               // 0.25..2.0
+  echoOpacity: 0.78,            // 0.1..1.0
+  // Parallel Paths
+  parallelCloneCount: 2,        // 1..3
+  parallelCloneStyle: 'hologram', // 'real' | 'hologram' | 'dissolve'
+  // Out-of-Body Perspective
+  perspectiveMode: 'free',      // 'free' | 'third_person' | 'dollhouse' | 'echo_eyes'
+  dollhouseScale: 0.25,         // 0.08..0.6
 });
 
 const VALID_RENDER_MODES = new Set(['points', 'mesh', 'splats', 'voxels', 'persist']);
 const VALID_BEAM_STYLES = new Set(['both', 'points', 'rays', 'off']);
 const VALID_ENV_MODES = new Set(['points', 'mesh']);
 const VALID_PERSIST_BLENDS = new Set(['normal', 'additive', 'multiply']);
+const VALID_AVATAR_MODES = new Set(['off', 'hybrid', 'avatar']);
+const VALID_AVATAR_TIERS = new Set(['auto', 'standalone', 'high']);
+const VALID_WORLD_MORPH = new Set(['real', 'obsidian', 'blueprint', 'void', 'mist']);
+const VALID_TRAIL_STYLES = new Set(['hologram', 'marble', 'ghost']);
+const VALID_CLONE_STYLES = new Set(['real', 'hologram', 'dissolve']);
+const VALID_PERSPECTIVES = new Set(['free', 'third_person', 'dollhouse', 'echo_eyes']);
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -363,6 +397,29 @@ function detectMobile() {
   }
   const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
   return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+}
+
+/**
+ * Resolve the effective 3DGS avatar LOD tier ('standalone' | 'high') from the
+ * user's preference ('auto' | 'standalone' | 'high') and device/session hints.
+ */
+export function resolveAvatarTier(tierPref = 'auto', env = {}) {
+  if (tierPref === 'standalone' || tierPref === 'high') return tierPref;
+  const ua = typeof env.userAgent === 'string'
+    ? env.userAgent
+    : ((typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string') ? navigator.userAgent : '');
+  const isVisionOs = /\bvisionOS\b/i.test(ua);
+  if (env.isXr) return isVisionOs ? 'high' : 'standalone';
+  if (/Android|Quest|OculusBrowser|iPhone|iPad|iPod|Mobile/i.test(ua)) return 'standalone';
+  const vw = Number.isFinite(env.viewportW)
+    ? env.viewportW
+    : ((typeof window !== 'undefined' && Number.isFinite(window.innerWidth)) ? window.innerWidth : 1280);
+  const hasTouch = env.hasTouch !== undefined
+    ? Boolean(env.hasTouch)
+    : (typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0);
+  const isMobile = env.isMobile !== undefined ? Boolean(env.isMobile) : detectMobile();
+  if (isMobile || (hasTouch && vw <= 900)) return 'standalone';
+  return 'high';
 }
 
 function computeFovYRad(aspect) {
@@ -630,6 +687,16 @@ export class CryptEngine {
     this._liveCablesMesh = null;
     this._liveCaptureMat = m4Identity();
     this._hasFloorSnap = false;
+
+    // 3DGS rigged avatar state (retained across WebGL context loss).
+    this._avatarRenderer = null;
+    this._avatarData = null;
+    this._avatarInfo = null;
+    this._avatarPose = null;
+    this._avatarPoseDirty = false;
+    this._demoAvatarSkeletons = null;
+    this._xrMidView = new Float32Array(16);
+    this._avatarDepthRange = [DEFAULT_STATE.depthMinM, DEFAULT_STATE.depthMaxM];
 
     // Live skeleton & remote XR tracking (for floor contact shadow, source switch, gizmo gating).
     this._liveFusedSkel = null; // { joints, t }
@@ -940,11 +1007,45 @@ export class CryptEngine {
     this._liveLayer.setJpegDecoder(decodeJpeg);
     this._playbackLayer.setJpegDecoder(decodeJpeg);
     this._envLayer = new EnvironmentLayer(gl);
+    this._timeTrails = new TimeTrailLayer(gl, {
+      enabled: Boolean(this.state.timeTrailEnabled),
+      maxGhosts: this.state.timeTrailGhosts,
+      intervalSec: this.state.timeTrailInterval,
+      style: this.state.timeTrailStyle,
+      timeFreeze: Boolean(this.state.timeFreeze),
+    });
+    this._echoManager = new MultiEchoManager();
+    this._activeEchoBatches = [];
+    this._perspective = new PerspectiveController({
+      mode: this.state.perspectiveMode,
+      dollhouseScale: this.state.dollhouseScale,
+    });
+    this._perspectiveView = null;
+    this._parallelPaths = new ParallelPathLayer(gl, {
+      blendStyle: this.state.parallelCloneStyle,
+    });
+    this._worldMorph = new WorldMorphController({
+      initialPreset: this.state.worldMorph,
+      morphAmount: this.state.worldMorphAmount,
+    });
+    this._worldMorphUniforms = this._worldMorph.getUniforms();
+    this._lastTrailCaptureSec = -1e9;
+    this._lastSubjectCentroid = [0, 0.9, 0];
+    this._demoEchoCounter = 0;
 
     try {
       this._overlays = new Overlays(gl);
     } catch (err) {
       this._overlays = null;
+      const msg = err && err.message ? err.message : String(err);
+      this._shaderErrors.push(msg);
+      this._reportError(msg);
+    }
+
+    try {
+      this._avatarRenderer = new Avatar3DGSRenderer(gl);
+    } catch (err) {
+      this._avatarRenderer = null;
       const msg = err && err.message ? err.message : String(err);
       this._shaderErrors.push(msg);
       this._reportError(msg);
@@ -1797,6 +1898,7 @@ export class CryptEngine {
     this._demoSyncedKey = key;
     if (this.state.source === 'demo') {
       this._syncDemoSkeleton();
+      this._syncAvatarPoseForSource({ force: false });
       this._subjectParticlesDirty = true;
     }
   }
@@ -2365,6 +2467,7 @@ export class CryptEngine {
 
   pushLiveFrame(sensorId, normalizedFrame) {
     if (this._disposed || !normalizedFrame) return;
+    if (this.state && this.state.timeFreeze) return;
     const sid = Number(sensorId);
     if (!Number.isFinite(sid)) return;
 
@@ -2659,6 +2762,10 @@ export class CryptEngine {
   clearLiveSkeletons() {
     this._liveFusedSkel = null;
     this._liveRawSkels.clear();
+    if (this.state.source === 'live') {
+      this._avatarPose = null;
+      this._avatarPoseDirty = true;
+    }
     if (this._overlays) {
       this._overlays.clearSkeletons();
       if (this.state.source === 'demo') {
@@ -2984,6 +3091,13 @@ export class CryptEngine {
       }
     }
 
+    if (source === 'demo') {
+      this._syncAvatarPoseForSource({ force: false });
+    } else {
+      this._avatarPose = (this._liveFusedSkel && this._liveFusedSkel.joints) ? this._liveFusedSkel.joints : null;
+      this._avatarPoseDirty = true;
+    }
+
     if (source === 'demo' && this._dataset) {
       this._syncDemoFrame(false);
     }
@@ -3168,7 +3282,95 @@ export class CryptEngine {
     const xrSkelChanged = setBool('xrUseSkeleton');
     const xrMirrorChanged = setBool('xrDesktopMirror');
 
+    if (typeof partial.avatarMode === 'string' && VALID_AVATAR_MODES.has(partial.avatarMode)) {
+      next.avatarMode = partial.avatarMode;
+    }
+    if (typeof partial.avatarTier === 'string' && VALID_AVATAR_TIERS.has(partial.avatarTier)) {
+      next.avatarTier = partial.avatarTier;
+    }
+    setNum('avatarOpacity', 0.0, 1.0);
+    setNum('avatarDepthBiasM', 0.0, 0.06);
+    if (typeof partial.avatarId === 'string') {
+      next.avatarId = partial.avatarId;
+    }
+    let worldMorphChanged = false;
+    if (typeof partial.worldMorph === 'string' && VALID_WORLD_MORPH.has(partial.worldMorph)) {
+      if (partial.worldMorph !== prev.worldMorph) {
+        next.worldMorph = partial.worldMorph;
+        worldMorphChanged = true;
+      }
+    }
+    const morphAmtChanged = setNum('worldMorphAmount', 0.0, 1.0);
+
+    const trailEnChanged = setBool('timeTrailEnabled');
+    if (typeof partial.timeTrailStyle === 'string' && VALID_TRAIL_STYLES.has(partial.timeTrailStyle)) {
+      next.timeTrailStyle = partial.timeTrailStyle;
+    }
+    setNum('timeTrailGhosts', 2, 12, { round: true });
+    setNum('timeTrailInterval', 0.1, 1.5);
+    setBool('timeFreeze');
+    const echoSpeedChanged = setNum('echoSpeed', 0.25, 2.0);
+    const echoOpacityChanged = setNum('echoOpacity', 0.1, 1.0);
+
+    setNum('parallelCloneCount', 1, 3, { round: true });
+    let cloneStyleChanged = false;
+    if (typeof partial.parallelCloneStyle === 'string' && VALID_CLONE_STYLES.has(partial.parallelCloneStyle)) {
+      if (partial.parallelCloneStyle !== prev.parallelCloneStyle) {
+        next.parallelCloneStyle = partial.parallelCloneStyle;
+        cloneStyleChanged = true;
+      }
+    }
+
+    let perspChanged = false;
+    if (typeof partial.perspectiveMode === 'string' && VALID_PERSPECTIVES.has(partial.perspectiveMode)) {
+      if (partial.perspectiveMode !== prev.perspectiveMode) {
+        next.perspectiveMode = partial.perspectiveMode;
+        perspChanged = true;
+      }
+    }
+    const dhScaleChanged = setNum('dollhouseScale', 0.08, 0.6);
+
     this.state = next;
+
+    if (this._worldMorph) {
+      if (worldMorphChanged) {
+        const originXZ = [this._lastSubjectCentroid[0], this._lastSubjectCentroid[2]];
+        this._worldMorph.setPreset(next.worldMorph, originXZ);
+      }
+      if (morphAmtChanged) {
+        this._worldMorph.setMorphAmount(next.worldMorphAmount);
+      }
+    }
+    if (this._timeTrails) {
+      this._timeTrails.enabled = Boolean(next.timeTrailEnabled);
+      this._timeTrails.style = next.timeTrailStyle;
+      this._timeTrails.maxGhosts = next.timeTrailGhosts;
+      this._timeTrails.intervalSec = next.timeTrailInterval;
+      this._timeTrails.timeFreeze = Boolean(next.timeFreeze);
+      if (trailEnChanged && !next.timeTrailEnabled) {
+        this._timeTrails.clear();
+      }
+    }
+    if ((echoSpeedChanged || echoOpacityChanged) && this._echoManager) {
+      const list = this._echoManager.getEchoes();
+      for (let i = 0; i < list.length; i++) {
+        this._echoManager.updateEcho(list[i].id, {
+          speed: next.echoSpeed,
+          opacity: next.echoOpacity,
+        });
+      }
+    }
+    if (cloneStyleChanged && this._parallelPaths) {
+      this._parallelPaths.setBlendStyle(next.parallelCloneStyle);
+    }
+    if (this._perspective) {
+      if (dhScaleChanged) this._perspective.setDollhouseScale(next.dollhouseScale);
+      if (perspChanged) {
+        this._perspective.setMode(next.perspectiveMode, {
+          dollhouseScale: next.dollhouseScale,
+        });
+      }
+    }
 
     if (irChanged && next.irMode) {
       this.clearLiveTextures();
@@ -4047,7 +4249,7 @@ export class CryptEngine {
     const isDemo = s.source === 'demo';
 
     // Advance demo walk-cycle frame when playing in demo mode.
-    if (isDemo && this._dataset && s.playing && dt > 0) {
+    if (isDemo && this._dataset && s.playing && !s.timeFreeze && dt > 0) {
       const fps = this._dataset.fps || 30;
       const nFrames = Math.max(1, this._dataset.nFrames || 1);
       this._frameAccum += dt * fps * s.speed;
@@ -4099,6 +4301,7 @@ export class CryptEngine {
       repelStrength: repellersWorld.length > 0 ? 0.16 : 0.0,
       depthMinM: s.depthMinM,
       depthMaxM: s.depthMaxM,
+      worldMorph: this._worldMorphUniforms,
     };
 
     // Step SubjectLayers once per frame (before any WebXR stereo eye loop).
@@ -4170,6 +4373,50 @@ export class CryptEngine {
       }
     }
     const feet = this._resolveFeet(isDemo, captureMat, tMs, bounce.contactShadow);
+
+    // Step World Morph radial wave (anchored to subject feet XZ).
+    if (feet && feet.footL && feet.footL[1] < 10.0 && feet.footR && feet.footR[1] < 10.0) {
+      this._lastSubjectCentroid[0] = (feet.footL[0] + feet.footR[0]) * 0.5;
+      this._lastSubjectCentroid[2] = (feet.footL[2] + feet.footR[2]) * 0.5;
+    }
+    if (this._worldMorph) {
+      this._worldMorph.setOrigin([this._lastSubjectCentroid[0], this._lastSubjectCentroid[2]]);
+      this._worldMorphUniforms = this._worldMorph.update(dt);
+      envOpts.worldMorph = this._worldMorphUniforms;
+    }
+
+    // Step Time Trails (throttled capture on intervalSec, 0 CPU sampling when off).
+    const nowSec = tMs * 0.001;
+    if (this._timeTrails && s.timeTrailEnabled && !s.timeFreeze &&
+        nowSec - this._lastTrailCaptureSec >= Math.max(0.1, s.timeTrailInterval || 0.35)) {
+      const sample = this.sampleActiveCloud(20000);
+      if (sample && sample.count > 0) {
+        if (this._timeTrails.capture(sample.positions, sample.rgb, sample.count, nowSec)) {
+          this._lastTrailCaptureSec = nowSec;
+        }
+      }
+    }
+
+    // Step Multi-Self Echoes and Parallel Path counterfactual clones.
+    if (this._echoManager && this._echoManager.getCount() > 0) {
+      this._activeEchoBatches = this._echoManager.step(dt);
+    } else if (this._activeEchoBatches && this._activeEchoBatches.length > 0) {
+      this._activeEchoBatches = [];
+    }
+    if (this._parallelPaths && this._parallelPaths.getActiveCount() > 0) {
+      this._parallelPaths.update(dt);
+    }
+
+    // Step Out-of-Body / Perspective controller.
+    if (this._perspective) {
+      const subjectPose = this._resolveSubjectPose(isDemo, captureMat, tMs);
+      const echoPose = this._echoManager ? this._echoManager.getEchoHeadPose() : null;
+      this._perspectiveView = this._perspective.update(dt, {
+        subjectPose,
+        echoPose,
+        baseCamera: { eye: this._camEye, target: this._camCur.target },
+      });
+    }
 
     // Update local XR gizmo visibility (remote peers stay visible independently when fresh).
     const alignState = this._xr ? this._xr.getAlignState() : null;
@@ -4358,15 +4605,20 @@ export class CryptEngine {
       u3f(gl, u.uStageTint, stageTint[0], stageTint[1], stageTint[2]);
       u1f(gl, u.uShowGrid, s.showGrid ? 1.0 : 0.0);
       bindLightingUniforms(gl, u, ctx.lighting);
+      bindWorldMorphUniforms(gl, u, this._worldMorphUniforms);
       bindDirectOutputUniforms(gl, u, direct, exposure);
       gl.bindVertexArray(this._floorVao);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
+    const hasAvatar = Boolean(this._avatarRenderer && this._avatarRenderer.hasAvatar());
+    const drawAvatar = Boolean(s.showSubject && hasAvatar && (s.avatarMode === 'hybrid' || s.avatarMode === 'avatar'));
+    const drawSubjectCloud = Boolean(s.showSubject && activeLayer && !(s.avatarMode === 'avatar' && hasAvatar));
+
     // 3. Mirrored soft floor reflection (after floor, before rig & opaque).
     if (s.showFloor && !ctx.isXr && eye[1] > 0.02) {
       const reflCtx = { ...ctx, isReflection: true };
-      if (s.showSubject && activeLayer) {
+      if (drawSubjectCloud) {
         activeLayer.renderReflection(reflCtx, subjectOpts);
       }
       if (drawPlayback) {
@@ -4434,7 +4686,7 @@ export class CryptEngine {
     if (drawEnv) {
       this._envLayer.renderOpaque(ctx, envOpts);
     }
-    if (s.showSubject && activeLayer) {
+    if (drawSubjectCloud) {
       activeLayer.renderOpaque(ctx, subjectOpts);
     }
     if (drawPlayback) {
@@ -4459,6 +4711,7 @@ export class CryptEngine {
       u3f(gl, u.uCamPos, eye[0], eye[1], eye[2]);
       u3f(gl, u.uStageTint, stageTint[0], stageTint[1], stageTint[2]);
       bindLightingUniforms(gl, u, ctx.lighting);
+      bindWorldMorphUniforms(gl, u, this._worldMorphUniforms);
       bindDirectOutputUniforms(gl, u, direct, exposure);
       gl.bindVertexArray(this._emptyVao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -4512,11 +4765,62 @@ export class CryptEngine {
     if (drawEnv) {
       this._envLayer.renderTransparent(ctx, envOpts);
     }
-    if (s.showSubject && activeLayer) {
+    if (drawSubjectCloud) {
       activeLayer.renderTransparent(ctx, subjectOpts);
+    }
+    if (drawAvatar) {
+      this._avatarDepthRange[0] = s.depthMinM;
+      this._avatarDepthRange[1] = s.depthMaxM;
+      this._avatarRenderer.render(ctx, {
+        mode: s.avatarMode,
+        opacity: s.avatarOpacity,
+        depthBiasM: s.avatarDepthBiasM,
+        modelMat: ctx.captureMat,
+        colorMode: s.colorMode,
+        lighting: ctx.lighting,
+        directOutput: direct,
+        exposure,
+        viewportW: ctx.viewportW,
+        viewportH: ctx.viewportH,
+        view: ctx.view,
+        proj: ctx.proj,
+        camPos: eye,
+        depthRangeM: this._avatarDepthRange,
+        time: ctx.time,
+        autoSort: false,
+      });
     }
     if (drawPlayback) {
       this._playbackLayer.renderTransparent(pbCtx, playbackOpts);
+    }
+
+    // 7b. 3D Chronophotography Time Trails, Multi-Self Echoes, and Parallel Path Clones.
+    const hasTrails = Boolean(this._timeTrails && this._timeTrails.enabled && this._timeTrails.getActiveGhostCount() > 0);
+    const hasEchoes = Boolean(this._timeTrails && this._activeEchoBatches && this._activeEchoBatches.length > 0);
+    if (hasTrails || hasEchoes) {
+      this._timeTrails.render(viewProj, {
+        echoBatches: hasEchoes ? this._activeEchoBatches : null,
+        camPos: eye,
+        projScale: ctx.projScale,
+        dpr: ctx.dpr,
+        pointSize: s.pointSize,
+        time: ctx.time,
+        directOutput: direct,
+        exposure,
+      });
+    }
+    if (this._parallelPaths && this._parallelPaths.getActiveCount() > 0) {
+      this._parallelPaths.render(viewProj, {
+        camPos: eye,
+        projScale: ctx.projScale,
+        dpr: ctx.dpr,
+        pointSize: s.pointSize,
+        time: ctx.time,
+        directOutput: direct,
+        exposure,
+        lighting: ctx.lighting,
+        blendStyle: s.parallelCloneStyle,
+      });
     }
 
     // 8. GPU particle fields (can also remain visible when solid subject/env is hidden).
@@ -4877,8 +5181,14 @@ export class CryptEngine {
     const H = this._height;
     const aspect = W / Math.max(H, 1);
     const fovY = computeFovYRad(aspect);
-    const eye = this._camEye;
-    const target = this._camCur.target;
+    let eye = this._camEye;
+    let target = this._camCur.target;
+    const pv = this._perspectiveView;
+    if (pv && pv.active) {
+      const ws = Math.max(0.05, pv.worldScale || 1.0);
+      eye = [pv.eye[0] / ws, pv.eye[1] / ws, pv.eye[2] / ws];
+      target = [pv.target[0] / ws, pv.target[1] / ws, pv.target[2] / ws];
+    }
     const view = m4LookAt(eye, target, WORLD_UP);
     const proj = m4Perspective(fovY, aspect, NEAR_PLANE, FAR_PLANE);
     const viewProj = m4Mul(proj, view);
@@ -4918,6 +5228,11 @@ export class CryptEngine {
         showGravity: this.state.showGravity && !fs.isDemo,
         nowMs: tMs,
       });
+    }
+
+    if (this._shouldDrawAvatar()) {
+      this._flushAvatarPose();
+      this._avatarRenderer.prepareSort(view, fs.captureMat);
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.msaaFbo || fbo.sceneFbo);
@@ -5043,6 +5358,31 @@ export class CryptEngine {
             nowMs: tMs,
           },
         );
+      }
+      if (this._shouldDrawAvatar()) {
+        this._flushAvatarPose();
+        const midView = this._xrMidView;
+        midView.set(firstView.viewMat);
+        let zx = 0, zy = 0, zz = 0;
+        for (let i = 0; i < views.length; i++) {
+          const v = views[i];
+          const vp = v && v.viewport;
+          if (!vp || vp.width <= 0 || vp.height <= 0 || !v.viewMat) continue;
+          zx += v.viewMat[2];
+          zy += v.viewMat[6];
+          zz += v.viewMat[10];
+        }
+        const zLen = Math.hypot(zx, zy, zz);
+        if (zLen > 1e-6) {
+          midView[2] = zx / zLen;
+          midView[6] = zy / zLen;
+          midView[10] = zz / zLen;
+        }
+        midView[12] = -(midView[0] * headPos[0] + midView[4] * headPos[1] + midView[8] * headPos[2]);
+        midView[13] = -(midView[1] * headPos[0] + midView[5] * headPos[1] + midView[9] * headPos[2]);
+        midView[14] = -(midView[2] * headPos[0] + midView[6] * headPos[1] + midView[10] * headPos[2]);
+        midView[15] = 1;
+        this._avatarRenderer.prepareSort(midView, fs.captureMat);
       }
     } else {
       this._spriteCount = 0;
@@ -5259,6 +5599,328 @@ export class CryptEngine {
     return layer.sampleWorldPoints(maxPoints, this._getActiveCaptureMat());
   }
 
+  _resolveSubjectPose(isDemo, captureMat, tMs) {
+    if (isDemo && this._dataset) {
+      const sk = this._getDemoSkeletonFrame(this.state.frameIndex);
+      if (sk && sk.joints) {
+        const j = sk.joints;
+        const head = j[26] || j[3] || [0, 1.55, 0];
+        const torso = j[1] || j[0] || [0, 1.05, 0];
+        const fwd = [0, 0, 1];
+        if (j[26] && j[27]) {
+          const dx = j[27][0] - j[26][0];
+          const dz = j[27][2] - j[26][2];
+          if (Math.hypot(dx, dz) > 0.01) {
+            const n = v3Norm([dx, 0, dz], [0, 0, 1]);
+            fwd[0] = n[0]; fwd[2] = n[2];
+          }
+        }
+        return { head, torso, position: torso, forward: fwd };
+      }
+    }
+    let joints = null;
+    if (this._liveFusedSkel && tMs - this._liveFusedSkel.t < SKELETON_STALE_MS) {
+      joints = this._liveFusedSkel.joints;
+    } else if (this._liveRawSkels.size > 0) {
+      for (const entry of this._liveRawSkels.values()) {
+        if (tMs - entry.t < SKELETON_STALE_MS) { joints = entry.joints; break; }
+      }
+    }
+    if (joints) {
+      const p = extractPoseFromSkeleton(joints, captureMat);
+      if (p) return p;
+    }
+    const c = this._lastSubjectCentroid;
+    return { head: [c[0], 1.55, c[2]], torso: [c[0], 1.05, c[2]], position: [c[0], 1.05, c[2]], forward: [0, 0, 1] };
+  }
+
+  _createDemoEchoPlayer(timeOffsetSec = 1.2) {
+    const ds = this._dataset;
+    if (!ds || !(ds.nFrames > 0)) return null;
+    const fps = ds.fps || 30;
+    const nFrames = ds.nFrames;
+    const mode = this.state.depthMode || MODE_UNBINNED;
+    const layer = new SubjectLayer(this.gl, { id: 'demo_echo', enableFusion: false, enableBeams: false });
+    for (let i = 0; i < this._demoCams.length; i++) {
+      const cam = this._demoCams[i];
+      const cal = k4aCameraToSensorCalib(cam.rawCam, mode, i, ds);
+      layer.setSensorCalib(i, cal, cam.xyTex[mode] || null);
+    }
+    let tAccum = timeOffsetSec;
+    let speed = 1.0;
+    let lastFi = -1;
+    const captureMat = this._getActiveCaptureMat();
+    return {
+      setSpeed(s) {
+        if (Number.isFinite(s)) speed = clamp(s, 0, 4);
+      },
+      update(dtSec, onFrame) {
+        tAccum += dtSec * speed;
+        const fi = ((Math.floor(tAccum * fps) % nFrames) + nFrames) % nFrames;
+        if (fi === lastFi) return;
+        lastFi = fi;
+        for (let i = 0; i < ds.nCams; i++) {
+          const nf = k4aFrameToNormalized(ds, mode, fi, i);
+          if (nf) layer.setFrame(i, nf);
+        }
+        const sample = layer.sampleWorldPoints(14000, captureMat);
+        if (sample && sample.count > 0 && typeof onFrame === 'function') {
+          onFrame(
+            {
+              kind: 'xyz',
+              sensorId: 0,
+              positions: sample.positions,
+              rgb: sample.rgb,
+              count: sample.count,
+            },
+            null,
+            { sensorId: 0 },
+          );
+        }
+      },
+      dispose() {
+        layer.dispose();
+      },
+    };
+  }
+
+  _createLiveSnapshotEchoPlayer(snapshot, orbitRadius = 0.0) {
+    if (!snapshot || !(snapshot.count > 0)) return null;
+    const pos = snapshot.positions.slice();
+    const rgb = snapshot.rgb ? snapshot.rgb.slice() : null;
+    const count = snapshot.count;
+    let tAccum = 0;
+    let emitted = false;
+    return {
+      update(dtSec, onFrame) {
+        tAccum += dtSec;
+        if (!emitted && typeof onFrame === 'function') {
+          emitted = true;
+          onFrame(
+            { kind: 'xyz', sensorId: 0, positions: pos, rgb, count, t: tAccum, orbitRadius },
+            null,
+            { sensorId: 0 },
+          );
+        }
+      },
+    };
+  }
+
+  addEcho(opts = {}) {
+    if (this._disposed || !this._echoManager) return null;
+    const idx = ++this._demoEchoCounter;
+    const existing = this._echoManager.getCount();
+    const offsets = [
+      { x: -0.65, z: -0.35, mirror: false, style: 'hologram', dt: 0.45 },
+      { x: 0.65, z: -0.35, mirror: true, style: 'marble', dt: 0.90 },
+      { x: -0.45, z: 0.55, mirror: false, style: 'ghost', dt: 1.35 },
+      { x: 0.45, z: 0.55, mirror: true, style: 'real', dt: 1.80 },
+    ];
+    const slot = offsets[existing % offsets.length];
+    let player = opts.player || null;
+    let name = opts.name || `Echo ${idx}`;
+    if (!player) {
+      if (this.state.source === 'demo' && this._dataset) {
+        player = this._createDemoEchoPlayer(opts.timeOffsetSec ?? slot.dt);
+        name = opts.name || `Demo Echo ${idx}`;
+      } else {
+        const snap = this.sampleActiveCloud(16000);
+        if (!snap || snap.count === 0) return null;
+        player = this._createLiveSnapshotEchoPlayer(snap);
+        name = opts.name || `Live Echo ${idx}`;
+      }
+    }
+    if (!player) return null;
+    return this._echoManager.addEcho({
+      id: opts.id || `echo-${idx}`,
+      name,
+      player,
+      speed: opts.speed ?? this.state.echoSpeed ?? 1.0,
+      opacity: opts.opacity ?? this.state.echoOpacity ?? 0.78,
+      style: opts.style ?? slot.style,
+      offsetX: opts.offsetX ?? slot.x,
+      offsetZ: opts.offsetZ ?? slot.z,
+      mirror: opts.mirror ?? slot.mirror,
+    });
+  }
+
+  clearEchoes() {
+    if (!this._echoManager) return;
+    const list = this._echoManager.getEchoes();
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i].player;
+      if (p && typeof p.dispose === 'function') p.dispose();
+    }
+    this._echoManager.clear();
+    this._activeEchoBatches = [];
+  }
+
+  getEchoCount() {
+    return this._echoManager ? this._echoManager.getCount() : 0;
+  }
+
+  forkParallelPaths(opts = {}) {
+    if (this._disposed || !this._parallelPaths) return 0;
+    const sample = this.sampleActiveCloud(24000);
+    if (!sample || !(sample.count > 0)) return 0;
+    const tMs = nowMs();
+    const isDemo = this.state.source === 'demo';
+    const captureMat = this._getActiveCaptureMat();
+    let skeleton = null;
+    if (!isDemo && this._liveFusedSkel && tMs - this._liveFusedSkel.t < SKELETON_STALE_MS) {
+      skeleton = this._liveFusedSkel.joints;
+    }
+    const count = this._parallelPaths.forkFromCapture({
+      positions: sample.positions,
+      rgb: sample.rgb,
+      count: sample.count,
+      centroid: this._lastSubjectCentroid,
+      skeleton,
+      branches: opts.branches || null,
+      cloneCount: opts.cloneCount ?? this.state.parallelCloneCount ?? 2,
+      blendStyle: opts.blendStyle ?? this.state.parallelCloneStyle ?? 'hologram',
+      loop: opts.loop !== false,
+      lifetimeSec: opts.lifetimeSec ?? 6.0,
+    });
+    return count;
+  }
+
+  clearParallelPaths() {
+    if (this._parallelPaths) this._parallelPaths.clear();
+  }
+
+  getParallelPathCount() {
+    return this._parallelPaths ? this._parallelPaths.getActiveCount() : 0;
+  }
+
+  clearTimeTrails() {
+    if (this._timeTrails) this._timeTrails.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // 3DGS rigged human avatar
+  // -------------------------------------------------------------------------
+
+  _shouldDrawAvatar() {
+    const s = this.state;
+    return Boolean(
+      s.showSubject &&
+      (s.avatarMode === 'hybrid' || s.avatarMode === 'avatar') &&
+      this._avatarRenderer &&
+      this._avatarRenderer.hasAvatar()
+    );
+  }
+
+  _flushAvatarPose() {
+    if (!this._avatarPoseDirty || !this._avatarRenderer || !this._avatarRenderer.hasAvatar()) return;
+    this._avatarPoseDirty = false;
+    this._avatarRenderer.setPose(this._avatarPose);
+  }
+
+  _syncAvatarPoseForSource({ force = false } = {}) {
+    if (this.state.source === 'demo') {
+      const frames = this._demoAvatarSkeletons;
+      let joints = null;
+      if (Array.isArray(frames) && frames.length > 0) {
+        const fi = ((this.state.frameIndex % frames.length) + frames.length) % frames.length;
+        const entry = frames[fi];
+        if (entry && typeof entry === 'object') {
+          joints = (entry.joints && typeof entry.joints === 'object') ? entry.joints : entry;
+        }
+      }
+      this._avatarPose = joints;
+      this._avatarPoseDirty = true;
+    } else {
+      if (this._avatarPose === null && this._liveFusedSkel && this._liveFusedSkel.joints) {
+        this._avatarPose = this._liveFusedSkel.joints;
+      }
+      this._avatarPoseDirty = true;
+    }
+    if (force) this._flushAvatarPose();
+  }
+
+  loadAvatar(parsedCpg1, info = {}) {
+    if (this._disposed) return false;
+    if (!parsedCpg1 || !(parsedCpg1.count > 0)) {
+      this.clearAvatar();
+      return false;
+    }
+    const meta = (parsedCpg1.meta && typeof parsedCpg1.meta === 'object') ? parsedCpg1.meta : {};
+    const extra = (info && typeof info === 'object') ? info : {};
+    let ok = false;
+    if (this._avatarRenderer && this._isGlReady()) {
+      ok = Boolean(this._avatarRenderer.loadAvatar(parsedCpg1));
+    } else if (this._contextLost) {
+      ok = true;
+    }
+    if (!ok) {
+      this._avatarData = null;
+      this._avatarInfo = null;
+      return false;
+    }
+    this._avatarData = parsedCpg1;
+    const count = (this._avatarRenderer && this._avatarRenderer.hasAvatar())
+      ? this._avatarRenderer.getCount()
+      : (parsedCpg1.count | 0);
+    const id = String(extra.id ?? meta.id ?? '');
+    this._avatarInfo = {
+      id,
+      name: String(extra.name ?? meta.name ?? id),
+      tier: String(extra.tier ?? meta.tier ?? 'high'),
+      backend: String(extra.backend ?? meta.backend ?? ''),
+      source: String(extra.source ?? this.state.source),
+      count,
+      numBones: parsedCpg1.numBones | 0,
+      meta,
+    };
+    this._syncAvatarPoseForSource({ force: true });
+    return true;
+  }
+
+  clearAvatar() {
+    this._avatarData = null;
+    this._avatarInfo = null;
+    this._avatarPoseDirty = false;
+    if (this._avatarRenderer) this._avatarRenderer.clear();
+  }
+
+  setAvatarPose(joints) {
+    if (this._disposed) return;
+    // Match pushLiveFrame(): hold the frozen live pose during Time Freeze so
+    // Hybrid Fill and Avatar Only stay locked to the frozen point cloud.
+    if (this.state && this.state.source === 'live' && this.state.timeFreeze && this._avatarPose !== null) {
+      return;
+    }
+    this._avatarPose = (joints && typeof joints === 'object') ? joints : null;
+    this._avatarPoseDirty = true;
+    if (this._shouldDrawAvatar()) {
+      this._flushAvatarPose();
+    }
+  }
+
+  setDemoAvatarSkeletons(docOrFrames) {
+    if (this._disposed) return;
+    if (Array.isArray(docOrFrames)) {
+      this._demoAvatarSkeletons = docOrFrames;
+    } else if (docOrFrames && Array.isArray(docOrFrames.frames)) {
+      this._demoAvatarSkeletons = docOrFrames.frames;
+    } else {
+      this._demoAvatarSkeletons = null;
+    }
+    if (this.state.source === 'demo') {
+      this._syncAvatarPoseForSource({ force: this._shouldDrawAvatar() });
+    }
+  }
+
+  getAvatarInfo() {
+    if (!this._avatarInfo) return null;
+    return {
+      ...this._avatarInfo,
+      loaded: Boolean(this._avatarRenderer && this._avatarRenderer.hasAvatar()),
+      stats: this._avatarRenderer ? this._avatarRenderer.getStats() : null,
+    };
+  }
+
   getDebugInfo() {
     const allEngineProgs = EXPECTED_PROGRAM_NAMES.every(
       (k) => Boolean(this._programs[k] && this._programs[k].prog),
@@ -5279,6 +5941,7 @@ export class CryptEngine {
       shadersCompiled,
       hdrMode: this._hdrMode,
       shaderErrors: this._shaderErrors.slice(),
+      avatar: this.getAvatarInfo(),
     };
   }
 
@@ -5515,6 +6178,10 @@ export class CryptEngine {
         rec.beamDirty = true;
       }
 
+      if (this._avatarRenderer) {
+        this._avatarRenderer.dispose();
+        this._avatarRenderer = null;
+      }
       disposeCachedRendererPrograms(this.gl);
       this._drainGlErrors();
       this._probeContextCaps();
@@ -5559,6 +6226,11 @@ export class CryptEngine {
       if (this._playbackHasFrames) {
         this._playbackParticlesNeedSeed = true;
         this._playbackParticlesDirty = true;
+      }
+
+      if (this._avatarData && this._avatarRenderer) {
+        this._avatarRenderer.loadAvatar(this._avatarData);
+        this._syncAvatarPoseForSource({ force: true });
       }
 
       const t = nowMs();
@@ -5651,6 +6323,10 @@ export class CryptEngine {
       if (this._envParticles) this._envParticles.dispose();
       if (this._playbackParticles) this._playbackParticles.dispose();
       if (this._overlays) this._overlays.dispose();
+      if (this._timeTrails) this._timeTrails.dispose();
+      if (this._parallelPaths) this._parallelPaths.dispose();
+      if (this._avatarRenderer) this._avatarRenderer.dispose();
+      this.clearEchoes();
       this._destroyDemoGpu();
       this._destroyLiveGpu();
       this._destroyFbos();
@@ -5667,6 +6343,7 @@ export class CryptEngine {
       }
       disposeCachedRendererPrograms(gl);
     } else if (gl) {
+      if (this._avatarRenderer) this._avatarRenderer.dispose();
       disposeCachedRendererPrograms(gl);
     }
 
@@ -5678,6 +6355,11 @@ export class CryptEngine {
     this._envParticles = null;
     this._playbackParticles = null;
     this._overlays = null;
+    this._avatarRenderer = null;
+    this._avatarData = null;
+    this._avatarInfo = null;
+    this._avatarPose = null;
+    this._demoAvatarSkeletons = null;
     this._programs = {};
     this._liveSensors.clear();
     this._liveSorted = [];

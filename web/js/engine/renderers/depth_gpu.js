@@ -221,6 +221,8 @@ uniform float uMinCutoff;
 uniform float uBeta;
 uniform float uOneEuroGateMm;
 uniform float uBilateralOn;
+uniform float uBilateralStrength;
+uniform float uHoleFillRadius;
 uniform float uSpatialSigmaMm;
 uniform float uFlyingJumpMm;
 uniform float uHasPrevState;
@@ -235,32 +237,101 @@ float oneEuroAlpha(float cutoff, float dt) {
 void main() {
   ivec2 ij = clamp(ivec2(gl_FragCoord.xy), ivec2(0), uGridSize - ivec2(1));
   float zRaw = float(texelFetch(uRawDepth, ij, 0).r);
+  bool holeFilled = false;
   if (zRaw < 1.0) {
-    fragColor = vec4(0.0);
-    return;
+    // Opposing-side edge-preserving interior ToF dropout infill: requires valid
+    // pixels on BOTH opposite sides of an axis (L+R, U+D, or either diagonal)
+    // within 45 mm so interior holes (up to 3 px radius when enabled) seal
+    // cleanly without ever dilating silhouettes or bridging limbs.
+    int rad = int(clamp(floor(uHoleFillRadius + 0.5), 0.0, 3.0));
+    if (rad > 0) {
+      float sumZ = 0.0;
+      float sumW = 0.0;
+      int pairHits = 0;
+      ivec2 axes[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
+      for (int a = 0; a < 4; a++) {
+        ivec2 dir = axes[a];
+        float zPos = 0.0;
+        float dPos = 0.0;
+        for (int s = 1; s <= 3; s++) {
+          if (s > rad) break;
+          ivec2 nb = ij + dir * s;
+          if (nb.x < 0 || nb.y < 0 || nb.x >= uGridSize.x || nb.y >= uGridSize.y) break;
+          float zn = float(texelFetch(uRawDepth, nb, 0).r);
+          if (zn >= 1.0) {
+            zPos = zn;
+            dPos = float(s);
+            break;
+          }
+        }
+        if (zPos < 1.0) continue;
+
+        float zNeg = 0.0;
+        float dNeg = 0.0;
+        for (int s = 1; s <= 3; s++) {
+          if (s > rad) break;
+          ivec2 nb = ij - dir * s;
+          if (nb.x < 0 || nb.y < 0 || nb.x >= uGridSize.x || nb.y >= uGridSize.y) break;
+          float zn = float(texelFetch(uRawDepth, nb, 0).r);
+          if (zn >= 1.0) {
+            zNeg = zn;
+            dNeg = float(s);
+            break;
+          }
+        }
+        if (zNeg < 1.0) continue;
+
+        if (abs(zPos - zNeg) <= 45.0) {
+          float span = dPos + dNeg;
+          float t = dPos / max(span, 1.0);
+          float zInterp = mix(zPos, zNeg, t);
+          float axisScale = (a >= 2) ? 0.7071 : 1.0;
+          float w = axisScale / max(span, 1.0);
+          sumZ += zInterp * w;
+          sumW += w;
+          pairHits++;
+        }
+      }
+      if (pairHits >= 1 && sumW > 1e-5) {
+        zRaw = sumZ / sumW;
+        holeFilled = true;
+      } else {
+        fragColor = vec4(0.0);
+        return;
+      }
+    } else {
+      fragColor = vec4(0.0);
+      return;
+    }
   }
 
   // 1. Flying-pixel rejection: require >= 2 consistent cardinal neighbors.
-  int consistent = 0;
-  ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-  for (int i = 0; i < 4; i++) {
-    ivec2 nb = ij + offs[i];
-    if (nb.x >= 0 && nb.y >= 0 && nb.x < uGridSize.x && nb.y < uGridSize.y) {
-      float zn = float(texelFetch(uRawDepth, nb, 0).r);
-      if (zn >= 1.0 && abs(zn - zRaw) <= uFlyingJumpMm) {
-        consistent++;
+  if (!holeFilled) {
+    int consistent = 0;
+    ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    for (int i = 0; i < 4; i++) {
+      ivec2 nb = ij + offs[i];
+      if (nb.x >= 0 && nb.y >= 0 && nb.x < uGridSize.x && nb.y < uGridSize.y) {
+        float zn = float(texelFetch(uRawDepth, nb, 0).r);
+        if (zn >= 1.0 && abs(zn - zRaw) <= uFlyingJumpMm) {
+          consistent++;
+        }
       }
     }
-  }
-  if (consistent < 2) {
-    fragColor = vec4(0.0);
-    return;
+    if (consistent < 2) {
+      fragColor = vec4(0.0);
+      return;
+    }
   }
 
-  // 2. 3x3 Joint-Bilateral edge-preserving depth smooth.
+  // 2. Curvature-preserving 3x3 Joint-Bilateral depth smooth (tight range
+  // sigma <= 14 mm and 22 mm jump gate eliminate ToF jitter with ~0 mm
+  // inward limb shrinkage, keeping multi-camera shells aligned).
   float zSmooth = zRaw;
-  if (uBilateralOn > 0.5) {
-    float inv2Sig2 = 0.5 / max(uSpatialSigmaMm * uSpatialSigmaMm, 1.0);
+  float bStr = clamp(max(uBilateralStrength, (uBilateralOn > 0.5) ? 0.45 : 0.0), 0.0, 1.0);
+  if (bStr > 0.05) {
+    float sig = clamp(uSpatialSigmaMm * mix(0.65, 1.0, bStr), 4.0, 14.0);
+    float inv2Sig2 = 0.5 / (sig * sig);
     float sumZ = zRaw;
     float sumW = 1.0;
     for (int dy = -1; dy <= 1; dy++) {
@@ -271,7 +342,9 @@ void main() {
         float zn = float(texelFetch(uRawDepth, nb, 0).r);
         if (zn < 1.0) continue;
         float dz = zn - zRaw;
-        float wSpat = (dx != 0 && dy != 0) ? 0.5 : 0.75;
+        if (abs(dz) > 22.0) continue;
+        float d2 = float(dx * dx + dy * dy);
+        float wSpat = exp(-d2 * 0.55) * mix(0.35, 1.0, bStr);
         float wRange = exp(-(dz * dz) * inv2Sig2);
         float w = wSpat * wRange;
         sumZ += zn * w;
@@ -293,10 +366,11 @@ void main() {
       float edx = mix(prev.b, dx, oneEuroAlpha(1.0, dt));
       float fc = uMinCutoff + uBeta * abs(edx);
       zOut = mix(prev.g, zSmooth, oneEuroAlpha(fc, dt));
-      derivOut = edx;
+      derivOut = clamp(edx, -10000.0, 10000.0);
     }
   }
 
+  zOut = clamp(zOut, 0.0, 16000.0);
   fragColor = vec4(zOut, zOut, derivOut, 1.0);
 }
 `;
@@ -311,6 +385,7 @@ ${UNPROJECT_UNIFORMS}
 uniform sampler2D uFilteredDepth;
 uniform ivec2 uGridSize;
 uniform float uMaxEdgeM;
+uniform float uNormalSmooth;
 
 out vec4 fragColor;
 
@@ -323,13 +398,10 @@ bool fetchOpticalPos(ivec2 ij, out vec3 pOpt) {
   return unprojectGridOptical(float(ij.x), float(ij.y), d.r, 0.0, pOpt, zm);
 }
 
-void main() {
-  ivec2 ij = clamp(ivec2(gl_FragCoord.xy), ivec2(0), uGridSize - ivec2(1));
-  vec3 pC;
-  if (!fetchOpticalPos(ij, pC)) {
-    fragColor = vec4(0.0, 0.0, -1.0, 0.0);
-    return;
-  }
+bool computeLocalNormal(ivec2 ij, out vec3 pC, out vec3 nOpt, out float borderFactor) {
+  nOpt = vec3(0.0, 0.0, -1.0);
+  borderFactor = 0.0;
+  if (!fetchOpticalPos(ij, pC)) return false;
 
   vec3 pL, pR, pU, pD;
   bool hasL = fetchOpticalPos(ij + ivec2(-1, 0), pL) && length(pL - pC) <= uMaxEdgeM;
@@ -339,11 +411,57 @@ void main() {
 
   vec3 dX = (hasL && hasR) ? (pR - pL) : (hasR ? (pR - pC) : (hasL ? (pC - pL) : vec3(1.0, 0.0, 0.0)));
   vec3 dY = (hasU && hasD) ? (pD - pU) : (hasD ? (pD - pC) : (hasU ? (pC - pU) : vec3(0.0, 1.0, 0.0)));
-  vec3 nOpt = safeNormalize(cross(dY, dX), vec3(0.0, 0.0, -1.0));
+  nOpt = safeNormalize(cross(dY, dX), vec3(0.0, 0.0, -1.0));
   if (nOpt.z > 0.0) nOpt = -nOpt;
 
   float validNb = (hasL ? 1.0 : 0.0) + (hasR ? 1.0 : 0.0) + (hasU ? 1.0 : 0.0) + (hasD ? 1.0 : 0.0);
-  float borderFactor = clamp(validNb * 0.25, 0.0, 1.0);
+  borderFactor = clamp(validNb * 0.25, 0.0, 1.0);
+  return true;
+}
+
+void main() {
+  ivec2 ij = clamp(ivec2(gl_FragCoord.xy), ivec2(0), uGridSize - ivec2(1));
+  vec3 pC;
+  vec3 nCenter;
+  float borderFactor;
+  if (!computeLocalNormal(ij, pC, nCenter, borderFactor)) {
+    fragColor = vec4(0.0, 0.0, -1.0, 0.0);
+    return;
+  }
+
+  // 3x3 edge-aware normal smoothing achieves glass-smooth shading without
+  // shifting depth along camera rays (zero multi-camera shell separation).
+  vec3 nOpt = nCenter;
+  float ns = clamp(uNormalSmooth, 0.0, 1.0);
+  if (ns > 0.01) {
+    float edgeGate = min(uMaxEdgeM, 0.04);
+    float edgeGate2 = edgeGate * edgeGate;
+    float inv2Dist2 = 0.5 / (0.018 * 0.018);
+    vec3 sumN = nCenter;
+    float sumW = 1.0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) continue;
+        vec3 pNb;
+        vec3 nNb;
+        float bNb;
+        if (!computeLocalNormal(ij + ivec2(dx, dy), pNb, nNb, bNb)) continue;
+        vec3 dp = pNb - pC;
+        float dist2 = dot(dp, dp);
+        if (dist2 > edgeGate2) continue;
+        float cosN = clamp(dot(nNb, nCenter), 0.0, 1.0);
+        if (cosN < 0.25) continue;
+        float d2 = float(dx * dx + dy * dy);
+        float w = exp(-d2 * 0.45) * exp(-dist2 * inv2Dist2) * (0.35 + 0.65 * cosN);
+        sumN += nNb * w;
+        sumW += w;
+      }
+    }
+    vec3 nAvg = safeNormalize(sumN / max(sumW, 1e-5), nCenter);
+    nOpt = safeNormalize(mix(nCenter, nAvg, ns), nCenter);
+    if (nOpt.z > 0.0) nOpt = -nOpt;
+  }
+
   fragColor = vec4(nOpt, borderFactor);
 }
 `;
@@ -759,7 +877,7 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// GPU Splats Shader (4-neighbor spacing + smooth tangent normals in VS!)
+// GPU Splats Shader (angular-footprint spacing + tangent-aligned surfels)
 // ---------------------------------------------------------------------------
 export const GPU_SPLAT_VS = `${HEADER}
 ${COMMON_MATH}
@@ -769,11 +887,13 @@ ${UNPROJECT_UNIFORMS}
 ${GPU_DEPTH_SAMPLE_GLSL}
 ${GPU_COLOR_SAMPLE_GLSL}
 
+uniform mat4 uView;
 uniform mat4 uViewProj;
 uniform vec3 uCamPos;
 uniform ivec4 uActiveRect;
 uniform float uMaxEdge;
 uniform float uSplatScale;
+uniform float uSplatAniso;
 uniform float uProjScale;
 uniform float uDpr;
 uniform float uMaxPointSize;
@@ -784,7 +904,7 @@ uniform vec2 uDepthRangeM;
 out vec3 vColor;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
-out float vBorder;
+out vec4 vSplatFrame; // xy=minorAxis2D, z=invMinorScale, w=border
 
 void main() {
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -792,7 +912,7 @@ void main() {
   vColor = vec3(0.0);
   vWorldPos = vec3(0.0);
   vWorldNormal = vec3(0.0, 1.0, 0.0);
-  vBorder = 1.0;
+  vSplatFrame = vec4(1.0, 0.0, 1.0, 1.0);
 
   int rw = max(uActiveRect.z, 1);
   int lx = gl_VertexID % rw;
@@ -808,9 +928,15 @@ void main() {
   float zMeters;
   if (!unprojectPoint(float(ij.x), float(ij.y), zMm, 0.0, pWorld, zMeters)) return;
 
-  // Compute 4-neighbor world spacing in VS (eliminates CPU computeSplatSizes).
-  float sumD = 0.0;
-  float cntD = 0.0;
+  // Angular pixel footprint at this depth: bounds 4-neighbor spacing so steep
+  // depth steps at wrists/shoulders/knees can never balloon into disc bubbles.
+  float angStep = zMeters * max(uGridStep.x, uGridStep.y) / max(min(uFocal.x, uFocal.y), 120.0);
+  float maxNbDist = min(uMaxEdge, max(angStep * 3.0, 0.016));
+
+  // Take the tighter (min) valid neighbor distance along X and along Y so a
+  // silhouette edge pixel uses its on-body neighbor rather than a depth jump.
+  float minX = 1e9;
+  float minY = 1e9;
   ivec2 nbs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
   for (int i = 0; i < 4; i++) {
     float nbB;
@@ -821,29 +947,48 @@ void main() {
       float mn;
       if (unprojectPoint(float(ij.x + nbs[i].x), float(ij.y + nbs[i].y), zn, 0.0, pn, mn)) {
         float d = length(pn - pWorld);
-        if (d > 1e-4 && d <= uMaxEdge) {
-          sumD += d;
-          cntD += 1.0;
+        if (d > 1e-4 && d <= maxNbDist) {
+          if (i < 2) minX = min(minX, d);
+          else minY = min(minY, d);
         }
       }
     }
   }
-  float spacing = cntD > 0.5 ? (sumD / cntD) : clamp(zMeters * 0.0022, 0.003, uMaxEdge * 0.5);
-  float radiusM = clamp(spacing * 0.65 * uSplatScale, 0.0025, uMaxEdge * 0.75);
+  bool hasX = minX < 1e8;
+  bool hasY = minY < 1e8;
+  float estSpacing = (hasX && hasY) ? (0.5 * (minX + minY)) : (hasX ? minX : (hasY ? minY : angStep));
+  float spacing = clamp(estSpacing, angStep * 0.85, angStep * 1.65);
 
   vec4 clip = uViewProj * vec4(pWorld, 1.0);
   if (clip.w <= 0.03) return;
   gl_Position = clip;
+
+  vec4 nSample = sampleInterpNormal(ij, blend, interped);
+  float aniso = clamp(uSplatAniso, 0.0, 1.0);
+  float maxRadiusM = min(min(uMaxEdge * 0.30, max(angStep * 2.1, 0.008)), 0.013);
+  float radiusM = clamp(spacing * 0.68 * uSplatScale, 0.0025, maxRadiusM);
 
   float px = (radiusM * 2.0) * (uProjScale / max(clip.w, 0.12));
   gl_PointSize = clamp(px, max(1.5, uDpr * 1.5), uMaxPointSize);
 
   vec3 rgbSrgb = sampleInterpColorSrgb(vec2(ij), blend, interped);
   vColor = evalGpuColorMode(uColorMode, uSensorColor, rgbSrgb, zMeters, uDepthRangeM);
-  vec4 nSample = sampleInterpNormal(ij, blend, interped);
-  vWorldNormal = safeNormalize(uR_d2w * nSample.xyz, vec3(0.0, 1.0, 0.0));
+  vec3 nWorld = safeNormalize(uR_d2w * nSample.xyz, vec3(0.0, 1.0, 0.0));
+  vec3 V = safeNormalize(uCamPos - pWorld, vec3(0.0, 0.0, 1.0));
+  if (dot(nWorld, V) < 0.0) nWorld = -nWorld;
+
+  // Tangent-aligned anisotropic surfel ellipse from view-space normal projection
+  // with gentle minor-axis compression (>= 0.55) so surfels do not thin out.
+  vec3 nView = safeNormalize(mat3(uView) * nWorld, vec3(0.0, 0.0, 1.0));
+  vec2 tilt = vec2(nView.x, -nView.y);
+  float tiltLen = length(tilt);
+  vec2 minorDir = (tiltLen > 1e-4) ? (tilt / tiltLen) : vec2(1.0, 0.0);
+  float cosTilt = clamp(abs(nView.z), 0.55, 1.0);
+  float invMinor = mix(1.0, 1.0 / cosTilt, aniso * 0.80);
+
+  vWorldNormal = nWorld;
   vWorldPos = pWorld;
-  vBorder = nSample.a;
+  vSplatFrame = vec4(minorDir, invMinor, nSample.a);
 }
 `;
 
@@ -855,7 +1000,7 @@ ${DIRECT_OUT_GLSL}
 in vec3 vColor;
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
-in float vBorder;
+in vec4 vSplatFrame;
 out vec4 fragColor;
 
 uniform vec3 uCamPos;
@@ -865,7 +1010,11 @@ uniform int uSplatPass; // 0 = opaque core, 1 = soft gaussian blend
 
 void main() {
   vec2 c = (gl_PointCoord - 0.5) * 2.0;
-  float r2 = dot(c, c);
+  vec2 minorDir = vSplatFrame.xy;
+  vec2 majorDir = vec2(-minorDir.y, minorDir.x);
+  float alongMinor = dot(c, minorDir) * vSplatFrame.z;
+  float alongMajor = dot(c, majorDir);
+  float r2 = alongMinor * alongMinor + alongMajor * alongMajor;
   if (r2 > 1.0) discard;
 
   vec3 N = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
@@ -879,7 +1028,7 @@ void main() {
     return;
   }
 
-  float g = exp(-r2 * max(uSplatSharp, 1.0)) * clamp(vBorder, 0.2, 1.0);
+  float g = exp(-r2 * max(uSplatSharp, 1.0)) * clamp(vSplatFrame.w, 0.2, 1.0);
   if (g < 0.01) discard;
   fragColor = vec4(encodeSceneColor(lit) * g, g);
 }
@@ -1047,8 +1196,10 @@ export class DepthGpuState {
       gl.bindTexture(gl.TEXTURE_2D, null);
       this._rawDepthTex = raw;
 
-      const makeTarget = () => {
-        const tex = createDataTexture(gl, w, h, fmt.internalFormat, fmt.format, fmt.type, null);
+      const makeTarget = (targetFmt) => {
+        const tex = createDataTexture(
+          gl, w, h, targetFmt.internalFormat, targetFmt.format, targetFmt.type, null
+        );
         const fbo = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -1061,14 +1212,51 @@ export class DepthGpuState {
         return { tex, fbo };
       };
 
-      for (let i = 0; i < 2; i++) {
-        this._depthSlots[i] = makeTarget();
-        this._normalSlots[i] = makeTarget();
-        if (!this._depthSlots[i] || !this._normalSlots[i]) {
-          this._destroyGridTextures();
-          this._supported = false;
-          return false;
+      const tryAllocSlots = (targetFmt) => {
+        for (let i = 0; i < 2; i++) {
+          this._depthSlots[i] = makeTarget(targetFmt);
+          this._normalSlots[i] = makeTarget(targetFmt);
+          if (!this._depthSlots[i] || !this._normalSlots[i]) {
+            for (let j = 0; j <= i; j++) {
+              if (this._depthSlots[j]) {
+                gl.deleteFramebuffer(this._depthSlots[j].fbo);
+                gl.deleteTexture(this._depthSlots[j].tex);
+                this._depthSlots[j] = null;
+              }
+              if (this._normalSlots[j]) {
+                gl.deleteFramebuffer(this._normalSlots[j].fbo);
+                gl.deleteTexture(this._normalSlots[j].tex);
+                this._normalSlots[j] = null;
+              }
+            }
+            return false;
+          }
         }
+        return true;
+      };
+
+      let allocated = tryAllocSlots(fmt);
+      // Mobile GPUs (Android/Mali/Pixel Fold) can report EXT_color_buffer_float
+      // while failing RGBA32F FBO completeness; fall back cleanly to RGBA16F.
+      if (!allocated && !fmt.isHalf && gl.RGBA16F !== undefined && gl.HALF_FLOAT !== undefined) {
+        if (typeof gl.getExtension === 'function') {
+          gl.getExtension('EXT_color_buffer_half_float');
+        }
+        const halfFmt = {
+          internalFormat: gl.RGBA16F,
+          format: gl.RGBA,
+          type: gl.HALF_FLOAT,
+          isHalf: true,
+        };
+        if (tryAllocSlots(halfFmt)) {
+          this._fmt = halfFmt;
+          allocated = true;
+        }
+      }
+      if (!allocated) {
+        this._destroyGridTextures();
+        this._supported = false;
+        return false;
       }
 
       this.gridW = w;
@@ -1290,7 +1478,9 @@ export class DepthGpuState {
       if (P1.u.uBeta != null) gl.uniform1f(P1.u.uBeta, opts.gpuOneEuroBeta ?? 0.05);
       if (P1.u.uOneEuroGateMm != null) gl.uniform1f(P1.u.uOneEuroGateMm, opts.gpuOneEuroGateMm ?? 12.0);
       if (P1.u.uBilateralOn != null) gl.uniform1f(P1.u.uBilateralOn, bilatOn ? 1.0 : 0.0);
-      if (P1.u.uSpatialSigmaMm != null) gl.uniform1f(P1.u.uSpatialSigmaMm, 45.0);
+      if (P1.u.uBilateralStrength != null) gl.uniform1f(P1.u.uBilateralStrength, opts.bilateralStrength ?? 0.0);
+      if (P1.u.uHoleFillRadius != null) gl.uniform1f(P1.u.uHoleFillRadius, opts.holeFillRadius ?? 0.0);
+      if (P1.u.uSpatialSigmaMm != null) gl.uniform1f(P1.u.uSpatialSigmaMm, 12.0);
       if (P1.u.uFlyingJumpMm != null) gl.uniform1f(P1.u.uFlyingJumpMm, 80.0);
       if (P1.u.uHasPrevState != null) gl.uniform1f(P1.u.uHasPrevState, hadPrevBefore ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1315,6 +1505,7 @@ export class DepthGpuState {
       if (P2.u.uNoiseScale != null) gl.uniform1f(P2.u.uNoiseScale, 0.0);
       if (P2.u.uDepthRangeMm != null) gl.uniform2f(P2.u.uDepthRangeMm, 1.0, 65535.0);
       if (P2.u.uMaxEdgeM != null) gl.uniform1f(P2.u.uMaxEdgeM, opts.meshMaxEdge ?? 0.08);
+      if (P2.u.uNormalSmooth != null) gl.uniform1f(P2.u.uNormalSmooth, opts.normalSmooth ?? 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     } finally {
       gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
@@ -1701,6 +1892,7 @@ export function drawGpuSplatsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
     const captureMat = ctx.captureMat || IDENTITY_M4;
     const dpr = Math.max(ctx.dpr || 1, 0.5);
     const maxPt = getMaxPointSize(gl);
+    if (u.uView != null) gl.uniformMatrix4fv(u.uView, false, ctx.view || IDENTITY_M4);
     if (u.uViewProj != null) gl.uniformMatrix4fv(u.uViewProj, false, ctx.viewProj);
     if (u.uCamPos != null) gl.uniform3f(u.uCamPos, ctx.camPos[0], ctx.camPos[1], ctx.camPos[2]);
     if (u.uMaxEdge != null) gl.uniform1f(u.uMaxEdge, opts.splatMaxEdge ?? 0.08);
@@ -1716,6 +1908,7 @@ export function drawGpuSplatsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
     if (u.uDepthRangeM != null) gl.uniform2f(u.uDepthRangeM, dMin, dMax);
 
     bindLightingUniforms(gl, u, ctx.lighting);
+    if (u.uSplatAniso != null) gl.uniform1f(u.uSplatAniso, opts.splatAniso ?? 0.0);
     bindDirectOutputUniforms(gl, u, ctx.directOutput, ctx.exposure ?? 1.0);
     gl.bindVertexArray(shared.fsVao);
 

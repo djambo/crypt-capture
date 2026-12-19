@@ -75,6 +75,19 @@ const RECORDINGS_KEYS = new Set([
 ]);
 const RECORDINGS_CMDS = new Set(['list_recordings', 'delete_recording']);
 
+const AVATARS_KEYS = new Set([
+  'avatars',
+  'list_avatars',
+  'delete_avatar',
+]);
+const AVATARS_CMDS = new Set(['list_avatars', 'delete_avatar']);
+
+const AVATAR_STATUS_KEYS = new Set([
+  'avatar_status',
+  'fit_avatar',
+]);
+const AVATAR_STATUS_CMDS = new Set(['fit_avatar']);
+
 function defaultNow() {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
     return performance.now();
@@ -148,9 +161,12 @@ export class RelayClient {
     this._onSkeleton = cfg.onSkeleton || null;
     this._onRecordStatus = cfg.onRecordStatus || null;
     this._onRecordings = cfg.onRecordings || null;
+    this._onAvatars = cfg.onAvatars || null;
+    this._onAvatarStatus = cfg.onAvatarStatus || null;
     this._onNodeStatus = cfg.onNodeStatus || null;
     this._onRelayState = cfg.onRelayState || null;
     this._onXrPose = cfg.onXrPose || null;
+    this._onMotionBranch = cfg.onMotionBranch || null;
     this._onCmdError = cfg.onCmdError || null;
     this._onWatchdogTimeout = cfg.onWatchdogTimeout || null;
     this._onStats = cfg.onStats || null;
@@ -485,6 +501,7 @@ export class RelayClient {
         buffer: e.buffer,
         header: e.header,
         parsed: e.parsed || null,
+        arrivedMs: e.arrivedMs,
       }));
     }
     const out = [];
@@ -764,6 +781,14 @@ export class RelayClient {
         this._clearMatchingWatchdogs(RECORDINGS_KEYS, RECORDINGS_CMDS);
         if (this._onRecordings) this._onRecordings(msg);
         break;
+      case 'avatars':
+        this._clearMatchingWatchdogs(AVATARS_KEYS, AVATARS_CMDS);
+        if (this._onAvatars) this._onAvatars(msg);
+        break;
+      case 'avatar_status':
+        this._clearMatchingWatchdogs(AVATAR_STATUS_KEYS, AVATAR_STATUS_CMDS);
+        if (this._onAvatarStatus) this._onAvatarStatus(msg);
+        break;
       case 'node_status':
         if (this._onNodeStatus) this._onNodeStatus(msg);
         break;
@@ -772,6 +797,9 @@ export class RelayClient {
         break;
       case 'xr_pose':
         if (this._onXrPose) this._onXrPose(msg);
+        break;
+      case 'motion_branch':
+        if (this._onMotionBranch) this._onMotionBranch(msg);
         break;
       case 'cmd_error':
         this._clearWatchdogsForCmd(msg.cmd);
@@ -905,6 +933,40 @@ export class RelayClient {
     return this.send(cmd, opts);
   }
 
+  setEnhance(enhanceOpts = {}, opts) {
+    const o = typeof enhanceOpts === 'boolean' ? { enabled: enhanceOpts } : (enhanceOpts || {});
+    const cmd = { cmd: 'set_enhance', enabled: Boolean(o.enabled) };
+    const holeFill = o.hole_fill_px ?? o.holeFillPx;
+    if (holeFill !== undefined && holeFill !== null) {
+      cmd.hole_fill_px = Math.max(0, Math.min(5, Math.round(Number(holeFill))));
+    }
+    const smoothSigma = o.smooth_sigma ?? o.smoothSigma;
+    if (smoothSigma !== undefined && smoothSigma !== null) {
+      cmd.smooth_sigma = Math.max(0, Math.min(150, Number(smoothSigma)));
+    }
+    return this.send(cmd, opts);
+  }
+
+  spawnBranch(branchOpts = {}, opts) {
+    const o = branchOpts || {};
+    const cmd = { cmd: 'spawn_branch' };
+    if (o.count !== undefined && o.count !== null) {
+      cmd.count = Math.max(1, Math.min(3, Math.round(Number(o.count))));
+    }
+    if (typeof o.style === 'string' && o.style.length > 0) {
+      cmd.style = o.style;
+    }
+    const horizon = o.horizon_s ?? o.horizonS;
+    if (horizon !== undefined && horizon !== null) {
+      cmd.horizon_s = Math.max(0.5, Math.min(12.0, Number(horizon)));
+    }
+    return this.send(cmd, opts);
+  }
+
+  clearBranches(opts) {
+    return this.send({ cmd: 'clear_branches' }, opts);
+  }
+
   nodeAdmin(sensor, action, opts) {
     const cmd = { cmd: 'node_admin', action };
     if (sensor !== undefined && sensor !== null) cmd.sensor = sensor;
@@ -970,6 +1032,48 @@ export class RelayClient {
       { cmd: 'delete_recording', id },
       { watchdogKey: 'recordings', ...(opts || {}) }
     );
+  }
+
+  listAvatars(opts = {}) {
+    return this.send(
+      { cmd: 'list_avatars' },
+      { watchdogKey: 'avatars', ...(opts || {}) }
+    );
+  }
+
+  fitAvatar(fitOpts = {}, opts = {}) {
+    const o = fitOpts || {};
+    const takeId = o.take_id ?? o.takeId;
+    const cmd = { cmd: 'fit_avatar', take_id: takeId != null ? String(takeId) : '' };
+    if (typeof o.name === 'string' && o.name.trim()) cmd.name = o.name.trim();
+    if (typeof o.backend === 'string' && o.backend.trim()) cmd.backend = o.backend.trim();
+    const maxFrames = o.max_frames ?? o.maxFrames;
+    if (maxFrames !== undefined && maxFrames !== null && Number.isFinite(Number(maxFrames))) {
+      cmd.max_frames = Math.max(1, Math.round(Number(maxFrames)));
+    }
+    return this.send(
+      cmd,
+      { watchdogKey: 'avatar_status', timeoutMs: 10000, ...(opts || {}) }
+    );
+  }
+
+  selectAvatar(id, opts) {
+    return this.send(
+      { cmd: 'select_avatar', id: id ? String(id) : null },
+      opts
+    );
+  }
+
+  deleteAvatar(id, opts = {}) {
+    return this.send(
+      { cmd: 'delete_avatar', id: String(id) },
+      { watchdogKey: 'avatars', ...(opts || {}) }
+    );
+  }
+
+  setClientTier(tier, opts) {
+    const norm = tier === 'standalone' ? 'standalone' : 'high';
+    return this.send({ cmd: 'set_client_tier', tier: norm }, opts);
   }
 
   sendXrPose(pose, opts) {
@@ -1090,5 +1194,35 @@ export class RelayClient {
       return ab.slice(start, end + 1);
     }
     return ab;
+  }
+
+  async fetchAvatars({ signal } = {}) {
+    const doFetch = this._getFetch();
+    const init = signal ? { signal } : undefined;
+    const res = await doFetch(`${this._httpBase}/avatars`, init);
+    if (!res.ok) {
+      throw new Error(`Failed to list avatars (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    if (Array.isArray(data)) return data;
+    if (data && Array.isArray(data.items)) return data.items;
+    if (data && Array.isArray(data.avatars)) return data.avatars;
+    return [];
+  }
+
+  async fetchAvatarCpg(id, tier = 'high', { signal } = {}) {
+    const doFetch = this._getFetch();
+    const normTier = tier === 'standalone' ? 'standalone' : 'high';
+    const url = `${this._httpBase}/avatars/${encodeURIComponent(String(id))}?tier=${encodeURIComponent(normTier)}`;
+    const init = signal ? { signal } : undefined;
+    const res = await doFetch(url, init);
+    if (!res.ok) {
+      throw new Error(`Failed to download avatar (HTTP ${res.status})`);
+    }
+    return res.arrayBuffer();
+  }
+
+  avatarPlyUrl(id) {
+    return `${this._httpBase}/avatars/${encodeURIComponent(String(id))}.ply`;
   }
 }

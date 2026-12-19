@@ -3,6 +3,9 @@ __pycache__/
 takes/
 # scene recordings (viewer Record button; served over HTTP)
 recordings/
+# fitted 3DGS human avatars (served over HTTP /avatars)
+avatars/
+*.cpg1
 *.glb
 *.ply
 # per-device camera intrinsics (nodes now send them on connect)

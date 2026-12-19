@@ -380,6 +380,136 @@ export function bindDirectOutputUniforms(gl, u, directOutput = false, exposure =
   }
 }
 
+// Radial World Morph shader snippet (5 presets: 0=real, 1=obsidian, 2=blueprint,
+// 3=void, 4=mist) expanding smoothly outward from the subject's feet (uMorphOrigin).
+export const WORLD_MORPH_GLSL = `
+uniform int uMorphPreset;
+uniform int uMorphPrevPreset;
+uniform float uMorphWaveRadius;
+uniform float uMorphWaveWidth;
+uniform float uMorphAmount;
+uniform vec2 uMorphOrigin;
+
+vec3 evalWorldMorphStyle(int presetId, vec3 baseCol, vec3 wp, vec3 N, vec3 V, float distFromFoot) {
+  if (presetId <= 0) return baseCol;
+  float luma = dot(baseCol, vec3(0.2126, 0.7152, 0.0722));
+  float ndv = clamp(abs(dot(N, V)), 0.0, 1.0);
+  float fres = pow(max(1.0 - ndv, 1e-6), 3.0);
+
+  if (presetId == 1) {
+    // Obsidian: dark volcanic basalt monolith with cool specular rim.
+    vec3 dark = mix(vec3(0.008, 0.011, 0.016), baseCol * 0.16, 0.55);
+    float sheen = fres * 0.22 + pow(max(dot(N, safeNormalize(vec3(0.4, 0.85, 0.3), N)), 0.0), 32.0) * 0.18;
+    return dark + vec3(0.24, 0.34, 0.48) * sheen;
+  }
+  if (presetId == 2) {
+    // Blueprint: architectural glowing cyan wireframe / metric contour grid.
+    // Mask each grid axis by normal alignment so horizontal floors (N.y ~ 1)
+    // only draw X/Z blueprint lines rather than flooding on the y == 0 plane.
+    vec3 axisMask = 1.0 - smoothstep(vec3(0.25), vec3(0.85), abs(N));
+
+    vec3 gFine = abs(fract(wp * 4.0 - 0.5) - 0.5);
+    vec3 fw = max(fwidth(wp * 4.0), vec3(0.015));
+    vec3 lFine = (1.0 - smoothstep(vec3(0.0), fw * 1.45, gFine)) * axisMask;
+    lFine *= (1.0 - smoothstep(0.28, 0.72, fw));
+    float fineGrid = max(lFine.x, max(lFine.y, lFine.z));
+
+    vec3 gMajor = abs(fract(wp - 0.5) - 0.5);
+    vec3 fwM = max(fwidth(wp), vec3(0.008));
+    vec3 lMajor = (1.0 - smoothstep(vec3(0.0), fwM * 1.65, gMajor)) * axisMask;
+    lMajor *= (1.0 - smoothstep(0.32, 0.80, fwM));
+    float majorGrid = max(lMajor.x, max(lMajor.y, lMajor.z));
+
+    vec3 navy = vec3(0.008, 0.028, 0.068) + vec3(0.015, 0.055, 0.115) * clamp(luma * 2.2, 0.0, 1.0);
+    vec3 cyan = vec3(0.10, 0.74, 1.00);
+    return navy + cyan * (fineGrid * 0.28 + majorGrid * 0.78 + fres * 0.35);
+  }
+  if (presetId == 3) {
+    // Void: deep starfield void keeping only floor contact glow around feet.
+    float contactGlow = exp(-distFromFoot * distFromFoot / 0.85) * exp(-abs(wp.y) * 3.0);
+    float ring = exp(-pow((distFromFoot - 0.72) / 0.06, 2.0)) * exp(-abs(wp.y) * 6.0);
+    float starHash = hash21(floor(wp.xz * 12.0 + vec2(wp.y * 7.0)));
+    float stars = step(0.992, starHash) * smoothstep(1.2, 4.0, distFromFoot) * 0.45;
+    return vec3(0.002, 0.003, 0.006) +
+           vec3(0.14, 0.44, 0.72) * (contactGlow * 0.18 + ring * 0.36) +
+           vec3(0.75, 0.86, 1.00) * stars;
+  }
+  // Preset 4: Mist (ethereal atmospheric translucent silver-blue mist).
+  float hFade = exp(-max(wp.y, 0.0) * 0.55);
+  float distVeil = 1.0 - exp(-distFromFoot * 0.38);
+  vec3 mistTone = mix(vec3(0.12, 0.18, 0.26), vec3(0.28, 0.38, 0.50), clamp(luma * 1.4 + fres * 0.4, 0.0, 1.0));
+  return mix(baseCol * 0.45, mistTone, clamp(0.45 + 0.45 * distVeil, 0.0, 0.92)) * (0.65 + 0.35 * hFade);
+}
+
+vec3 applyWorldMorph(vec3 baseCol, vec3 wp, vec3 N, vec3 V) {
+  float amt = clamp(uMorphAmount, 0.0, 1.0);
+  if (amt <= 0.001 || (uMorphPreset <= 0 && uMorphPrevPreset <= 0)) {
+    return baseCol;
+  }
+  float dFoot = length(wp.xz - uMorphOrigin);
+  float w = max(uMorphWaveWidth, 0.05);
+  float inside = 1.0 - smoothstep(uMorphWaveRadius - w, uMorphWaveRadius + w, dFoot);
+
+  vec3 cPrev = evalWorldMorphStyle(uMorphPrevPreset, baseCol, wp, N, V, dFoot);
+  vec3 cNext = evalWorldMorphStyle(uMorphPreset, baseCol, wp, N, V, dFoot);
+  vec3 morphed = mix(cPrev, cNext, inside);
+
+  // Luminous wavefront pulse ring while the radial transition is sweeping outward.
+  float activeWave = step(0.02, uMorphWaveRadius) * (1.0 - smoothstep(12.0, 16.0, uMorphWaveRadius));
+  float ring = exp(-pow((dFoot - uMorphWaveRadius) / max(w * 0.38, 0.04), 2.0)) * activeWave;
+  vec3 ringCol = (uMorphPreset == 2) ? vec3(0.22, 0.88, 1.0) : vec3(0.45, 0.78, 1.0);
+  morphed += ringCol * (ring * 0.42);
+
+  return mix(baseCol, morphed, amt);
+}
+
+vec3 evalSkyMorphStyle(int presetId, vec3 baseSky, vec3 dir) {
+  if (presetId <= 0) return baseSky;
+  if (presetId == 1) return baseSky * vec3(0.45, 0.50, 0.62);
+  if (presetId == 2) {
+    float elev = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(vec3(0.012, 0.042, 0.095), vec3(0.005, 0.018, 0.045), elev);
+  }
+  if (presetId == 3) {
+    vec2 cell = floor(dir.xz / max(abs(dir.y) + 0.35, 0.35) * 42.0);
+    float s = step(0.993, hash21(cell)) * smoothstep(0.02, 0.35, dir.y);
+    return vec3(0.001, 0.002, 0.004) + vec3(0.75, 0.85, 1.0) * (s * 0.42);
+  }
+  return mix(baseSky, vec3(0.11, 0.16, 0.23), 0.55);
+}
+
+vec3 applySkyWorldMorph(vec3 baseSky, vec3 dir) {
+  float amt = clamp(uMorphAmount, 0.0, 1.0);
+  if (amt <= 0.001 || (uMorphPreset <= 0 && uMorphPrevPreset <= 0)) {
+    return baseSky;
+  }
+  float skyBlend = clamp(uMorphWaveRadius / 12.0, 0.0, 1.0);
+  vec3 cPrev = evalSkyMorphStyle(uMorphPrevPreset, baseSky, dir);
+  vec3 cNext = evalSkyMorphStyle(uMorphPreset, baseSky, dir);
+  return mix(baseSky, mix(cPrev, cNext, skyBlend), amt);
+}
+`;
+
+export const DEFAULT_WORLD_MORPH = {
+  presetId: 0,
+  prevPresetId: 0,
+  waveRadius: 0.0,
+  waveWidth: 0.55,
+  morphAmount: 0.0,
+  originX: 0.0,
+  originZ: 0.0,
+};
+
+export function bindWorldMorphUniforms(gl, u, morph = null) {
+  const m = morph || DEFAULT_WORLD_MORPH;
+  if (u.uMorphPreset != null) gl.uniform1i(u.uMorphPreset, m.presetId | 0);
+  if (u.uMorphPrevPreset != null) gl.uniform1i(u.uMorphPrevPreset, m.prevPresetId | 0);
+  if (u.uMorphWaveRadius != null) gl.uniform1f(u.uMorphWaveRadius, m.waveRadius ?? 0.0);
+  if (u.uMorphWaveWidth != null) gl.uniform1f(u.uMorphWaveWidth, m.waveWidth ?? 0.55);
+  if (u.uMorphAmount != null) gl.uniform1f(u.uMorphAmount, m.morphAmount ?? 0.0);
+  if (u.uMorphOrigin != null) gl.uniform2f(u.uMorphOrigin, m.originX ?? 0.0, m.originZ ?? 0.0);
+}
+
 export function bindLightingUniforms(gl, u, lighting = DEFAULT_LIGHTING) {
   const L = lighting || DEFAULT_LIGHTING;
   const f1 = (k, v) => { if (u[k] != null) gl.uniform1f(u[k], v); };

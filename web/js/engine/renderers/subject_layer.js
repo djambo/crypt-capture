@@ -1179,7 +1179,9 @@ export class SubjectLayer {
       if (rec.frame.kind === 'depth' && (!rec.calib || !rec.calib.xyTable)) continue;
       active.push(rec);
       total += rec.frame.count | 0;
-      if (rec.frame.rgb && rec.frame.rgb.length >= rec.frame.count * 3) anyRgb = true;
+      if ((rec.frame.rgb && rec.frame.rgb.length >= rec.frame.count * 3) || rec.frame.colorBitmap) {
+        anyRgb = true;
+      }
     }
     if (total <= 0) {
       return { positions: new Float32Array(0), rgb: null, count: 0 };
@@ -1204,10 +1206,10 @@ export class SubjectLayer {
       remainingTotal -= n;
       if (quota <= 0) continue;
 
-      const srcRgb = (f.rgb && f.rgb.length >= n * 3) ? f.rgb : null;
       const takeAll = quota >= n;
 
       if (f.kind === 'xyz') {
+        const srcRgb = (f.rgb && f.rgb.length >= n * 3) ? f.rgb : null;
         const sp = f.positions;
         const m = captureMat;
         for (let k = 0; k < quota && out < budget; k++) {
@@ -1235,6 +1237,7 @@ export class SubjectLayer {
         }
       } else {
         if (f.depthGrid && !f.u) ensureDepthGridSparseLocal(f);
+        const srcRgb = (f.rgb && f.rgb.length >= n * 3) ? f.rgb : null;
         const xyT = rec.calib.xyTable;
         const xy = xyT.xy;
         const xyW = xyT.width;

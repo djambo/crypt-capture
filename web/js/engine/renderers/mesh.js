@@ -20,10 +20,12 @@ import {
   DIRECT_OUT_GLSL,
   HEADER,
   LIGHTING_GLSL,
+  WORLD_MORPH_GLSL,
   MAX_SHADER_SENSORS,
   UNPROJECT_UNIFORMS,
   bindDirectOutputUniforms,
   bindLightingUniforms,
+  bindWorldMorphUniforms,
 } from '../shader_common.js';
 import {
   DEFAULT_RENDER_OPTIONS,
@@ -127,6 +129,7 @@ export const MESH_FS = `${HEADER}
 ${COMMON_MATH}
 ${COLOR_MODE_GLSL}
 ${LIGHTING_GLSL}
+${WORLD_MORPH_GLSL}
 ${SURFACE_COLOR_GLSL}
 ${DIRECT_OUT_GLSL}
 
@@ -214,6 +217,7 @@ void main() {
     uTime,
     ndotl
   );
+  col = applyWorldMorph(col, vWorldPos, nrm, V);
 
   if (uPass == 1) {
     float border = clamp(vMeta.y * 255.0 / max(uFuseFeather, 1.0), 0.0, 1.0);
@@ -1606,6 +1610,7 @@ export function drawMeshPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS, pass
     }
 
     bindLightingUniforms(gl, u, ctx.lighting);
+    bindWorldMorphUniforms(gl, u, opts.worldMorph || null);
     bindDirectOutputUniforms(gl, u, ctx.directOutput, ctx.exposure ?? 1.0);
 
     let slot = 0;

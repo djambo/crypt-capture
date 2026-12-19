@@ -287,6 +287,7 @@ export class EnvironmentLayer {
       repelStrength: opts.repelStrength ?? 0.0,
       depthMinM: opts.depthMinM ?? 0.8,
       depthMaxM: opts.depthMaxM ?? 3.5,
+      worldMorph: opts.worldMorph || null,
     };
   }
 

@@ -301,6 +301,106 @@
         </section>
 
         <section class="ctrl-section">
+          <button type="button" id="btnAvatarToggle" class="disclosure-btn" aria-expanded="false" aria-controls="avatarBody">
+            <span class="disclosure-btn__title">3DGS Avatar</span>
+            <span id="avatarMeta" class="disclosure-btn__meta">Off</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="avatarBody" class="disclosure-body" hidden>
+            <div class="opt-grid opt-grid--3" role="group" aria-label="3DGS avatar mode">
+              <button type="button" class="opt-btn" data-avatar-mode="off" aria-pressed="true" title="Show only the captured subject cloud">Off</button>
+              <button type="button" class="opt-btn" data-avatar-mode="hybrid" aria-pressed="false" title="Keep live captured depth in front and fill occluded regions with the rigged 3DGS avatar">Hybrid Fill</button>
+              <button type="button" class="opt-btn" data-avatar-mode="avatar" aria-pressed="false" title="Render only the rigged 3DGS avatar in place of the captured subject cloud">Avatar Only</button>
+            </div>
+
+            <div class="ctrl-group">
+              <div id="lblAvatarTier" class="ctrl-label">Quality Tier</div>
+              <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblAvatarTier">
+                <button type="button" class="opt-btn" data-avatar-tier="auto" aria-pressed="true" title="Pick Standalone on mobile and WebXR headsets, High on desktop">Auto</button>
+                <button type="button" class="opt-btn" data-avatar-tier="standalone" aria-pressed="false" title="Compact watertight LOD for Quest, Pixel Fold, and mobile WebXR">Standalone</button>
+                <button type="button" class="opt-btn" data-avatar-tier="high" aria-pressed="false" title="Full-detail LOD for desktop, PCVR, and Vision Pro">High</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <label for="selectAvatar" class="ctrl-label">Avatar</label>
+              <div class="input-row">
+                <div class="select-wrap select-wrap--full">
+                  <select id="selectAvatar" class="select-input">
+                    <option value="">No avatar available</option>
+                  </select>
+                  <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <polyline points="4 6 8 10 12 6"></polyline>
+                  </svg>
+                </div>
+                <button type="button" id="btnAvatarExportPly" class="opt-btn" title="Download the selected avatar as a standard 3DGS .ply file" hidden>Export .ply</button>
+              </div>
+              <p id="avatarStatusText" class="status-note">No avatar loaded.</p>
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderAvatarOpacity" class="slider-label">Opacity</label>
+                <span id="valAvatarOpacity" class="slider-val">100%</span>
+              </div>
+              <input type="range" id="sliderAvatarOpacity" class="range-input" min="0" max="1" step="0.02" value="1">
+            </div>
+
+            <div id="avatarBiasRow" class="slider-field" hidden title="Push the 3DGS avatar slightly behind observed depth so live Kinect surfaces win without z-fighting.">
+              <div class="slider-head">
+                <label for="sliderAvatarBias" class="slider-label">Hybrid Bias</label>
+                <span id="valAvatarBias" class="slider-val">18 mm</span>
+              </div>
+              <input type="range" id="sliderAvatarBias" class="range-input" min="0" max="60" step="1" value="18">
+            </div>
+
+            <div id="avatarFitGroup" class="ctrl-group" hidden>
+              <label for="selectAvatarTake" class="ctrl-label">Fit from Take</label>
+              <div class="input-row">
+                <div class="select-wrap select-wrap--full">
+                  <select id="selectAvatarTake" class="select-input">
+                    <option value="">No saved takes</option>
+                  </select>
+                  <svg class="select-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <polyline points="4 6 8 10 12 6"></polyline>
+                  </svg>
+                </div>
+                <button type="button" id="btnAvatarFit" class="opt-btn action-btn" title="Fit a canonical rigged 3DGS avatar from the selected saved take">Fit</button>
+              </div>
+              <p id="avatarFitNote" class="status-note" hidden></p>
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnWorldMorphToggle" class="disclosure-btn" aria-expanded="false" aria-controls="worldMorphBody">
+            <span class="disclosure-btn__title">World Morph</span>
+            <span id="worldMorphMeta" class="disclosure-btn__meta">Real</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="worldMorphBody" class="disclosure-body" hidden>
+            <div class="opt-grid opt-grid--3" role="group" aria-label="World morph preset">
+              <button type="button" class="opt-btn" data-world-morph="real" aria-pressed="true">Real</button>
+              <button type="button" class="opt-btn" data-world-morph="obsidian" aria-pressed="false">Obsidian</button>
+              <button type="button" class="opt-btn" data-world-morph="blueprint" aria-pressed="false">Blueprint</button>
+              <button type="button" class="opt-btn" data-world-morph="void" aria-pressed="false">Void</button>
+              <button type="button" class="opt-btn" data-world-morph="mist" aria-pressed="false">Mist</button>
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderWorldMorph" class="slider-label">Morph Amount</label>
+                <span id="valWorldMorph" class="slider-val">100%</span>
+              </div>
+              <input type="range" id="sliderWorldMorph" class="range-input" min="0" max="1" step="0.02" value="1">
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
           <button type="button" id="btnParticlesToggle" class="disclosure-btn" aria-expanded="false" aria-controls="particlesBody">
             <span class="disclosure-btn__title">Particles</span>
             <span id="particlesMeta" class="disclosure-btn__meta">Off</span>
@@ -752,6 +852,10 @@
             </div>
             <input type="range" id="sliderDenoise" class="range-input" min="0" max="8" step="1" value="2">
           </div>
+          <button type="button" id="btnPcDepthEnhance" class="opt-btn toggle-btn toggle-btn--full" aria-pressed="false" hidden title="Runs the fast PC-side outlier, hole-fill, and bilateral filter on live ToF depth. Off by default for zero-copy CPV4.">
+            <span class="toggle-pip" aria-hidden="true"></span>
+            <span>ToF Depth Denoise (PC)</span>
+          </button>
           <div class="slider-field" title="Trim N pixels off the subject silhouette to remove mixed-depth wall fringe (0 = off; above 2 trims fine detail).">
             <div class="slider-head">
               <label for="sliderErode" class="slider-label">Edge Trim</label>
@@ -1001,6 +1105,102 @@
         </section>
 
         <section class="ctrl-section">
+          <button type="button" id="btnTimeSculptToggle" class="disclosure-btn" aria-expanded="false" aria-controls="timeSculptBody">
+            <span class="disclosure-btn__title">Time Sculpt &amp; Echoes</span>
+            <span id="timeSculptMeta" class="disclosure-btn__meta">Off</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="timeSculptBody" class="disclosure-body" hidden>
+            <div class="opt-grid opt-grid--2">
+              <button type="button" id="btnTimeTrailToggle" class="opt-btn toggle-btn" aria-pressed="false" title="Capture chronophotography 3D volumetric motion trails">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>3D Trails</span>
+              </button>
+              <button type="button" id="btnTimeFreezeToggle" class="opt-btn toggle-btn" aria-pressed="false" title="Freeze live capture while echoes continue playing">
+                <span class="toggle-pip" aria-hidden="true"></span>
+                <span>Time Freeze</span>
+              </button>
+            </div>
+            <div class="ctrl-group">
+              <div id="lblTrailStyle" class="ctrl-label">Trail Style</div>
+              <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblTrailStyle">
+                <button type="button" class="opt-btn" data-trail-style="hologram" aria-pressed="true">Hologram</button>
+                <button type="button" class="opt-btn" data-trail-style="marble" aria-pressed="false">Marble</button>
+                <button type="button" class="opt-btn" data-trail-style="ghost" aria-pressed="false">Ghost</button>
+              </div>
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderTrailGhosts" class="slider-label">Trail Ghosts</label>
+                <span id="valTrailGhosts" class="slider-val">6</span>
+              </div>
+              <input type="range" id="sliderTrailGhosts" class="range-input" min="2" max="12" step="1" value="6">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderTrailInterval" class="slider-label">Capture Interval</label>
+                <span id="valTrailInterval" class="slider-val">0.35 s</span>
+              </div>
+              <input type="range" id="sliderTrailInterval" class="range-input" min="0.1" max="1.5" step="0.05" value="0.35">
+            </div>
+            <div class="opt-grid opt-grid--2">
+              <button type="button" id="btnAddEcho" class="opt-btn action-btn" title="Layer a past time-shifted self echo into the room">Add Echo</button>
+              <button type="button" id="btnClearEchoes" class="opt-btn">Clear Echoes</button>
+            </div>
+            <p id="echoStatusText" class="status-note">No active echoes.</p>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderEchoSpeed" class="slider-label">Echo Speed</label>
+                <span id="valEchoSpeed" class="slider-val">1.00&times;</span>
+              </div>
+              <input type="range" id="sliderEchoSpeed" class="range-input" min="0.25" max="2" step="0.05" value="1">
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderEchoOpacity" class="slider-label">Echo Opacity</label>
+                <span id="valEchoOpacity" class="slider-val">78%</span>
+              </div>
+              <input type="range" id="sliderEchoOpacity" class="range-input" min="0.1" max="1" step="0.02" value="0.78">
+            </div>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnParallelPathsToggle" class="disclosure-btn" aria-expanded="false" aria-controls="parallelPathsBody">
+            <span class="disclosure-btn__title">Parallel Paths</span>
+            <span id="parallelPathsMeta" class="disclosure-btn__meta">Idle</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="parallelPathsBody" class="disclosure-body" hidden>
+            <div class="btn-row">
+              <button type="button" id="btnForkClones" class="opt-btn action-btn btn-row__grow" title="Spawn counterfactual volumetric clones branching from your live pose (B)">Fork Clones (B)</button>
+              <button type="button" id="btnClearClones" class="opt-btn">Clear</button>
+            </div>
+            <div class="ctrl-group">
+              <div id="lblCloneCount" class="ctrl-label">Clone Count</div>
+              <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblCloneCount">
+                <button type="button" class="opt-btn" data-clone-count="1" aria-pressed="false">1</button>
+                <button type="button" class="opt-btn" data-clone-count="2" aria-pressed="true">2</button>
+                <button type="button" class="opt-btn" data-clone-count="3" aria-pressed="false">3</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <div id="lblCloneStyle" class="ctrl-label">Clone Style</div>
+              <div class="opt-grid opt-grid--3" role="group" aria-labelledby="lblCloneStyle">
+                <button type="button" class="opt-btn" data-clone-style="real" aria-pressed="false">Real</button>
+                <button type="button" class="opt-btn" data-clone-style="hologram" aria-pressed="true">Hologram</button>
+                <button type="button" class="opt-btn" data-clone-style="dissolve" aria-pressed="false">Dissolve</button>
+              </div>
+            </div>
+            <p id="parallelPathsStatus" class="status-note">Press B or Fork Clones to branch counterfactual paths.</p>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
           <div class="section-head-row">
             <span id="lblSavedTakes" class="ctrl-label">Saved Takes</span>
             <button type="button" id="btnRefreshTakes" class="hud-btn hud-btn--xs" title="Refresh saved recordings from relay">Refresh</button>
@@ -1021,6 +1221,31 @@
               <span>Auto-Orbit</span>
             </button>
             <button type="button" id="btnResetCamera" class="opt-btn" title="Reset camera to default view (R)">Reset Camera</button>
+          </div>
+        </section>
+
+        <section class="ctrl-section">
+          <button type="button" id="btnPerspectiveToggle" class="disclosure-btn" aria-expanded="false" aria-controls="perspectiveBody">
+            <span class="disclosure-btn__title">Perspective (Out-of-Body)</span>
+            <span id="perspectiveMeta" class="disclosure-btn__meta">Free</span>
+            <svg class="disclosure-btn__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <polyline points="4 6 8 10 12 6"></polyline>
+            </svg>
+          </button>
+          <div id="perspectiveBody" class="disclosure-body" hidden>
+            <div class="opt-grid opt-grid--2" role="group" aria-label="Perspective mode">
+              <button type="button" class="opt-btn" data-perspective="free" aria-pressed="true">Free</button>
+              <button type="button" class="opt-btn" data-perspective="third_person" aria-pressed="false">3rd Person</button>
+              <button type="button" class="opt-btn" data-perspective="dollhouse" aria-pressed="false">Dollhouse</button>
+              <button type="button" class="opt-btn" data-perspective="echo_eyes" aria-pressed="false">Echo Eyes</button>
+            </div>
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="sliderDollhouseScale" class="slider-label">Dollhouse Scale</label>
+                <span id="valDollhouseScale" class="slider-val">0.25&times;</span>
+              </div>
+              <input type="range" id="sliderDollhouseScale" class="range-input" min="0.1" max="0.6" step="0.01" value="0.25">
+            </div>
           </div>
         </section>
 

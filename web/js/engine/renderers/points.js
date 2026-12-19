@@ -20,9 +20,11 @@ import {
   DIRECT_OUT_GLSL,
   HEADER,
   LIGHTING_GLSL,
+  WORLD_MORPH_GLSL,
   UNPROJECT_UNIFORMS,
   bindDirectOutputUniforms,
   bindLightingUniforms,
+  bindWorldMorphUniforms,
 } from '../shader_common.js';
 import {
   DEFAULT_RENDER_OPTIONS,
@@ -343,12 +345,14 @@ void main() {
 export const POINT_FS = `${HEADER}
 ${COMMON_MATH}
 ${LIGHTING_GLSL}
+${WORLD_MORPH_GLSL}
 ${DIRECT_OUT_GLSL}
 
 uniform int uColorMode;
 uniform float uHasNormals;
 uniform float uHasIr16;
 uniform float uIsDemo;
+uniform vec3 uCamPos;
 uniform mat3 uInvViewRot;
 
 in vec3 vColor;
@@ -399,6 +403,8 @@ void main() {
       float gain = uRoomBrightness * baseMul * evalRoomFactor() + evalSpotAndFlash(vWorldPos, nImpWorld);
       col = vColor * (dome * gain);
     }
+    vec3 Vfs = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+    col = applyWorldMorph(col, vWorldPos, wn, Vfs);
     fragColor = vec4(encodeSceneColor(col), 1.0);
   } else if (passKind == 1) {
     if (r2 > 1.0) discard;
@@ -712,6 +718,7 @@ export function drawPointPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS, pas
     }
 
     bindLightingUniforms(gl, u, ctx.lighting);
+    bindWorldMorphUniforms(gl, u, opts.worldMorph || null);
     bindDirectOutputUniforms(gl, u, ctx.directOutput, ctx.exposure ?? 1.0);
 
     for (let i = 0; i < items.length; i++) {

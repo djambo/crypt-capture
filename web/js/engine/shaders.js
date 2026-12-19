@@ -21,6 +21,7 @@ import {
   DIRECT_OUT_GLSL,
   UNPROJECT_UNIFORMS,
   LIGHTING_GLSL,
+  WORLD_MORPH_GLSL,
   MAX_SHADER_SENSORS,
 } from './shader_common.js';
 
@@ -47,6 +48,7 @@ void main() {
 export const SKY_FS = `${HEADER}
 ${COMMON_MATH}
 ${LIGHTING_GLSL}
+${WORLD_MORPH_GLSL}
 ${DIRECT_OUT_GLSL}
 in vec2 vNdc;
 out vec4 fragColor;
@@ -66,6 +68,7 @@ void main() {
   vec3 dir = safeNormalize(uInvViewRot * rayView, vec3(0.0, 0.0, -1.0));
 
   vec3 col = evalCyclorama(dir, uCamPos, uStageTint) * evalRoomFactor();
+  col = applySkyWorldMorph(col, dir);
   fragColor = vec4(encodeSceneColor(col), 1.0);
 }
 `;
@@ -90,6 +93,7 @@ void main() {
 export const FLOOR_FS = `${HEADER}
 ${COMMON_MATH}
 ${LIGHTING_GLSL}
+${WORLD_MORPH_GLSL}
 ${DIRECT_OUT_GLSL}
 in vec3 vWorldPos;
 out vec4 fragColor;
@@ -342,8 +346,10 @@ void main() {
   col *= (1.0 - clamp(ao, 0.0, 0.78));
 
   // Seamless distance fade into the exact cyclorama ray color (zero horizon seam).
+  col = applyWorldMorph(col, vWorldPos, N, V);
   vec3 viewRay = safeNormalize(vWorldPos - uCamPos, vec3(0.0, 0.0, -1.0));
   vec3 skyCol = evalCyclorama(viewRay, uCamPos, uStageTint) * roomFactor;
+  skyCol = applySkyWorldMorph(skyCol, viewRay);
   float fog = smoothstep(5.2, 24.0, r);
   fog = max(fog, smoothstep(14.0, 34.0, dist));
   col = mix(col, skyCol, fog);

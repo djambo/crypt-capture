@@ -424,7 +424,9 @@ def test_relay_state_and_node_status_lifecycle():
     root = tempfile.mkdtemp()
     try:
         srv = PreviewServer(rig_calib="", wire="cpv3",
-                            recordings_dir=root, scene_sync=False)
+                            recordings_dir=root,
+                            avatars_dir=os.path.join(root, "avatars"),
+                            scene_sync=False)
 
         # Connect viewer 1 over real WS handshake.
         v1_cli, v1_srv = socket.socketpair()
@@ -437,10 +439,12 @@ def test_relay_state_and_node_status_lifecycle():
         # Initial greeting includes relay_state with EMPTY settings (no defaults).
         m1 = v1.read_json()
         m2 = v1.read_json()
-        by_type = {m["type"]: m for m in (m1, m2)}
+        m3 = v1.read_json()
+        by_type = {m["type"]: m for m in (m1, m2, m3)}
         assert by_type["relay_state"] == {
             "type": "relay_state", "wire": "cpv3", "sensors": [], "settings": {}}
         assert by_type["recordings"] == {"type": "recordings", "items": []}
+        assert by_type["avatars"] == {"type": "avatars", "items": []}
 
         # Latch commands: only observed keys are stored.
         v1.send_json({"cmd": "set_ir", "enabled": True})
@@ -524,9 +528,9 @@ def test_relay_state_and_node_status_lifecycle():
         t_v2.start()
         v2 = _BufferedWsClient(v2_cli)
         v2.handshake()
-        greet = [v2.read_json() for _ in range(4)]
+        greet = [v2.read_json() for _ in range(5)]
         types = [m["type"] for m in greet]
-        assert types == ["sensor_calib", "node_status", "relay_state", "recordings"], types
+        assert types == ["sensor_calib", "node_status", "relay_state", "recordings", "avatars"], types
         assert greet[1] == {"type": "node_status", "sensor": 0, "event": "bg_captured"}
         assert greet[2]["settings"]["bg_margin_mm"] == 75
         assert greet[2]["settings"]["texture"] == {"enabled": True, "quality": 90}

@@ -63,6 +63,7 @@ uniform int uPass;          // 0 = receded opaque core, 1 = Gaussian blend
 uniform float uFlyingPixels;
 uniform float uHasNormals;
 uniform float uSplatScale;
+uniform float uSplatAniso;
 uniform float uSplatEps;
 uniform float uSplatBlend;
 uniform float uProjScale;
@@ -73,6 +74,7 @@ out vec3 vRgb;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec2 vMeta; // x=zMeters, y=ir16
+out vec3 vSplatFrame; // xy=minorAxis2D, z=invMinorScale
 
 void main() {
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -81,6 +83,7 @@ void main() {
   vWorldPos = vec3(0.0);
   vWorldNormal = vec3(0.0, 0.0, 1.0);
   vMeta = vec2(0.0);
+  vSplatFrame = vec3(1.0, 0.0, 1.0);
 
   if (aSplatSize <= 0.0) return;
   int flags = int(aFlags + 0.5);
@@ -111,8 +114,15 @@ void main() {
   vec4 clip = uProj * mv;
   if (mv.z >= -0.02 || clip.w <= 0.02) return;
 
+  float angStep = (uPreUnprojected > 0.5)
+    ? clamp(zMeters * 0.0022, 0.003, 0.014)
+    : (zMeters * max(uGridStep.x, uGridStep.y) / max(min(uFocal.x, uFocal.y), 120.0));
+  float safeSize = clamp(aSplatSize, 0.002, max(angStep * 1.65, 0.010));
+  float aniso = clamp(uSplatAniso, 0.0, 1.0);
+  float maxDiamM = 0.024;
+  float worldDiam = min(max(uSplatScale, 0.05) * safeSize, maxDiamM);
   float eyeZ = max(-mv.z, 0.05);
-  float px = max(uSplatScale, 0.05) * aSplatSize * uProjScale / eyeZ;
+  float px = worldDiam * uProjScale / eyeZ;
   float maxPx = min(96.0 * uDpr, uMaxPointSize);
   gl_PointSize = clamp(px, min(1.0, maxPx), maxPx);
   gl_Position = clip;
@@ -124,10 +134,18 @@ void main() {
     if (dot(wn, V) < 0.0) wn = -wn;
   }
 
+  vec3 nView = safeNormalize(mat3(uView) * wn, vec3(0.0, 0.0, 1.0));
+  vec2 tilt = vec2(nView.x, -nView.y);
+  float tiltLen = length(tilt);
+  vec2 minorDir = (tiltLen > 1e-4) ? (tilt / tiltLen) : vec2(1.0, 0.0);
+  float cosTilt = clamp(abs(nView.z), 0.55, 1.0);
+  float invMinor = mix(1.0, 1.0 / cosTilt, aniso * 0.80);
+
   vRgb = srgbToLinear(aRgb);
   vWorldPos = pWorld;
   vWorldNormal = wn;
   vMeta = vec2(zMeters, aIr16);
+  vSplatFrame = vec3(minorDir, invMinor);
 }
 `;
 
@@ -152,12 +170,17 @@ in vec3 vRgb;
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec2 vMeta;
+in vec3 vSplatFrame;
 
 out vec4 fragColor;
 
 void main() {
   vec2 c = gl_PointCoord * 2.0 - 1.0;
-  float r2 = dot(c, c);
+  vec2 minorDir = vSplatFrame.xy;
+  vec2 majorDir = vec2(-minorDir.y, minorDir.x);
+  float alongMinor = dot(c, minorDir) * vSplatFrame.z;
+  float alongMajor = dot(c, majorDir);
+  float r2 = alongMinor * alongMinor + alongMajor * alongMajor;
 
   float alpha = 1.0;
   if (uPass == 0) {
@@ -190,7 +213,6 @@ void main() {
     uTime,
     ndotl
   );
-
   fragColor = vec4(encodeSceneColor(col), alpha);
 }
 `;
@@ -792,6 +814,7 @@ export function drawSplatPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS, pas
     if (u.uTime != null) gl.uniform1f(u.uTime, ctx.time || 0.0);
 
     bindLightingUniforms(gl, u, ctx.lighting);
+    if (u.uSplatAniso != null) gl.uniform1f(u.uSplatAniso, opts.splatAniso ?? 0.0);
     bindDirectOutputUniforms(gl, u, ctx.directOutput, ctx.exposure ?? 1.0);
 
     for (let i = 0; i < items.length; i++) {

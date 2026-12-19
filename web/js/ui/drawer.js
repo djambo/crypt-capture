@@ -5,7 +5,7 @@
 
 import { getSensorStyle } from '../engine/palette.js';
 import { SUBJECT_PARTICLE_DEFAULTS, ENV_PARTICLE_DEFAULTS } from '../engine/particles.js';
-import { formatSyncOffset } from './hud.js';
+import { formatPointsShort, formatSyncOffset } from './hud.js';
 import { formatBytesMb, formatDurationMmSs, updateRangeFill } from './transport.js';
 
 export const TAB_IDS = ['scene', 'rig', 'align', 'takes', 'view'];
@@ -345,6 +345,59 @@ export function createDrawer(callbacks = {}) {
   const btnPtColorFromCloud = $('btnPtColorFromCloud');
   const btnPtLighting = $('btnPtLighting');
 
+  // 3DGS Avatar, Rig PC Depth Denoise & World Morph
+  const avatarMeta = $('avatarMeta');
+  const avatarModeButtons = Array.from(drawer.querySelectorAll('[data-avatar-mode]'));
+  const avatarTierButtons = Array.from(drawer.querySelectorAll('[data-avatar-tier]'));
+  const selectAvatar = $('selectAvatar');
+  const btnAvatarExportPly = $('btnAvatarExportPly');
+  const avatarStatusText = $('avatarStatusText');
+  const sliderAvatarOpacity = $('sliderAvatarOpacity');
+  const valAvatarOpacity = $('valAvatarOpacity');
+  const avatarBiasRow = $('avatarBiasRow');
+  const sliderAvatarBias = $('sliderAvatarBias');
+  const valAvatarBias = $('valAvatarBias');
+  const avatarFitGroup = $('avatarFitGroup');
+  const selectAvatarTake = $('selectAvatarTake');
+  const btnAvatarFit = $('btnAvatarFit');
+  const avatarFitNote = $('avatarFitNote');
+  const btnPcDepthEnhance = $('btnPcDepthEnhance');
+  const worldMorphMeta = $('worldMorphMeta');
+  const worldMorphButtons = Array.from(drawer.querySelectorAll('[data-world-morph]'));
+  const sliderWorldMorph = $('sliderWorldMorph');
+  const valWorldMorph = $('valWorldMorph');
+
+  // Time Sculpt & Echoes
+  const timeSculptMeta = $('timeSculptMeta');
+  const btnTimeTrailToggle = $('btnTimeTrailToggle');
+  const btnTimeFreezeToggle = $('btnTimeFreezeToggle');
+  const trailStyleButtons = Array.from(drawer.querySelectorAll('[data-trail-style]'));
+  const sliderTrailGhosts = $('sliderTrailGhosts');
+  const valTrailGhosts = $('valTrailGhosts');
+  const sliderTrailInterval = $('sliderTrailInterval');
+  const valTrailInterval = $('valTrailInterval');
+  const btnAddEcho = $('btnAddEcho');
+  const btnClearEchoes = $('btnClearEchoes');
+  const echoStatusText = $('echoStatusText');
+  const sliderEchoSpeed = $('sliderEchoSpeed');
+  const valEchoSpeed = $('valEchoSpeed');
+  const sliderEchoOpacity = $('sliderEchoOpacity');
+  const valEchoOpacity = $('valEchoOpacity');
+
+  // Parallel Paths
+  const parallelPathsMeta = $('parallelPathsMeta');
+  const btnForkClones = $('btnForkClones');
+  const btnClearClones = $('btnClearClones');
+  const cloneCountButtons = Array.from(drawer.querySelectorAll('[data-clone-count]'));
+  const cloneStyleButtons = Array.from(drawer.querySelectorAll('[data-clone-style]'));
+  const parallelPathsStatus = $('parallelPathsStatus');
+
+  // Perspective (Out-of-Body)
+  const perspectiveMeta = $('perspectiveMeta');
+  const perspectiveButtons = Array.from(drawer.querySelectorAll('[data-perspective]'));
+  const sliderDollhouseScale = $('sliderDollhouseScale');
+  const valDollhouseScale = $('valDollhouseScale');
+
   // Rig elements
   const inputRelayUrl = $('inputRelayUrl');
   const btnRelayConnect = $('btnRelayConnect');
@@ -570,6 +623,11 @@ export function createDrawer(callbacks = {}) {
     });
   }
 
+  bindDisclosure('btnAvatarToggle', 'avatarBody');
+  bindDisclosure('btnWorldMorphToggle', 'worldMorphBody');
+  bindDisclosure('btnTimeSculptToggle', 'timeSculptBody');
+  bindDisclosure('btnParallelPathsToggle', 'parallelPathsBody');
+  bindDisclosure('btnPerspectiveToggle', 'perspectiveBody');
   bindDisclosure('btnParticlesToggle', 'particlesBody');
   bindDisclosure('btnParticleTuningToggle', 'particleTuningBody');
   bindDisclosure('btnRenderTuningToggle', 'renderTuningBody');
@@ -636,6 +694,162 @@ export function createDrawer(callbacks = {}) {
       emitState({ [key]: !cur });
     });
   }
+
+  // --- 3DGS Avatar, PC Depth Denoise, World Morph, Time Sculpt, Parallel Paths, Perspective ---
+  let pcDepthEnhanceOn = false;
+  let activeEchoCount = 0;
+  let activeCloneCount = 0;
+  let avatarUi = {
+    items: [],
+    selectedId: '',
+    statusText: 'No avatar loaded.',
+    statusTone: '',
+    resolvedTier: 'high',
+    loadedCount: 0,
+    loading: false,
+    canExportPly: false,
+    canFit: false,
+    fitting: false,
+    fitNote: '',
+    fitTone: '',
+  };
+  let lastAvatarOptsSig = null;
+  let lastAvatarTakesSig = null;
+
+  for (const btn of avatarModeButtons) {
+    btn.addEventListener('click', () => {
+      emitState({ avatarMode: btn.dataset.avatarMode });
+    });
+  }
+  for (const btn of avatarTierButtons) {
+    btn.addEventListener('click', () => {
+      emitState({ avatarTier: btn.dataset.avatarTier });
+    });
+  }
+  selectAvatar.addEventListener('change', () => {
+    const chosen = selectAvatar.value;
+    if (callbacks.onSelectAvatar) callbacks.onSelectAvatar(chosen);
+    else emitState({ avatarId: chosen });
+  });
+  sliderAvatarOpacity.addEventListener('input', () => {
+    const v = Number.parseFloat(sliderAvatarOpacity.value);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderAvatarOpacity, valAvatarOpacity, v, (x) => `${Math.round(x * 100)}%`);
+    emitState({ avatarOpacity: v });
+  });
+  sliderAvatarBias.addEventListener('input', () => {
+    const mm = Number.parseFloat(sliderAvatarBias.value);
+    if (!Number.isFinite(mm)) return;
+    setSliderUi(sliderAvatarBias, valAvatarBias, mm, (x) => `${Math.round(x)} mm`);
+    emitState({ avatarDepthBiasM: mm / 1000 });
+  });
+  selectAvatarTake.addEventListener('change', () => {
+    syncAvatarFitButton();
+  });
+  btnAvatarFit.addEventListener('click', () => {
+    const takeId = selectAvatarTake.value;
+    if (!takeId || avatarUi.fitting) return;
+    if (callbacks.onFitAvatar) callbacks.onFitAvatar(takeId);
+  });
+  btnAvatarExportPly.addEventListener('click', () => {
+    const avatarId = selectAvatar.value || avatarUi.selectedId;
+    if (!avatarId) return;
+    if (callbacks.onExportAvatarPly) callbacks.onExportAvatarPly(avatarId);
+  });
+  btnPcDepthEnhance.addEventListener('click', () => {
+    pcDepthEnhanceOn = !pcDepthEnhanceOn;
+    btnPcDepthEnhance.setAttribute('aria-pressed', String(pcDepthEnhanceOn));
+    if (callbacks.onPcDepthEnhance) callbacks.onPcDepthEnhance(pcDepthEnhanceOn);
+  });
+
+  for (const btn of worldMorphButtons) {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.worldMorph;
+      emitState({ worldMorph: preset });
+      if (callbacks.onWorldMorph) callbacks.onWorldMorph(preset);
+    });
+  }
+  sliderWorldMorph.addEventListener('input', () => {
+    const v = Number.parseFloat(sliderWorldMorph.value);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderWorldMorph, valWorldMorph, v, (x) => `${Math.round(x * 100)}%`);
+    emitState({ worldMorphAmount: v });
+    if (callbacks.onWorldMorphAmount) callbacks.onWorldMorphAmount(v);
+  });
+
+  btnTimeTrailToggle.addEventListener('click', () => {
+    const next = !(lastState && lastState.timeTrailEnabled);
+    emitState({ timeTrailEnabled: next });
+  });
+  btnTimeFreezeToggle.addEventListener('click', () => {
+    const next = !(lastState && lastState.timeFreeze);
+    emitState({ timeFreeze: next });
+  });
+  for (const btn of trailStyleButtons) {
+    btn.addEventListener('click', () => emitState({ timeTrailStyle: btn.dataset.trailStyle }));
+  }
+  sliderTrailGhosts.addEventListener('input', () => {
+    const v = Number.parseInt(sliderTrailGhosts.value, 10);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderTrailGhosts, valTrailGhosts, v, (x) => String(Math.round(x)));
+    emitState({ timeTrailGhosts: v });
+  });
+  sliderTrailInterval.addEventListener('input', () => {
+    const v = Number.parseFloat(sliderTrailInterval.value);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderTrailInterval, valTrailInterval, v, (x) => `${x.toFixed(2)} s`);
+    emitState({ timeTrailInterval: v });
+  });
+  btnAddEcho.addEventListener('click', () => {
+    if (callbacks.onAddEcho) callbacks.onAddEcho();
+  });
+  btnClearEchoes.addEventListener('click', () => {
+    if (callbacks.onClearEchoes) callbacks.onClearEchoes();
+  });
+  sliderEchoSpeed.addEventListener('input', () => {
+    const v = Number.parseFloat(sliderEchoSpeed.value);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderEchoSpeed, valEchoSpeed, v, (x) => `${x.toFixed(2)}\u00d7`);
+    emitState({ echoSpeed: v });
+    if (callbacks.onEchoSettingsChange) callbacks.onEchoSettingsChange({ speed: v });
+  });
+  sliderEchoOpacity.addEventListener('input', () => {
+    const v = Number.parseFloat(sliderEchoOpacity.value);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderEchoOpacity, valEchoOpacity, v, (x) => `${Math.round(x * 100)}%`);
+    emitState({ echoOpacity: v });
+    if (callbacks.onEchoSettingsChange) callbacks.onEchoSettingsChange({ opacity: v });
+  });
+
+  btnForkClones.addEventListener('click', () => {
+    if (callbacks.onForkClones) callbacks.onForkClones();
+  });
+  btnClearClones.addEventListener('click', () => {
+    if (callbacks.onClearClones) callbacks.onClearClones();
+  });
+  for (const btn of cloneCountButtons) {
+    btn.addEventListener('click', () => {
+      const n = Number.parseInt(btn.dataset.cloneCount, 10);
+      if (Number.isFinite(n)) emitState({ parallelCloneCount: n });
+    });
+  }
+  for (const btn of cloneStyleButtons) {
+    btn.addEventListener('click', () => emitState({ parallelCloneStyle: btn.dataset.cloneStyle }));
+  }
+
+  for (const btn of perspectiveButtons) {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.perspective;
+      emitState({ perspectiveMode: mode });
+      if (callbacks.onPerspectiveChange) callbacks.onPerspectiveChange(mode);
+    });
+  }
+  sliderDollhouseScale.addEventListener('input', () => {
+    const v = Number.parseFloat(sliderDollhouseScale.value);
+    if (!Number.isFinite(v)) return;
+    setSliderUi(sliderDollhouseScale, valDollhouseScale, v, (x) => `${x.toFixed(2)}\u00d7`);
+    emitState({ dollhouseScale: v });
+  });
 
   for (const ref of stateSliderRefs) {
     ref.input.addEventListener('input', () => {
@@ -1207,6 +1421,211 @@ export function createDrawer(callbacks = {}) {
     syncAlignButtonsEnabled();
     syncEnvRenderVisibility();
     updateParticlesMeta();
+
+    // 3DGS Avatar, PC Depth Denoise, World Morph, Time Sculpt, Parallel Paths, Perspective UI sync
+    const avMode = state.avatarMode || 'off';
+    for (const btn of avatarModeButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.avatarMode === avMode));
+    }
+    const avTier = state.avatarTier || 'auto';
+    for (const btn of avatarTierButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.avatarTier === avTier));
+    }
+    setSliderUi(sliderAvatarOpacity, valAvatarOpacity, Number(state.avatarOpacity ?? 1), (x) => `${Math.round(x * 100)}%`);
+    setSliderUi(sliderAvatarBias, valAvatarBias, Number(state.avatarDepthBiasM ?? 0.018) * 1000, (x) => `${Math.round(x)} mm`);
+    avatarBiasRow.hidden = avMode !== 'hybrid';
+    avatarFitGroup.hidden = !isLive;
+    syncAvatarMetaAndControls(isLive, avMode);
+
+    btnPcDepthEnhance.hidden = !isLive;
+    btnPcDepthEnhance.setAttribute('aria-pressed', String(pcDepthEnhanceOn));
+
+    const wm = state.worldMorph || 'real';
+    for (const btn of worldMorphButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.worldMorph === wm));
+    }
+    const wmLabel = wm.charAt(0).toUpperCase() + wm.slice(1);
+    if (worldMorphMeta.textContent !== wmLabel) worldMorphMeta.textContent = wmLabel;
+    setSliderUi(sliderWorldMorph, valWorldMorph, Number(state.worldMorphAmount ?? 1), (x) => `${Math.round(x * 100)}%`);
+
+    btnTimeTrailToggle.setAttribute('aria-pressed', String(Boolean(state.timeTrailEnabled)));
+    btnTimeFreezeToggle.setAttribute('aria-pressed', String(Boolean(state.timeFreeze)));
+    const ts = state.timeTrailStyle || 'hologram';
+    for (const btn of trailStyleButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.trailStyle === ts));
+    }
+    setSliderUi(sliderTrailGhosts, valTrailGhosts, Number(state.timeTrailGhosts ?? 6), (x) => String(Math.round(x)));
+    setSliderUi(sliderTrailInterval, valTrailInterval, Number(state.timeTrailInterval ?? 0.35), (x) => `${x.toFixed(2)} s`);
+    setSliderUi(sliderEchoSpeed, valEchoSpeed, Number(state.echoSpeed ?? 1), (x) => `${x.toFixed(2)}\u00d7`);
+    setSliderUi(sliderEchoOpacity, valEchoOpacity, Number(state.echoOpacity ?? 0.78), (x) => `${Math.round(x * 100)}%`);
+    updateTimeSculptMeta();
+
+    const cc = Number(state.parallelCloneCount ?? 2);
+    for (const btn of cloneCountButtons) {
+      btn.setAttribute('aria-pressed', String(Number(btn.dataset.cloneCount) === cc));
+    }
+    const cs = state.parallelCloneStyle || 'hologram';
+    for (const btn of cloneStyleButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.cloneStyle === cs));
+    }
+
+    const pm = state.perspectiveMode || 'free';
+    for (const btn of perspectiveButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.perspective === pm));
+    }
+    const pmLabels = { free: 'Free', third_person: '3rd Person', dollhouse: 'Dollhouse', echo_eyes: 'Echo Eyes' };
+    const pmText = pmLabels[pm] || 'Free';
+    if (perspectiveMeta.textContent !== pmText) perspectiveMeta.textContent = pmText;
+    setSliderUi(sliderDollhouseScale, valDollhouseScale, Number(state.dollhouseScale ?? 0.25), (x) => `${x.toFixed(2)}\u00d7`);
+  }
+
+  function updateTimeSculptMeta() {
+    const parts = [];
+    if (lastState && lastState.timeTrailEnabled) parts.push('Trails');
+    if (lastState && lastState.timeFreeze) parts.push('Frozen');
+    if (activeEchoCount > 0) parts.push(`${activeEchoCount} Echo${activeEchoCount === 1 ? '' : 'es'}`);
+    const text = parts.length > 0 ? parts.join(' + ') : 'Off';
+    if (timeSculptMeta.textContent !== text) timeSculptMeta.textContent = text;
+  }
+
+  function syncAvatarFitButton() {
+    const isLive = Boolean(lastState && lastState.source === 'live');
+    const hasTake = Boolean(selectAvatarTake.value);
+    btnAvatarFit.disabled = !isLive || !avatarUi.canFit || Boolean(avatarUi.fitting) || !hasTake;
+    const label = avatarUi.fitting ? 'Fitting...' : 'Fit';
+    if (btnAvatarFit.textContent !== label) btnAvatarFit.textContent = label;
+  }
+
+  function syncAvatarTakeOptions() {
+    const sig = lastTakes.map((t) => `${t.id}\0${t.name || ''}\0${t.has_skeleton ? 1 : 0}`).join('\n');
+    if (sig === lastAvatarTakesSig) {
+      syncAvatarFitButton();
+      return;
+    }
+    lastAvatarTakesSig = sig;
+    const prev = selectAvatarTake.value;
+    selectAvatarTake.textContent = '';
+    if (lastTakes.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No saved takes';
+      selectAvatarTake.appendChild(opt);
+      selectAvatarTake.disabled = true;
+      syncAvatarFitButton();
+      return;
+    }
+    selectAvatarTake.disabled = false;
+    let preferred = '';
+    let hasPrev = false;
+    for (const item of lastTakes) {
+      const tid = String(item.id || '');
+      if (!tid) continue;
+      if (tid === prev) hasPrev = true;
+      if (!preferred && item.has_skeleton) preferred = tid;
+      const opt = document.createElement('option');
+      opt.value = tid;
+      opt.textContent = item.name || tid;
+      selectAvatarTake.appendChild(opt);
+    }
+    if (hasPrev) {
+      selectAvatarTake.value = prev;
+    } else if (preferred) {
+      selectAvatarTake.value = preferred;
+    } else if (selectAvatarTake.options.length > 0) {
+      selectAvatarTake.selectedIndex = 0;
+    }
+    syncAvatarFitButton();
+  }
+
+  function syncAvatarMetaAndControls(isLive, avMode) {
+    const tierLabel = avatarUi.resolvedTier === 'standalone' ? 'Standalone' : 'High';
+    let meta = 'Off';
+    if (avMode === 'hybrid' || avMode === 'avatar') {
+      const modeLabel = avMode === 'hybrid' ? 'Hybrid' : 'Avatar';
+      if (avatarUi.loading) {
+        meta = `${modeLabel} \u00b7 Loading`;
+      } else if (avatarUi.loadedCount > 0) {
+        meta = `${modeLabel} \u00b7 ${formatPointsShort(avatarUi.loadedCount)}`;
+      } else {
+        meta = `${modeLabel} \u00b7 ${tierLabel}`;
+      }
+    }
+    if (avatarMeta.textContent !== meta) avatarMeta.textContent = meta;
+
+    const items = Array.isArray(avatarUi.items) ? avatarUi.items : [];
+    const sig = items.map((it) => `${it.id}\0${it.name || ''}`).join('\n');
+    if (sig !== lastAvatarOptsSig) {
+      lastAvatarOptsSig = sig;
+      selectAvatar.textContent = '';
+      if (items.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = isLive ? 'No avatars fitted yet' : 'Demo avatar unavailable';
+        selectAvatar.appendChild(opt);
+        selectAvatar.disabled = true;
+      } else {
+        selectAvatar.disabled = items.length <= 1 && !isLive;
+        for (const it of items) {
+          const opt = document.createElement('option');
+          opt.value = String(it.id);
+          opt.textContent = it.name || String(it.id);
+          selectAvatar.appendChild(opt);
+        }
+      }
+    } else if (items.length === 0) {
+      const emptyLabel = isLive ? 'No avatars fitted yet' : 'Demo avatar unavailable';
+      if (selectAvatar.options[0] && selectAvatar.options[0].textContent !== emptyLabel) {
+        selectAvatar.options[0].textContent = emptyLabel;
+      }
+      selectAvatar.disabled = true;
+    } else {
+      selectAvatar.disabled = items.length <= 1 && !isLive;
+    }
+
+    const sel = avatarUi.selectedId || '';
+    if (items.some((it) => String(it.id) === sel)) {
+      if (selectAvatar.value !== sel) selectAvatar.value = sel;
+    } else if (items.length === 0) {
+      selectAvatar.value = '';
+    }
+
+    btnAvatarExportPly.hidden = !(isLive && avatarUi.canExportPly && Boolean(selectAvatar.value));
+    setNoteEl(avatarStatusText, avatarUi.statusText || 'No avatar loaded.', avatarUi.statusTone || '');
+    setNoteEl(avatarFitNote, avatarUi.fitNote || '', avatarUi.fitTone || '');
+    syncAvatarFitButton();
+  }
+
+  function setAvatarUi(patch = {}) {
+    if (!patch || typeof patch !== 'object') return;
+    avatarUi = { ...avatarUi, ...patch };
+    const isLive = Boolean(lastState && lastState.source === 'live');
+    const avMode = (lastState && lastState.avatarMode) || 'off';
+    avatarFitGroup.hidden = !isLive;
+    syncAvatarMetaAndControls(isLive, avMode);
+  }
+
+  function setPcDepthEnhance(enabled) {
+    pcDepthEnhanceOn = Boolean(enabled);
+    btnPcDepthEnhance.setAttribute('aria-pressed', String(pcDepthEnhanceOn));
+  }
+
+  function setEchoStatus(count, note = '') {
+    activeEchoCount = Math.max(0, count | 0);
+    const txt = note || (activeEchoCount > 0
+      ? `${activeEchoCount} active echo${activeEchoCount === 1 ? '' : 'es'} layered in room.`
+      : 'No active echoes.');
+    setNoteEl(echoStatusText, txt);
+    updateTimeSculptMeta();
+  }
+
+  function setParallelPathsStatus(count, note = '') {
+    activeCloneCount = Math.max(0, count | 0);
+    const meta = activeCloneCount > 0 ? `${activeCloneCount} Active` : 'Idle';
+    if (parallelPathsMeta.textContent !== meta) parallelPathsMeta.textContent = meta;
+    const txt = note || (activeCloneCount > 0
+      ? `${activeCloneCount} parallel clone${activeCloneCount === 1 ? '' : 's'} active.`
+      : 'Press B or Fork Clones to branch counterfactual paths.');
+    setNoteEl(parallelPathsStatus, txt);
   }
 
   function setRenderFallback(reason) {
@@ -1819,7 +2238,10 @@ export function createDrawer(callbacks = {}) {
   }
 
   function setRecordings(items, playbackInfo = null, emptyText = 'No recordings yet.') {
-    if (Array.isArray(items)) lastTakes = items;
+    if (Array.isArray(items)) {
+      lastTakes = items;
+      syncAvatarTakeOptions();
+    }
     if (playbackInfo) lastTakePlayback = { ...lastTakePlayback, ...playbackInfo };
 
     if (confirmDeleteId && !lastTakes.some((t) => t.id === confirmDeleteId)) {
@@ -2140,6 +2562,10 @@ export function createDrawer(callbacks = {}) {
     setXrState,
     setXrOffset,
     setFlashlightOn,
+    setAvatarUi,
+    setPcDepthEnhance,
+    setEchoStatus,
+    setParallelPathsStatus,
     getRelayUrlInput: () => inputRelayUrl.value.trim(),
   };
 }

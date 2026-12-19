@@ -40,7 +40,15 @@ import time
 
 import numpy as np
 
-from central import calib_session, calibration, recording, skeleton_fusion
+from central import (
+    avatar_3dgs,
+    calib_session,
+    calibration,
+    depth_enhance,
+    motion_branch,
+    recording,
+    skeleton_fusion,
+)
 from central.calib_session import CALIB_STATUS_EVERY_S
 from central.geometry import (
     _JPEG_DEC,
@@ -107,6 +115,9 @@ _RELAY_COMMANDS = (
     "reload_rig_calib", "clear_rig_calib",
     "record_start", "record_stop", "list_recordings",
     "delete_recording",
+    "set_enhance", "spawn_branch", "clear_branches",
+    "list_avatars", "fit_avatar", "select_avatar", "delete_avatar",
+    "set_client_tier",
 )
 
 RIG_CALIB_POLL_S = 1.0        # how often rig_calib.json mtime is checked
@@ -157,7 +168,11 @@ class PreviewServer:
                  temporal_denoise=None, spatial_denoise=None, workers=1,
                  wire="cpv1", tls_cert=None, tls_key=None,
                  scene_sync=True, scene_sync_timeout=0.036,
-                 web_dir=None, demo_dir=None):
+                 web_dir=None, demo_dir=None,
+                 enhance=False, enhance_hole_fill_px=2,
+                 enhance_smooth_sigma=25.0, depth_enhancer=None,
+                 motion_branch_engine=None, avatars_dir="avatars",
+                 avatar_fitter=None):
         self.calib = calib
         self.stride = stride
         self.max_points = max_points
@@ -198,6 +213,7 @@ class PreviewServer:
         self._lock = threading.Lock()
         self._clients = []                  # browser WebSocket sockets
         self._client_senders = {}           # conn -> ClientSender
+        self._client_tiers = {}             # conn -> "high" | "standalone"
         self._xr_sids = {}                  # conn -> small int id
         self._xr_sid_next = 0
         self._nodes = []                    # connected node TCP sockets
@@ -230,8 +246,36 @@ class PreviewServer:
         self.recordings_dir = recordings_dir
         self._recorder = recording.TakeRecorder(recordings_dir)
 
+        # Canonical rigged 3DGS avatar store + background fitter state.
+        self.avatars_dir = avatars_dir
+        self._avatar_store = avatar_3dgs.AvatarStore(avatars_dir)
+        self._avatar_fitter = avatar_fitter
+        self._avatar_fit_lock = threading.Lock()
+        self._avatar_fit_status = None
+
         # Cross-sensor skeleton fusion (central/skeleton_fusion.py).
         self._skeleton_fuser = skeleton_fusion.SkeletonFuser()
+
+        # Optional PC-side real-data depth enhancement (OFF by default so CPV4
+        # zero-copy pass-through stays untouched unless enabled).
+        if depth_enhancer is not None:
+            self._depth_enhancer = depth_enhancer
+        elif enhance:
+            self._depth_enhancer = depth_enhance.DepthEnhancer(
+                enabled=True,
+                hole_fill_px=enhance_hole_fill_px,
+                smooth_sigma=enhance_smooth_sigma,
+            )
+        else:
+            self._depth_enhancer = None
+        if self._depth_enhancer is not None and self._depth_enhancer.enabled:
+            self._latched_settings["enhance"] = self._depth_enhancer.config_dict()
+
+        # Counterfactual 3D motion branching engine (central/motion_branch.py).
+        self._motion_branch = (
+            motion_branch_engine if motion_branch_engine is not None
+            else motion_branch.MotionBranchEngine()
+        )
 
         # Scene-coherent broadcast (SceneBundler).
         self._bundler = (SceneBundler(self._flush_bundle,
@@ -316,6 +360,12 @@ class PreviewServer:
                                    "event": event})
         self._send_text(conn, self._relay_state_message())
         self._send_text(conn, self._recordings_message())
+        self._send_text(conn, self._avatars_message())
+        with self._avatar_fit_lock:
+            av_status = (dict(self._avatar_fit_status)
+                         if self._avatar_fit_status is not None else None)
+        if av_status is not None:
+            self._send_text(conn, av_status)
         status = self._recorder.status()
         if status is not None:
             self._send_text(conn, dict(status, type="record_status",
@@ -339,6 +389,7 @@ class PreviewServer:
             demo_dir=self.demo_dir,
             health_fn=self._health_payload,
             keep_alive=keep_alive,
+            avatars_dir=self.avatars_dir,
         )
 
     def _ws_reader(self, conn):
@@ -530,6 +581,22 @@ class PreviewServer:
                 self._send_text(conn, self._recordings_message())
             elif name == "delete_recording":
                 self._delete_recording(cmd)
+            elif name == "set_enhance":
+                self._on_set_enhance(cmd)
+            elif name == "spawn_branch":
+                self._on_spawn_branch(cmd)
+            elif name == "clear_branches":
+                self._on_clear_branches()
+            elif name == "list_avatars":
+                self._send_text(conn, self._avatars_message())
+            elif name == "fit_avatar":
+                self._on_fit_avatar(cmd, conn)
+            elif name == "select_avatar":
+                self._on_select_avatar(cmd, conn)
+            elif name == "delete_avatar":
+                self._on_delete_avatar(cmd)
+            elif name == "set_client_tier":
+                self._on_set_client_tier(cmd, conn)
             else:
                 self._start_calibration(cmd)
             return
@@ -550,6 +617,249 @@ class PreviewServer:
         if conn is not None:
             self._send_text(conn, {"type": "cmd_error", "cmd": name,
                                    "error": "unknown command"})
+
+    def _enhance_active(self):
+        enh = self._depth_enhancer
+        return enh is not None and bool(enh.enabled)
+
+    def _on_set_enhance(self, cmd):
+        """Handle browser `set_enhance` command and latch in relay_state."""
+        enabled = bool(cmd.get("enabled", False))
+        hole_fill_px = cmd.get("hole_fill_px")
+        smooth_sigma = cmd.get("smooth_sigma")
+        try:
+            hf = int(hole_fill_px) if hole_fill_px is not None else None
+        except (TypeError, ValueError):
+            hf = None
+        try:
+            ss = float(smooth_sigma) if smooth_sigma is not None else None
+            if ss is not None and not math.isfinite(ss):
+                ss = None
+        except (TypeError, ValueError):
+            ss = None
+        with self._lock:
+            if self._depth_enhancer is None:
+                self._depth_enhancer = depth_enhance.DepthEnhancer(
+                    enabled=enabled,
+                    hole_fill_px=2 if hf is None else hf,
+                    smooth_sigma=25.0 if ss is None else ss,
+                )
+            else:
+                self._depth_enhancer.configure(
+                    enabled=enabled,
+                    hole_fill_px=hf,
+                    smooth_sigma=ss,
+                )
+            cfg = self._depth_enhancer.config_dict()
+            prev = self._latched_settings.get("enhance")
+            changed = cfg != prev
+            if changed:
+                self._latched_settings["enhance"] = cfg
+        if changed:
+            print("[preview] depth enhance: %s" % (cfg,))
+            self._broadcast_text(self._relay_state_message())
+
+    def _on_spawn_branch(self, cmd):
+        """Handle browser `spawn_branch` command and broadcast `motion_branch`."""
+        try:
+            count = int(cmd.get("count", 2))
+        except (TypeError, ValueError):
+            count = 2
+        style = str(cmd.get("style", "diverge") or "diverge")
+        try:
+            horizon_s = float(cmd.get("horizon_s", 4.0))
+            if not math.isfinite(horizon_s):
+                horizon_s = 4.0
+        except (TypeError, ValueError):
+            horizon_s = 4.0
+        msg = self._motion_branch.spawn_branch(
+            count=count, style=style, horizon_s=horizon_s)
+        self._broadcast_text(msg)
+
+    def _on_clear_branches(self):
+        self._motion_branch.clear_branches()
+        self._broadcast_text({
+            "type": "motion_branch",
+            "action": "clear",
+            "branches": [],
+        })
+
+    # --- 3DGS human avatars ----------------------------------------------
+
+    def _avatars_message(self):
+        return {"type": "avatars",
+                "items": self._avatar_store.list_avatars()}
+
+    def _on_set_client_tier(self, cmd, conn=None):
+        tier = str(cmd.get("tier") or "").strip().lower()
+        if tier not in avatar_3dgs.VALID_TIERS:
+            if conn is not None:
+                self._send_text(conn, {
+                    "type": "cmd_error", "cmd": "set_client_tier",
+                    "error": "invalid tier (expected standalone or high)",
+                })
+            return
+        if conn is not None:
+            with self._lock:
+                self._client_tiers[conn] = tier
+
+    def _on_select_avatar(self, cmd, conn=None):
+        raw_id = cmd.get("id")
+        if raw_id is None or raw_id == "":
+            new_id = None
+        else:
+            aid = avatar_3dgs.safe_avatar_id(raw_id)
+            if aid is None or self._avatar_store.read_meta(aid) is None:
+                if conn is not None:
+                    self._send_text(conn, {
+                        "type": "cmd_error", "cmd": "select_avatar",
+                        "error": "no such avatar",
+                    })
+                return
+            new_id = aid
+        with self._lock:
+            had = "avatar_id" in self._latched_settings
+            prev = self._latched_settings.get("avatar_id")
+            changed = (prev != new_id) or (not had and new_id is not None)
+            if changed:
+                self._latched_settings["avatar_id"] = new_id
+        if changed:
+            self._broadcast_text(self._relay_state_message())
+
+    def _on_delete_avatar(self, cmd):
+        aid = avatar_3dgs.safe_avatar_id(cmd.get("id"))
+        removed = self._avatar_store.delete(aid) if aid is not None else False
+        cleared_sel = False
+        if removed:
+            print("[preview] avatar deleted: %s" % aid)
+            with self._lock:
+                if self._latched_settings.get("avatar_id") == aid:
+                    self._latched_settings["avatar_id"] = None
+                    cleared_sel = True
+        if cleared_sel:
+            self._broadcast_text(self._relay_state_message())
+        self._broadcast_text(self._avatars_message())
+
+    def _on_fit_avatar(self, cmd, conn=None):
+        take_id = cmd.get("take_id")
+        cpr_path = recording.take_path(self.recordings_dir, take_id)
+        if not cpr_path or not os.path.isfile(cpr_path):
+            err = {
+                "type": "avatar_status", "state": "error", "progress": 0.0,
+                "message": "recording not found: %s" % (take_id,),
+                "take_id": take_id,
+            }
+            if conn is not None:
+                self._send_text(conn, err)
+            else:
+                self._broadcast_text(err)
+            return
+
+        backend = str(cmd.get("backend") or "auto").strip().lower()
+        if backend not in avatar_3dgs.VALID_BACKENDS:
+            err = {
+                "type": "avatar_status", "state": "error", "progress": 0.0,
+                "message": "invalid backend: %s" % (backend,),
+                "take_id": take_id,
+            }
+            if conn is not None:
+                self._send_text(conn, err)
+            else:
+                self._broadcast_text(err)
+            return
+
+        raw_mf = cmd.get("max_frames", 72)
+        try:
+            max_frames = max(1, min(300, int(raw_mf))) if raw_mf is not None else 72
+        except (TypeError, ValueError):
+            max_frames = 72
+        name = cmd.get("name")
+        if name is not None:
+            name = str(name).strip() or None
+
+        with self._avatar_fit_lock:
+            if self._avatar_fit_status is not None:
+                err = {
+                    "type": "avatar_status", "state": "error", "progress": 0.0,
+                    "message": "another avatar fit is already in progress",
+                    "take_id": take_id,
+                }
+                if conn is not None:
+                    self._send_text(conn, err)
+                return
+            init_status = {
+                "type": "avatar_status", "state": "fitting", "progress": 0.0,
+                "message": "Starting 3DGS avatar fit for %s" % take_id,
+                "take_id": take_id,
+            }
+            self._avatar_fit_status = init_status
+        self._broadcast_text(dict(init_status))
+
+        threading.Thread(
+            target=self._fit_avatar_worker,
+            args=(take_id, cpr_path, name, backend, max_frames),
+            daemon=True,
+        ).start()
+
+    def _fit_avatar_worker(self, take_id, cpr_path, name, backend, max_frames):
+        def _progress(prog, msg):
+            st = {
+                "type": "avatar_status",
+                "state": "fitting",
+                "progress": round(float(max(0.0, min(0.99, prog))), 3),
+                "message": str(msg),
+                "take_id": take_id,
+            }
+            with self._avatar_fit_lock:
+                self._avatar_fit_status = st
+            self._broadcast_text(dict(st))
+
+        try:
+            fitter = (self._avatar_fitter
+                      if self._avatar_fitter is not None
+                      else avatar_3dgs.CanonicalAvatar3DGSFitter(backend=backend))
+            res = fitter.fit_from_recording(
+                cpr_path,
+                max_frames=max_frames,
+                name=name,
+                backend=backend,
+                progress_cb=_progress,
+                store=self._avatar_store,
+                overwrite=False,
+            )
+            if not res.get("ok"):
+                reason = ((res.get("metadata") or {}).get("reason")
+                          or "avatar fitting failed")
+                with self._avatar_fit_lock:
+                    self._avatar_fit_status = None
+                self._broadcast_text({
+                    "type": "avatar_status", "state": "error", "progress": 0.0,
+                    "message": str(reason), "take_id": take_id,
+                })
+                return
+            stored = res.get("stored_meta") or self._avatar_store.read_meta(res["id"])
+            print("[preview] avatar fitted: %s (%d high splats, %.2f s, %s)"
+                  % (res["id"], res.get("num_gaussians", 0),
+                     res.get("fit_s", 0.0), res.get("backend", "canonical-pca")))
+            with self._avatar_fit_lock:
+                self._avatar_fit_status = None
+            self._broadcast_text({
+                "type": "avatar_status", "state": "done", "progress": 1.0,
+                "message": "Fitted %s (%d splats)"
+                           % (res.get("name", res["id"]),
+                              res.get("num_gaussians", 0)),
+                "take_id": take_id,
+                "avatar": stored,
+            })
+            self._broadcast_text(self._avatars_message())
+        except Exception as exc:
+            print("[preview] avatar fit failed for %s: %s" % (take_id, exc))
+            with self._avatar_fit_lock:
+                self._avatar_fit_status = None
+            self._broadcast_text({
+                "type": "avatar_status", "state": "error", "progress": 0.0,
+                "message": str(exc), "take_id": take_id,
+            })
 
     def _relay_xr_pose(self, cmd, conn):
         """Fan a presenting viewer's headset/controller pose out to every other
@@ -588,6 +898,7 @@ class PreviewServer:
             if conn in self._clients:
                 self._clients.remove(conn)
             self._xr_sids.pop(conn, None)
+            self._client_tiers.pop(conn, None)
             sender = self._client_senders.pop(conn, None)
         if sender is not None:
             sender.close()
@@ -894,7 +1205,13 @@ class PreviewServer:
                     frame.height, frame.width)
                 n_valid = int(np.count_nonzero(d_arr))
                 d_rvl = rvl.compress(d_arr)
-                cbytes, cjpeg, crect, _ = _extract_passthrough_color(frame)
+                if cgrid is not None and not frame.color_jpeg:
+                    cbytes = np.ascontiguousarray(
+                        cgrid[d_arr != 0], dtype=np.uint8).tobytes()
+                    cjpeg = False
+                    crect = (0, 0, 0, 0)
+                else:
+                    cbytes, cjpeg, crect, _ = _extract_passthrough_color(frame)
                 out = build_message_v4(
                     frame.sensor_id, frame.frame_id, d_rvl,
                     frame.width, frame.height,
@@ -1164,6 +1481,7 @@ class PreviewServer:
                                 frame, pending = pending, npayload
 
                 ns = frame.stride or 1
+                enhance_on = self._enhance_active()
                 # True zero-copy CPV4 pass-through: forward RVL depth + cropped
                 # JPEG color + optional CTEX verbatim with 0 RVL/JPEG decode.
                 if (self.wire_format == "cpv4"
@@ -1172,7 +1490,8 @@ class PreviewServer:
                         and self.stride == 1
                         and self.max_points == 0
                         and self._temporal_denoise is None
-                        and self._spatial_denoise is None):
+                        and self._spatial_denoise is None
+                        and not enhance_on):
                     self._ray_table(frame.sensor_id,
                                     frame.width * ns, frame.height * ns)
                     t0 = time.perf_counter()
@@ -1215,13 +1534,23 @@ class PreviewServer:
                     decompress_into(frame.depth, rvl_buf)
                     depth = (rvl_buf if (use_inline
                                          or self._temporal_denoise is not None
-                                         or self._spatial_denoise is not None)
+                                         or self._spatial_denoise is not None
+                                         or enhance_on)
                              else rvl_buf.copy())
                 else:
                     depth = rvl.decompress(frame.depth, npix)
                 t1 = time.perf_counter()
+                # If raw aligned RGB is present and DepthEnhancer will modify
+                # the valid mask (hole fill / outlier reject), scatter color
+                # against the pre-enhanced mask before running enhancement.
+                cgrid_pre = None
+                if (enhance_on and frame.color_aligned and frame.color
+                        and not frame.color_jpeg):
+                    cgrid_pre = aligned_color_grid(
+                        frame.color, depth, frame.width, frame.height)
                 if self._temporal_denoise is not None:
-                    if td_supports_out and use_inline and self._spatial_denoise is None:
+                    if (td_supports_out and use_inline
+                            and self._spatial_denoise is None and not enhance_on):
                         if td_out_buf is None or td_out_buf.shape != (frame.height, frame.width):
                             td_out_buf = np.empty((frame.height, frame.width), dtype=np.uint16)
                         depth = self._temporal_denoise.filter(
@@ -1233,11 +1562,14 @@ class PreviewServer:
                 if self._spatial_denoise is not None:
                     depth = self._spatial_denoise.filter(
                         frame.sensor_id, depth, frame.width, frame.height)
+                if enhance_on:
+                    depth = self._depth_enhancer.enhance(
+                        frame.sensor_id, depth, frame.width, frame.height)
                 t2 = time.perf_counter()
 
                 ray_x, ray_y = self._ray_table(
                     frame.sensor_id, frame.width * ns, frame.height * ns)
-                cgrid = None
+                cgrid = cgrid_pre
                 color_bbox = None
                 raw_rgb = None
                 cpv4_skip_color_decode = (
@@ -1246,11 +1578,14 @@ class PreviewServer:
                     and self.pose_model is None
                     and self.stride == 1
                     and self.max_points == 0
+                    and (frame.color_jpeg or not enhance_on)
                 )
-                if frame.color_aligned and frame.color and not cpv4_skip_color_decode:
+                if (cgrid is None and frame.color_aligned and frame.color
+                        and not cpv4_skip_color_decode):
                     cpv3_fast = (self.wire_format == "cpv3"
                                  and self.pose_model is None
-                                 and self._calib_session is None)
+                                 and self._calib_session is None
+                                 and not enhance_on)
                     if frame.color_jpeg:
                         if cpv3_fast:
                             color_bbox = jpeg_color_bbox(
@@ -1424,9 +1759,11 @@ class PreviewServer:
         fused = self._skeleton_fuser.add(sid, now, world_joints,
                                          registered=rig is not None)
         if fused:
+            self._motion_branch.push_skeleton(fused, timestamp_s=now)
             fj = {str(jid): [round(p[0], 4), round(p[1], 4),
                              round(p[2], 4), round(conf, 2)]
                   for jid, (p, conf) in fused.items()}
+            self._recorder.record_skeleton(now, fj)
             self._broadcast_text({"type": "skeleton", "sensor": "fused",
                                   "joints": fj,
                                   "n": self._skeleton_fuser.last_sensors})
@@ -1518,6 +1855,9 @@ def _build_arg_parser():
     ap.add_argument("--recordings-dir", default="recordings",
                     help="where scene recordings are written and served from "
                          "(HTTP GET /recordings on the ws port)")
+    ap.add_argument("--avatars-dir", default="avatars",
+                    help="where fitted 3DGS CPG1 avatars are stored and served "
+                         "from (HTTP GET /avatars on the ws port)")
     ap.add_argument("--rig-calib", default="rig_calib.json",
                     help="per-sensor rig extrinsics file; loaded if present, "
                          "watched for changes, and written by viewer-driven "
@@ -1553,6 +1893,14 @@ def _build_arg_parser():
                     help="spatial denoise half-window in pixels (1 = 3x3)")
     ap.add_argument("--spatial-sigma-depth", type=float, default=30.0,
                     help="spatial denoise edge-preservation threshold in mm")
+    ap.add_argument("--enhance", action="store_true",
+                    help="enable PC-side real-data depth enhancer (outlier "
+                         "rejection, edge-preserving hole fill, bilateral "
+                         "smoothing; default OFF to preserve CPV4 zero-copy)")
+    ap.add_argument("--enhance-hole-fill", type=int, default=2,
+                    help="hole infill pass radius in pixels (0..5, default 2)")
+    ap.add_argument("--enhance-smooth-sigma", type=float, default=25.0,
+                    help="enhancer bilateral range sigma in mm (0 = off)")
     ap.add_argument("--no-scene-sync", dest="scene_sync", action="store_false",
                     help="disable scene-coherent broadcast (SceneBundler)")
     ap.set_defaults(scene_sync=True)
@@ -1604,13 +1952,20 @@ def main(argv=None):
         rig_calib=args.rig_calib, pose_model=args.pose_model,
         pose_trt=args.pose_trt, send_grid=not args.no_grid,
         recordings_dir=args.recordings_dir,
+        avatars_dir=args.avatars_dir,
         temporal_denoise=denoise, spatial_denoise=spatial,
         workers=workers, wire=args.wire,
         tls_cert=args.tls_cert, tls_key=args.tls_key,
         scene_sync=args.scene_sync,
         scene_sync_timeout=args.scene_sync_timeout / 1000.0,
         web_dir=web_dir, demo_dir=demo_dir,
+        enhance=args.enhance,
+        enhance_hole_fill_px=args.enhance_hole_fill,
+        enhance_smooth_sigma=args.enhance_smooth_sigma,
     )
+    if args.enhance:
+        print("[preview] depth enhance ON (hole_fill_px=%d smooth_sigma=%.1fmm)"
+              % (args.enhance_hole_fill, args.enhance_smooth_sigma))
     if args.tls_cert:
         print("[preview] TLS ON (browser port serves wss:// + https://)")
     print("[preview] wire format: %s%s" % (

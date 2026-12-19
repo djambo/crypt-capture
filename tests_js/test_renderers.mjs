@@ -1656,11 +1656,116 @@ await test('Phase 2: depth_gpu.js GLSL ES 3.00 lint, zero protocol/ imports, GPU
   assert.equal(gl._state.draws.length, 2, 'GPU Points draws core + halo passes');
   assert.equal(gl._state.getParamCalls, 0);
 
+  gl._state.uniformLog.length = 0;
+  layer.setFrame(0, mkCpv4Frame(9, 1600));
+  layer.tick(1 / 60, { ...splatOpts, holeFillRadius: 1.0, normalSmooth: 0.5 }, math3d.m4Identity());
+  assert.ok(lastUniform('uSpatialSigmaMm') <= 14.0, 'Curvature-safe bilateral sigma must stay <= 14 mm');
+  assert.equal(lastUniform('uHoleFillRadius'), 1.0, 'Optional opposing-side hole infill uniform binds cleanly');
+  assert.equal(lastUniform('uNormalSmooth'), 0.5, 'Optional 3x3 edge-aware normal smoothing uniform binds cleanly');
   gl._state.draws.length = 0;
+  gl._state.uniformLog.length = 0;
+  gl._state.getParamCalls = 0;
   layer.renderOpaque(ctx, splatOpts);
   layer.renderTransparent(ctx, splatOpts);
   assert.equal(gl._state.draws.length, 2, 'GPU Splats draws core + blend passes');
   assert.equal(gl._state.getParamCalls, 0);
+  assert.equal(lastUniform('uSplatAniso'), 0.0, 'GPU Splats defaults uSplatAniso to 0 without inflation');
+
+  // Verify curvature-safe bilateral, opposing-side hole infill, and bubble-free
+  // angular-footprint splat sizing across GPU and CPU shaders, with no size inflation.
+  assert.ok(depthGpuMod.DEPTH_FILTER_FS.includes('abs(dz) > 22.0'), 'DEPTH_FILTER_FS must gate depth bilateral at 22 mm');
+  assert.ok(!depthGpuMod.DEPTH_FILTER_FS.includes('bRad'), 'DEPTH_FILTER_FS must stay 3x3 max (no 5x5 bRad)');
+  assert.ok(depthGpuMod.DEPTH_FILTER_FS.includes('abs(zPos - zNeg) <= 45.0'), 'DEPTH_FILTER_FS uses opposing-side 45 mm hole infill');
+  assert.ok(depthGpuMod.DEPTH_NORMAL_FS.includes('uNormalSmooth'), 'DEPTH_NORMAL_FS supports edge-aware normal smoothing');
+  assert.ok(
+    depthGpuMod.GPU_SPLAT_VS.includes('0.55') &&
+    depthGpuMod.GPU_SPLAT_VS.includes('angStep * 1.65') &&
+    depthGpuMod.GPU_SPLAT_VS.includes('0.013') &&
+    !depthGpuMod.GPU_SPLAT_VS.includes('1.55'),
+    'GPU_SPLAT_VS keeps >=0.55 minor clamp and 13 mm angular-footprint bubble cap without inflation',
+  );
+  assert.ok(
+    splatsMod.SPLAT_VS.includes('0.55') &&
+    splatsMod.SPLAT_VS.includes('angStep * 1.65') &&
+    splatsMod.SPLAT_VS.includes('0.024') &&
+    !splatsMod.SPLAT_VS.includes('1.55'),
+    'CPU SPLAT_VS keeps >=0.55 minor clamp and 24 mm angular-footprint bubble cap without inflation',
+  );
+  assert.ok(
+    depthGpuMod.GPU_POINTS_VS.includes('0.0115 * uPointSize)') &&
+    depthGpuMod.GPU_POINTS_VS.includes('max(1.0, uDpr * 1.15)') &&
+    pointsMod.POINT_VS.includes('worldDiam = 0.0058 * uModeScale;') &&
+    pointsMod.POINT_VS.includes('minCore = min(1.75 * uDpr, maxCore);'),
+    'GPU and CPU Points shaders use uninflated sizing',
+  );
+
+  // Mobile Android/Mali/Pixel Fold regression: DepthGpuState falls back cleanly to
+  // RGBA16F when RGBA32F FBO completeness fails.
+  const halfGl = createMockGl();
+  let lastTexInternalFmt = null;
+  const origTexImg = halfGl.texImage2D.bind(halfGl);
+  halfGl.texImage2D = function (...args) {
+    lastTexInternalFmt = args[2];
+    return origTexImg(...args);
+  };
+  halfGl.checkFramebufferStatus = function () {
+    return lastTexInternalFmt === halfGl.RGBA32F ? 0x8cdd : halfGl.FRAMEBUFFER_COMPLETE;
+  };
+  const halfGpu = new depthGpuMod.DepthGpuState(halfGl);
+  assert.equal(halfGpu.isSupported(), true);
+  assert.equal(halfGpu._fmt.internalFormat, halfGl.RGBA32F);
+  const halfXy = glUtils.uploadXyTableTexture(halfGl, calib0.xyTable);
+  const halfOk = halfGpu.uploadFrame(mkCpv4Frame(10, 1600), calib0, halfXy, { meshSmoothing: 1 });
+  assert.equal(halfOk, true, 'DepthGpuState must succeed after falling back from RGBA32F to RGBA16F');
+  assert.equal(halfGpu._fmt.internalFormat, halfGl.RGBA16F, 'Fallback format must be RGBA16F');
+  assert.equal(halfGpu._fmt.isHalf, true);
+  halfGpu.dispose();
+  disposeCachedRendererPrograms(halfGl);
+
+  // Verify EnvironmentLayer passes World Morph uniforms to shaders cleanly.
+  const env = new EnvironmentLayer(gl);
+  env.setSnapshots([{
+    sensorId: 0,
+    frame: {
+      kind: 'xyz', magic: 'CPV1', sensorId: 0, frameId: 1, count: 4,
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]),
+      rgb: new Uint8Array(12).fill(180),
+      grid: null,
+    },
+    calib: null,
+  }]);
+  gl._state.uniformLog.length = 0;
+  env.renderOpaque(ctx, {
+    visible: true,
+    renderMode: 'points',
+    colorMode: 'rgb',
+    worldMorph: { presetId: 2, prevPresetId: 0, waveRadius: 3.5, waveWidth: 0.5, morphAmount: 1.0, originX: 0.1, originZ: -0.2 },
+  });
+  assert.equal(lastUniform('uMorphPreset'), 2, 'EnvironmentLayer binds uMorphPreset');
+  assert.equal(lastUniform('uMorphWaveRadius'), 3.5, 'EnvironmentLayer binds uMorphWaveRadius');
+  assert.equal(lastUniform('uMorphAmount'), 1.0, 'EnvironmentLayer binds uMorphAmount');
+  env.dispose();
+
+  // Regression: Blueprint World Morph must mask grid lines by normal alignment so
+  // horizontal y == 0 floors never flood solid cyan, and floor fog uses sky morph.
+  assert.ok(
+    shaderCommon.WORLD_MORPH_GLSL.includes('axisMask = 1.0 - smoothstep(vec3(0.25), vec3(0.85), abs(N))'),
+    'Blueprint World Morph must mask grid axes by abs(N) to prevent solid floor flood',
+  );
+  assert.ok(
+    shaderCommon.WORLD_MORPH_GLSL.includes('applySkyWorldMorph'),
+    'WORLD_MORPH_GLSL must export applySkyWorldMorph for seamless sky/floor horizon fade',
+  );
+  const shadersSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/js/engine/shaders.js'), 'utf8');
+  assert.ok(
+    shadersSrc.includes('skyCol = applySkyWorldMorph(skyCol, viewRay);'),
+    'FLOOR_FS horizon fog must use applySkyWorldMorph instead of applying grid lines onto sky fog',
+  );
+  const engineSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/js/engine/engine.js'), 'utf8');
+  assert.ok(
+    !/onFrame\(\s*0\s*,/.test(engineSrc),
+    'engine.js echo players must pass parsedFrame object (not 0) as first arg to onFrame',
+  );
 
   // GPU Particle Home Scatter writes directly into ParticleField MRT FBO without sampleWorldPoints.
   const pf = new ParticleField(gl, { textureSize: 16, defaults: SUBJECT_PARTICLE_DEFAULTS });

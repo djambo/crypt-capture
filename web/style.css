@@ -1302,6 +1302,14 @@ body.is-drawer-open .feeds-tray {
   max-width: 210px;
 }
 
+.select-wrap--full {
+  max-width: none;
+}
+
+.input-row > .opt-btn {
+  flex: 0 0 auto;
+}
+
 .select-input {
   -webkit-appearance: none;
   appearance: none;

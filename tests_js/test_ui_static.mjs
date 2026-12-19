@@ -203,6 +203,33 @@ test('index.html has unique IDs, collapsed drawer on load, and 5 static tabs', (
   );
   assert.deepEqual(tabMatches, ['Scene', 'Rig', 'Align', 'Takes', 'View']);
 
+  // 3DGS Avatar disclosure lives in Scene; ToF Depth Denoise (PC) lives in Rig #sectionBackground.
+  const sceneStart = html.indexOf('id="panelScene"');
+  const rigStart = html.indexOf('id="panelRig"');
+  const alignStart = html.indexOf('id="panelAlign"');
+  assert.ok(sceneStart !== -1 && rigStart > sceneStart && alignStart > rigStart);
+  const sceneHtml = html.slice(sceneStart, rigStart);
+  const rigHtml = html.slice(rigStart, alignStart);
+  assert.match(sceneHtml, /id="btnAvatarToggle"/);
+  assert.match(sceneHtml, /3DGS Avatar/);
+  assert.match(sceneHtml, /data-avatar-mode="off"/);
+  assert.match(sceneHtml, /data-avatar-mode="hybrid"/);
+  assert.match(sceneHtml, /data-avatar-mode="avatar"/);
+  assert.match(sceneHtml, /data-avatar-tier="auto"/);
+  assert.match(sceneHtml, /data-avatar-tier="standalone"/);
+  assert.match(sceneHtml, /data-avatar-tier="high"/);
+  assert.match(sceneHtml, /id="selectAvatar"/);
+  assert.match(sceneHtml, /id="avatarStatusText"[^>]*class="status-note"/);
+  assert.match(sceneHtml, /id="sliderAvatarOpacity"/);
+  assert.match(sceneHtml, /id="sliderAvatarBias"/);
+  assert.match(sceneHtml, /id="selectAvatarTake"/);
+  assert.match(sceneHtml, /id="btnAvatarFit"/);
+  assert.match(sceneHtml, /id="btnAvatarExportPly"/);
+  assert.equal(/id="btnPcDepthEnhance"/.test(sceneHtml), false, 'PC depth denoise moved out of Scene');
+  assert.match(rigHtml, /id="btnPcDepthEnhance"/);
+  assert.match(rigHtml, /ToF Depth Denoise \(PC\)/);
+  assert.equal(/data-surface-polish|btnSurfacePolishToggle/i.test(html), false, 'Old polish controls removed');
+
   // Every aria-controls / aria-labelledby / label[for] points to an existing ID.
   for (const attr of ['aria-controls', 'aria-labelledby', 'for']) {
     const re = new RegExp(`\\b${attr}="([^"]+)"`, 'g');
@@ -285,6 +312,10 @@ test('all CryptEngine calls and callbacks match WAVE2_CONTRACT.md', () => {
     'startOrFinishXrAlign', 'cancelXrAlign', 'getXrAlignState',
     'setFlashlightOn', 'setFlashlightOptions',
     'sampleActiveCloud', 'getDebugInfo',
+    'addEcho', 'clearEchoes', 'getEchoCount',
+    'forkParallelPaths', 'clearParallelPaths', 'getParallelPathCount',
+    'clearTimeTrails',
+    'loadAvatar', 'clearAvatar', 'setAvatarPose', 'setDemoAvatarSkeletons', 'getAvatarInfo',
   ]);
   const allowedStatic = new Set(['isXrSupported']);
   const appSrc = jsContents.get(path.join(WEB, 'js/app.js'));
