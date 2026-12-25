@@ -273,7 +273,8 @@ def test_cpv4_on_demand_denoise_stride_and_calib_fallback():
     assert (p_s2["flags"] & wp.CPV4_FLAG_COLOR_JPEG) == 0
     assert len(p_s2["color_bytes"]) == p_s2["count"] * 3
 
-    # 3. Calibration session active -> falls back to CPV2!
+    # 3. Calibration session active -> stays zero-copy CPV4 on the wire AND
+    # feeds the exact raw pre-rig XYZ cloud to the calibration tracker!
     srv_cal = ps.PreviewServer(rig_calib="", wire="cpv4", stride=1,
                                scene_sync=False)
     fed = []
@@ -296,9 +297,9 @@ def test_cpv4_on_demand_denoise_stride_and_calib_fallback():
     s_cli.shutdown(socket.SHUT_WR)
     srv_cal._serve_node(s_srv, ("test", 0))
     s_cli.close()
-    assert len(got_cal) == 1 and got_cal[0][:4] == b"CPV2"
+    assert len(got_cal) == 1 and got_cal[0][:4] == b"CPV4"
     assert fed and fed[0] == (0, int(np.count_nonzero(depth)))
-    print("cpv4 on-demand denoise + stride + calib CPV2 fallback: OK")
+    print("cpv4 on-demand denoise + stride + zero-copy calib passthrough: OK")
 
 
 def test_cpv4_cli_defaults():

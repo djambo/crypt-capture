@@ -1681,6 +1681,80 @@ body.is-drawer-open .feeds-tray {
   color: var(--warn);
 }
 
+.calib-lock-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+}
+
+.calib-lock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calib-lock-summary {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.calib-lock-summary.is-active {
+  color: var(--gold);
+}
+
+.calib-lock-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.calib-lock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.calib-lock-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-primary);
+}
+
+.calib-lock-btn[aria-pressed="true"] {
+  background: rgba(245, 196, 81, 0.14);
+  border-color: rgba(245, 196, 81, 0.62);
+  color: var(--gold);
+}
+
+.calib-lock-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.calib-lock-btn__tag {
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  opacity: 0.78;
+}
+
 /* Camera and saved-take lists (expand naturally inside .sheet-scroll-body) */
 .entity-list {
   display: flex;

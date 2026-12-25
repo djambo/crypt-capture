@@ -37,6 +37,8 @@ Multi-sensor (later): give the master sensor --sync master and the others
 
 import argparse
 import collections
+import ctypes
+import ctypes.util
 import math
 import os
 import socket
@@ -279,36 +281,200 @@ def _build_config(cfg, sync, sub_delay_us):
     )
 
 
+def resolve_auto_sync(sync_in, sync_out, sub_delay_us=0):
+    """Map physical Azure Kinect 3.5 mm sync-jack states `(sync_in, sync_out)`
+    to `(mode, delay_us)` for a zero-config daisy-chain rig:
+      - (False, False): standalone, 0 us   (no sync cables plugged in)
+      - (False, True):  master, 0 us       (head of chain, SYNC OUT only)
+      - (True,  True):  sub, 160 us        (middle daisy-chain camera)
+      - (True,  False): sub, 320 us        (end of chain, SYNC IN only)
+    An explicit positive `sub_delay_us` overrides the automatic 160/320 us IR
+    stagger (useful for 4+ camera chains via per-device EXTRA_ARGS)."""
+    s_in = bool(sync_in)
+    s_out = bool(sync_out)
+    override = int(sub_delay_us or 0)
+    if s_in and s_out:
+        return "sub", (override if override > 0 else 160)
+    if s_in and not s_out:
+        return "sub", (override if override > 0 else 320)
+    if (not s_in) and s_out:
+        return "master", 0
+    return "standalone", 0
+
+
+def _probe_sync_jack_ctypes(device_id=0):
+    """Query `(sync_in, sync_out)` directly via `libk4a` C API
+    (`k4a_device_open` + `k4a_device_get_sync_jack` + `k4a_device_close`).
+    Works on every Azure Kinect SDK 1.3/1.4 installation even when `pyk4a`
+    does not expose `sync_jack_status`."""
+    candidates = []
+    dll_dir = os.environ.get("K4A_DLL_DIR")
+    if dll_dir:
+        candidates.append(os.path.join(dll_dir, "k4a.dll"))
+        candidates.append(os.path.join(dll_dir, "libk4a.so.1.4"))
+        candidates.append(os.path.join(dll_dir, "libk4a.so"))
+    if sys.platform.startswith("win"):
+        candidates.extend(["k4a.dll"])
+    else:
+        candidates.extend(["libk4a.so.1.4", "libk4a.so.1.4.1", "libk4a.so"])
+    found = ctypes.util.find_library("k4a")
+    if found and found not in candidates:
+        candidates.append(found)
+
+    lib = None
+    for name in candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        return None
+
+    try:
+        fn_open = lib.k4a_device_open
+        fn_open.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+        fn_open.restype = ctypes.c_int
+
+        fn_jack = lib.k4a_device_get_sync_jack
+        fn_jack.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_bool),
+            ctypes.POINTER(ctypes.c_bool),
+        ]
+        fn_jack.restype = ctypes.c_int
+
+        fn_close = lib.k4a_device_close
+        fn_close.argtypes = [ctypes.c_void_p]
+        fn_close.restype = None
+    except AttributeError:
+        return None
+
+    handle = ctypes.c_void_p()
+    if fn_open(ctypes.c_uint32(int(device_id)), ctypes.byref(handle)) != 0:
+        return None
+    try:
+        s_in = ctypes.c_bool(False)
+        s_out = ctypes.c_bool(False)
+        if fn_jack(handle, ctypes.byref(s_in), ctypes.byref(s_out)) != 0:
+            return None
+        return (bool(s_in.value), bool(s_out.value))
+    finally:
+        try:
+            fn_close(handle)
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+
+def _probe_sync_jack(device_id=0):
+    """Detect whether 3.5 mm sync cables are plugged into SYNC IN / SYNC OUT.
+
+    Tries `pyk4a`'s native `sync_jack_status` first (when available on the
+    installed pyk4a build), then falls back to `libk4a` via `ctypes`. Returns
+    `(sync_in_connected, sync_out_connected)` or `None` if unavailable."""
+    if hasattr(PyK4A, "sync_jack_status"):
+        probe = None
+        try:
+            probe = PyK4A(device_id=device_id)
+            probe.open()
+            status = probe.sync_jack_status
+            if isinstance(status, (tuple, list)) and len(status) == 2:
+                return (bool(status[0]), bool(status[1]))
+        except Exception:
+            pass
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+                time.sleep(0.05)
+    return _probe_sync_jack_ctypes(device_id=device_id)
+
+
+def _is_timeout_exc(exc):
+    """True if `exc` represents a `get_capture()` timeout (compatible across
+    pyk4a versions and unit-test stubs)."""
+    k4a_to = getattr(pyk4a, "K4ATimeoutException", None)
+    if k4a_to is not None and isinstance(exc, k4a_to):
+        return True
+    if isinstance(exc, TimeoutError):
+        return True
+    cname = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return ("timeout" in cname) or ("timeout" in msg) or ("timed out" in msg)
+
+
 def _start_camera(cfg, sync_state, sensor_id, sync_timeout):
-    """Open + start the Kinect, falling back to STANDALONE if a wired-sync mode
-    can't start (missing 3.5 mm sync cable jack) or can't produce frames.
+    """Open + start the Kinect, auto-detecting wired sync when `mode == "auto"`
+    and falling back to STANDALONE if a wired-sync mode can't start (missing
+    3.5 mm sync cable jack) or can't produce frames within `sync_timeout`.
 
     In libk4a, `k4a_device_start_cameras()` checks the physical jack-sense
     switch on SYNC IN (subordinate) / SYNC OUT (master) and fails immediately
     inside `k4a.start()` when no 3.5 mm cable is plugged in; and when the cable
-    IS plugged in without the master running, `get_capture()` blocks forever.
-    Wrapping BOTH `k4a.start()` and the first `get_capture()` probe in the
-    fallback lets any lone camera of a synced rig stream standalone without
-    reconfiguring `/etc/default/kinect-node`. The fallback is latched into
-    `sync_state` (mutated in place) so later live restarts stay standalone too.
+    IS plugged in without the master running yet, `get_capture()` blocks until
+    the master starts emitting pulses. Probing in responsive 2 s chunks up to
+    `sync_timeout` lets subordinates survive out-of-order boots cleanly while
+    still falling back to STANDALONE on a lone bench-test camera.
 
-    `sync_state` = {"mode": <standalone|master|sub>, "delay": sub_delay_us}.
-    Returns the started PyK4A. STANDALONE opens directly (no probe cost).
-    """
+    `sync_state` = {"mode": <standalone|master|sub|auto>, "delay": sub_delay_us}.
+    Mutated in place with the resolved/latched mode and delay so live restarts
+    stay consistent. Returns the started PyK4A."""
     mode = sync_state["mode"]
+    if mode == "auto":
+        jacks = _probe_sync_jack(device_id=0)
+        if jacks is None:
+            print("sensor %d: sync-jack probe unavailable -- using STANDALONE"
+                  % sensor_id)
+            mode, delay = "standalone", 0
+        else:
+            mode, delay = resolve_auto_sync(
+                jacks[0], jacks[1], sync_state.get("delay", 0))
+            print("sensor %d: sync jacks IN=%s OUT=%s -> mode='%s' delay=%d us"
+                  % (sensor_id, jacks[0], jacks[1], mode, delay))
+        sync_state["mode"] = mode
+        sync_state["delay"] = delay
+
     if mode == "standalone":
         k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
         k4a.start()
         return k4a
 
     k4a = None
+    timeout_s = max(0.1, float(sync_timeout))
     try:
         k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
         k4a.start()
-        # Probe: does a hardware-synced frame actually arrive? get_capture
-        # blocks on the master's trigger, so a timeout means no master pulse.
-        k4a.get_capture(timeout=int(sync_timeout * 1000))
-        print("sensor %d: wired sync '%s' streaming" % (sensor_id, mode))
+        # Probe in responsive chunks (<= 2 s) so a subordinate booting before
+        # the master logs progress and locks on the instant the master starts.
+        t_start = time.monotonic()
+        deadline = t_start + timeout_s
+        last_log = t_start
+        while True:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0.0:
+                raise TimeoutError("no wired-sync frame after %.1fs" % timeout_s)
+            step_s = min(2.0, remaining)
+            step_ms = max(50, int(round(step_s * 1000.0)))
+            try:
+                k4a.get_capture(timeout=step_ms)
+                break
+            except Exception as exc:
+                if not _is_timeout_exc(exc):
+                    raise
+                now2 = time.monotonic()
+                if now2 >= deadline:
+                    raise
+                if now2 - last_log >= 5.0:
+                    print("sensor %d: waiting for wired-sync '%s' pulse "
+                          "(%.0f/%.0fs)..."
+                          % (sensor_id, mode, now2 - t_start, timeout_s))
+                    last_log = now2
+        print("sensor %d: wired sync '%s' streaming (delay=%d us)"
+              % (sensor_id, mode, sync_state["delay"]))
         return k4a
     except Exception as exc:
         print("sensor %d: wired sync '%s' unavailable (%s) -- falling back "
@@ -883,13 +1049,18 @@ def _process_frame(depth, csrc, plate, margin, denoise, stride, ir_src=None,
 
 def _apply_color_controls(k4a, exposure, powerline, sensor_id,
                           gain=None, brightness=None,
-                          backlight_compensation=None, auto_exposure=None):
+                          backlight_compensation=None, auto_exposure=None,
+                          wakeup_auto=False, wakeup_delay_s=0.15):
     """Best-effort colour-camera controls, applied after every k4a.start() and
     live on `set_color_controls` commands (no camera restart required).
 
     `auto_exposure`: True = return exposure/gain to SDK auto; False = manual
     mode (uses `exposure` in µs + optional `gain` 0..255); None = legacy CLI
     behaviour (auto unless `exposure` is truthy).
+    `wakeup_auto`: when True and not in manual mode, briefly steps through
+    manual (30000 us, gain 128, brightness 128) before switching to
+    `exposure_mode_auto = True` to work around the Azure Kinect Linux/UVC
+    dark-on-connect ISP quirk.
     THE 30 FPS TRAP manual exposure exists for: auto-exposure in a dim view
     picks the next flicker-safe exposure step ABOVE 33.3 ms (40 ms at 50 Hz
     mains -> 25 fps), and with synchronized_images_only the whole capture drops
@@ -910,7 +1081,31 @@ def _apply_color_controls(k4a, exposure, powerline, sensor_id,
     use_auto = (auto_exposure is True)
     use_manual = (auto_exposure is False) or (auto_exposure is None and bool(exposure))
 
-    if use_auto:
+    if wakeup_auto and not use_manual:
+        try:
+            k4a.exposure = 30000
+        except Exception:
+            pass
+        try:
+            k4a.gain = 128
+        except Exception:
+            pass
+        try:
+            k4a.brightness = (
+                max(0, min(255, int(brightness)))
+                if brightness is not None else 128)
+        except Exception:
+            pass
+        if wakeup_delay_s and float(wakeup_delay_s) > 0.0:
+            time.sleep(float(wakeup_delay_s))
+        try:
+            k4a.exposure_mode_auto = True
+            print("sensor %d: colour exposure auto wake-up "
+                  "(manual 30000 us -> auto)" % sensor_id)
+        except Exception as exc:
+            print("sensor %d: colour exposure auto wake-up failed (%s)"
+                  % (sensor_id, exc))
+    elif use_auto:
         try:
             k4a.exposure_mode_auto = True
             print("sensor %d: colour exposure -> auto" % sensor_id)
@@ -947,8 +1142,9 @@ def _apply_color_controls(k4a, exposure, powerline, sensor_id,
                       % (sensor_id, exc))
 
     # K4A_COLOR_CONTROL_GAIN only takes effect in manual exposure mode; skip
-    # when auto_exposure is explicitly True so firmware auto-gain stays free.
-    if gain is not None and not use_auto:
+    # when auto_exposure is explicitly True (or wakeup_auto ran) so firmware
+    # auto-gain stays free.
+    if gain is not None and not use_auto and not (wakeup_auto and not use_manual):
         try:
             gval = max(0, min(255, int(gain)))
             k4a.gain = gval
@@ -962,7 +1158,7 @@ def _apply_color_controls(k4a, exposure, powerline, sensor_id,
             print("sensor %d: colour gain not applied (%s)"
                   % (sensor_id, exc))
 
-    if brightness is not None:
+    if brightness is not None and not (wakeup_auto and not use_manual):
         try:
             bval = max(0, min(255, int(brightness)))
             k4a.brightness = bval
@@ -989,7 +1185,7 @@ def run(host, port, sensor_id, frames,
         pose_model=None, pose_threads=2, pose_min_conf=0.2,
         pose_gate=0.35, pose_smooth=True, pose_joints="minimal",
         pose_trt=False, exposure=None, powerline=None, setup_fps=0.0,
-        color_jpeg_quality=80, sync_timeout=10.0, texture_max_dim=960,
+        color_jpeg_quality=80, sync_timeout=45.0, texture_max_dim=960,
         rotation="auto"):
     # --host auto: find the central relay by broadcasting for its rig id, so a
     # changing DHCP IP on the central laptop doesn't need reconfiguring here. On
@@ -1052,7 +1248,7 @@ def run(host, port, sensor_id, frames,
     # standalone instead of hanging on the missing master again).
     sync_state = {"mode": sync, "delay": sub_delay_us}
     k4a = _start_camera(cfg, sync_state, sensor_id, sync_timeout)
-    _apply_color_controls(k4a, exposure, powerline, sensor_id)
+    _apply_color_controls(k4a, exposure, powerline, sensor_id, wakeup_auto=True)
     sock = socket.create_connection((host, port))
     _configure_tcp_socket(sock)
     s = max(1, preview_stride)
@@ -1489,7 +1685,8 @@ def run(host, port, sensor_id, frames,
                         gain=cur_cc["gain"],
                         brightness=cur_cc["brightness"],
                         backlight_compensation=cur_cc["backlight_compensation"],
-                        auto_exposure=cur_cc["auto_exposure"])
+                        auto_exposure=cur_cc["auto_exposure"],
+                        wakeup_auto=True)
                     do_color_ctrl = False
                     clock.reset()
                 align = cur["align"]
@@ -1754,11 +1951,15 @@ def main():
                     help="UDP port for --host auto discovery")
     ap.add_argument("--sensor", type=int, default=0, help="sensor_id 0..N-1")
     ap.add_argument("--frames", type=int, default=60, help="0 = until Ctrl-C")
-    ap.add_argument("--sync", choices=["standalone", "master", "sub"],
-                    default="standalone")
+    ap.add_argument("--sync", choices=["standalone", "master", "sub", "auto"],
+                    default="standalone",
+                    help="wired 3.5 mm sync mode: 'standalone', 'master', "
+                         "'sub', or 'auto' (probe SYNC IN / SYNC OUT jacks: "
+                         "OUT only=master, IN+OUT=sub 160us, IN only=sub "
+                         "320us, none=standalone)")
     ap.add_argument("--sub-delay-us", type=int, default=0,
                     help="subordinate delay off master (stagger IR; e.g. 160*index)")
-    ap.add_argument("--sync-timeout", type=float, default=10.0,
+    ap.add_argument("--sync-timeout", type=float, default=45.0,
                     help="seconds to wait for the first HARDWARE-SYNCED frame "
                          "before falling back to STANDALONE (master/sub only). "
                          "A subordinate blocks on the master's trigger, so a "

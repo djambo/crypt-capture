@@ -114,6 +114,8 @@ import {
   disposeCachedRendererPrograms,
 } from './renderers/subject_layer.js';
 import { Avatar3DGSRenderer } from './renderers/avatar_3dgs.js';
+import { SubjectGapFillPass } from './renderers/gap_fill.js';
+import { LiveVolumeRenderer } from './renderers/live_volume.js';
 
 import {
   IDENTITY_M4,
@@ -185,6 +187,12 @@ export const DEFAULT_STATE = Object.freeze({
   fusionFeather: 6,             // 1..16 rings
   fusionAnglePow: 2.0,          // 0.5..6.0
   fusionDebug: false,
+  // Real-time live gap closure, exposure harmonization & Fusion4D 4D memory
+  liveGapFill: true,
+  liveGapRadiusPx: 16,          // 0..32 px (at 720p base)
+  liveHoleFillRadius: 5,        // 0..6 px per-camera ToF depth hole infill
+  liveExposureMatch: true,
+  liveTemporalMemory: true,     // skeleton-warped 4D canonical geometry & color memory
   // Splat tuning
   splatScale: 2.0,              // 0.8..4.0
   splatEps: 0.015,              // 0.002..0.06 m
@@ -227,7 +235,7 @@ export const DEFAULT_STATE = Object.freeze({
   avatarMode: 'off',            // 'off' | 'hybrid' | 'avatar'
   avatarTier: 'auto',           // 'auto' | 'standalone' | 'high'
   avatarOpacity: 1.0,           // 0..1
-  avatarDepthBiasM: 0.018,      // 0..0.06 m (hybrid mode)
+  avatarDepthBiasM: 0.040,      // 0..0.10 m (hybrid mode)
   avatarId: '',
   worldMorph: 'real',           // 'real' | 'obsidian' | 'blueprint' | 'void' | 'mist'
   worldMorphAmount: 1.0,        // 0..1
@@ -699,6 +707,9 @@ export class CryptEngine {
 
     // 3DGS rigged avatar state (retained across WebGL context loss).
     this._avatarRenderer = null;
+    this._gapFill = null;
+    this._liveVolume = null;
+    this._playbackVolume = null;
     this._avatarData = null;
     this._avatarInfo = null;
     this._avatarPose = null;
@@ -1058,6 +1069,20 @@ export class CryptEngine {
       const msg = err && err.message ? err.message : String(err);
       this._shaderErrors.push(msg);
       this._reportError(msg);
+    }
+
+    try {
+      this._gapFill = new SubjectGapFillPass(gl);
+    } catch {
+      this._gapFill = null;
+    }
+
+    try {
+      this._liveVolume = new LiveVolumeRenderer(gl, { mobile: this._isMobile });
+      this._playbackVolume = new LiveVolumeRenderer(gl, { mobile: this._isMobile });
+    } catch {
+      this._liveVolume = null;
+      this._playbackVolume = null;
     }
 
     const makeField = (textureSize, defaults) => {
@@ -2741,9 +2766,11 @@ export class CryptEngine {
     this._liveRigRef = null;
     this._liveManualRotations.clear();
     if (this._liveLayer) this._liveLayer.clear();
+    if (this._liveVolume) this._liveVolume.clear();
     this.clearLiveSkeletons();
     if (this._overlays) {
       this._overlays.setCalibBalls(null);
+      this._overlays.setAvatarGuide(null);
       this._overlays.setGravityVectors([]);
     }
     if (this.state.source === 'live') {
@@ -2867,6 +2894,7 @@ export class CryptEngine {
   clearPlayback() {
     if (this._disposed) return;
     if (this._playbackLayer) this._playbackLayer.clear();
+    if (this._playbackVolume) this._playbackVolume.clear();
     this._playbackCalibs.clear();
     this._playbackHasFrames = false;
     this._playbackOffsetMat = m4Identity();
@@ -2954,6 +2982,31 @@ export class CryptEngine {
     }
   }
 
+  resetLiveVolumeMemory() {
+    if (this._disposed) return;
+    if (this._liveVolume && typeof this._liveVolume.resetMemory === 'function') {
+      this._liveVolume.resetMemory();
+    }
+    if (this._playbackVolume && typeof this._playbackVolume.resetMemory === 'function') {
+      this._playbackVolume.resetMemory();
+    }
+  }
+
+  _resolveFreshLiveSkeletonJoints(tMs) {
+    if (this._liveFusedSkel && this._liveFusedSkel.joints &&
+        Math.abs(tMs - this._liveFusedSkel.t) < SKELETON_STALE_MS) {
+      return this._liveFusedSkel.joints;
+    }
+    if (this._liveRawSkels.size > 0) {
+      for (const entry of this._liveRawSkels.values()) {
+        if (entry && entry.joints && Math.abs(tMs - entry.t) < SKELETON_STALE_MS) {
+          return entry.joints;
+        }
+      }
+    }
+    return null;
+  }
+
   clearLiveSkeletons() {
     this._liveFusedSkel = null;
     this._liveRawSkels.clear();
@@ -2984,6 +3037,11 @@ export class CryptEngine {
   setCalibBalls(ballsBySensor, radiusM = 0.10, timestampMs = nowMs()) {
     if (this._disposed || !this._overlays) return;
     this._overlays.setCalibBalls(ballsBySensor, radiusM, timestampMs);
+  }
+
+  setAvatarGuide(guide) {
+    if (this._disposed || !this._overlays) return;
+    this._overlays.setAvatarGuide(guide);
   }
 
   updateRemoteXrPose(sid, msg, timestampMs = nowMs()) {
@@ -3478,6 +3536,11 @@ export class CryptEngine {
     setNum('fusionFeather', 1, 16, { round: true });
     setNum('fusionAnglePow', 0.1, 10.0);
     setBool('fusionDebug');
+    setBool('liveGapFill');
+    setNum('liveGapRadiusPx', 0, 32, { round: true });
+    setNum('liveHoleFillRadius', 0, 6, { round: true });
+    setBool('liveExposureMatch');
+    setBool('liveTemporalMemory');
 
     setNum('splatScale', 0.2, 6.0);
     setNum('splatEps', 0.001, 0.2);
@@ -3529,7 +3592,7 @@ export class CryptEngine {
       next.avatarTier = partial.avatarTier;
     }
     setNum('avatarOpacity', 0.0, 1.0);
-    setNum('avatarDepthBiasM', 0.0, 0.06);
+    setNum('avatarDepthBiasM', 0.0, 0.10);
     if (typeof partial.avatarId === 'string') {
       next.avatarId = partial.avatarId;
     }
@@ -4321,6 +4384,12 @@ export class CryptEngine {
       fusionFeather: s.fusionFeather,
       fusionAnglePow: s.fusionAnglePow,
       fusionDebug: s.fusionDebug,
+      liveGapFill: s.liveGapFill,
+      liveGapRadiusPx: s.liveGapRadiusPx,
+      liveHoleFillRadius: s.liveHoleFillRadius,
+      liveExposureMatch: s.liveExposureMatch,
+      liveTemporalMemory: s.liveTemporalMemory,
+      showFloor: s.showFloor,
       splatScale: s.splatScale,
       splatEps: s.splatEps,
       splatSharp: s.splatSharp,
@@ -4930,11 +4999,76 @@ export class CryptEngine {
     if (drawEnv) {
       this._envLayer.renderOpaque(ctx, envOpts);
     }
-    if (drawSubjectCloud) {
-      activeLayer.renderOpaque(ctx, subjectOpts);
+    const targetFbo = (ctx.targetFbo !== undefined)
+      ? ctx.targetFbo
+      : ((!direct && this._fbo) ? (this._fbo.msaaFbo || this._fbo.sceneFbo) : null);
+    const gapFillModeOk = s.renderMode === 'mesh' || s.renderMode === 'splats' ||
+      (s.renderMode === 'points' && !s.cloudAsParticles);
+    const wantLiveVol = Boolean(
+      !isDemo && s.liveGapFill && s.liveGapRadiusPx > 0 && s.shellSeparation <= 0.001 &&
+      gapFillModeOk && (drawSubjectCloud || drawPlayback)
+    );
+    const wantLiveGapFallback = Boolean(
+      !direct && !ctx.isXr && !isDemo && s.liveGapFill && s.liveGapRadiusPx > 0 &&
+      gapFillModeOk && (drawSubjectCloud || drawPlayback)
+    );
+    const includeTranspInGapFill = s.renderMode === 'mesh' || s.renderMode === 'splats';
+
+    // Prefer real-time GPU 3D Visual-Hull + Normal-Weighted Temporal TSDF +
+    // Stage 3 Fusion4D skeleton-warped canonical 4D memory when >= 2 CPV4 cameras
+    // are active (desktop HDR AND WebXR stereo!).
+    let usedVolSubject = false;
+    let usedVolPlayback = false;
+    if (wantLiveVol) {
+      if (drawSubjectCloud && this._liveVolume && this._liveVolume.isSupported() &&
+          typeof activeLayer.getGpuVolumeData === 'function') {
+        const liveSkelJoints = this._resolveFreshLiveSkeletonJoints(tMs);
+        const volOpts = liveSkelJoints
+          ? { ...subjectOpts, skeletonJoints: liveSkelJoints }
+          : subjectOpts;
+        const volData = activeLayer.getGpuVolumeData(volOpts, ctx.captureMat);
+        if (volData && this._liveVolume.render(volData.items, ctx, volOpts, targetFbo, volData.buildSig)) {
+          usedVolSubject = true;
+        }
+      }
+      if (drawPlayback && this._playbackVolume && this._playbackVolume.isSupported() &&
+          typeof this._playbackLayer.getGpuVolumeData === 'function') {
+        const pbVolData = this._playbackLayer.getGpuVolumeData(playbackOpts, pbCtx.captureMat);
+        if (pbVolData && this._playbackVolume.render(pbVolData.items, pbCtx, playbackOpts, targetFbo, pbVolData.buildSig)) {
+          usedVolPlayback = true;
+        }
+      }
     }
-    if (drawPlayback) {
-      this._playbackLayer.renderOpaque(pbCtx, playbackOpts);
+
+    const remSubject = drawSubjectCloud && !usedVolSubject;
+    const remPlayback = drawPlayback && !usedVolPlayback;
+    let usedGapFillSubject = false;
+    let usedGapFillPlayback = false;
+    if (wantLiveGapFallback && (remSubject || remPlayback) &&
+        this._gapFill && this._gapFill.isSupported() &&
+        this._gapFill.beginCapture(ctx.viewportW, ctx.viewportH, targetFbo)) {
+      if (remSubject) {
+        usedGapFillSubject = true;
+        activeLayer.renderOpaque(ctx, subjectOpts);
+        if (includeTranspInGapFill) {
+          activeLayer.renderTransparent(ctx, subjectOpts);
+        }
+      }
+      if (remPlayback) {
+        usedGapFillPlayback = true;
+        this._playbackLayer.renderOpaque(pbCtx, playbackOpts);
+        if (includeTranspInGapFill) {
+          this._playbackLayer.renderTransparent(pbCtx, playbackOpts);
+        }
+      }
+      this._gapFill.finishAndComposite(targetFbo, proj, { radiusPx: s.liveGapRadiusPx });
+    } else {
+      if (remSubject) {
+        activeLayer.renderOpaque(ctx, subjectOpts);
+      }
+      if (remPlayback) {
+        this._playbackLayer.renderOpaque(pbCtx, playbackOpts);
+      }
     }
 
     // 5. Cyclorama backdrop at z = 1.0 with LEQUAL depth test (Early-Z culls
@@ -5009,10 +5143,10 @@ export class CryptEngine {
     if (drawEnv) {
       this._envLayer.renderTransparent(ctx, envOpts);
     }
-    if (drawSubjectCloud) {
-      activeLayer.renderTransparent(ctx, subjectOpts);
-    }
-    if (drawAvatar) {
+    // In Hybrid Fill, render the 3DGS avatar BEFORE transparent live modes
+    // (splats/persist) so live depth/splats always stay in front of the fill.
+    const avatarBeforeLiveTransp = drawAvatar && s.avatarMode === 'hybrid';
+    const renderAvatarPass = () => {
       this._avatarDepthRange[0] = s.depthMinM;
       this._avatarDepthRange[1] = s.depthMaxM;
       this._avatarRenderer.render(ctx, {
@@ -5033,8 +5167,17 @@ export class CryptEngine {
         time: ctx.time,
         autoSort: false,
       });
+    };
+    if (avatarBeforeLiveTransp) {
+      renderAvatarPass();
     }
-    if (drawPlayback) {
+    if (drawSubjectCloud && !usedVolSubject && !(usedGapFillSubject && includeTranspInGapFill)) {
+      activeLayer.renderTransparent(ctx, subjectOpts);
+    }
+    if (drawAvatar && !avatarBeforeLiveTransp) {
+      renderAvatarPass();
+    }
+    if (drawPlayback && !usedVolPlayback && !(usedGapFillPlayback && includeTranspInGapFill)) {
       this._playbackLayer.renderTransparent(pbCtx, playbackOpts);
     }
 
@@ -5446,8 +5589,11 @@ export class CryptEngine {
       proj,
       viewProj,
       camPos: eye,
+      viewportX: 0,
+      viewportY: 0,
       viewportW: W,
       viewportH: H,
+      targetFbo: fbo.msaaFbo || fbo.sceneFbo,
       projScale,
       dpr: this._dpr,
       time: this._animTime,
@@ -5652,8 +5798,11 @@ export class CryptEngine {
           proj: view.projMat,
           viewProj: view.viewProj,
           camPos: view.camPos,
+          viewportX: vp.x,
+          viewportY: vp.y,
           viewportW: vp.width,
           viewportH: vp.height,
+          targetFbo: xrFbo,
           projScale,
           dpr: 1,
           time: this._animTime,
@@ -6426,6 +6575,18 @@ export class CryptEngine {
         this._avatarRenderer.dispose();
         this._avatarRenderer = null;
       }
+      if (this._gapFill) {
+        this._gapFill.dispose();
+        this._gapFill = null;
+      }
+      if (this._liveVolume) {
+        this._liveVolume.dispose();
+        this._liveVolume = null;
+      }
+      if (this._playbackVolume) {
+        this._playbackVolume.dispose();
+        this._playbackVolume = null;
+      }
       disposeCachedRendererPrograms(this.gl);
       this._drainGlErrors();
       this._probeContextCaps();
@@ -6570,6 +6731,9 @@ export class CryptEngine {
       if (this._timeTrails) this._timeTrails.dispose();
       if (this._parallelPaths) this._parallelPaths.dispose();
       if (this._avatarRenderer) this._avatarRenderer.dispose();
+      if (this._gapFill) this._gapFill.dispose();
+      if (this._liveVolume) this._liveVolume.dispose();
+      if (this._playbackVolume) this._playbackVolume.dispose();
       this.clearEchoes();
       this._destroyDemoGpu();
       this._destroyLiveGpu();
@@ -6588,6 +6752,9 @@ export class CryptEngine {
       disposeCachedRendererPrograms(gl);
     } else if (gl) {
       if (this._avatarRenderer) this._avatarRenderer.dispose();
+      if (this._gapFill) this._gapFill.dispose();
+      if (this._liveVolume) this._liveVolume.dispose();
+      if (this._playbackVolume) this._playbackVolume.dispose();
       disposeCachedRendererPrograms(gl);
     }
 
@@ -6600,6 +6767,9 @@ export class CryptEngine {
     this._playbackParticles = null;
     this._overlays = null;
     this._avatarRenderer = null;
+    this._gapFill = null;
+    this._liveVolume = null;
+    this._playbackVolume = null;
     this._avatarData = null;
     this._avatarInfo = null;
     this._avatarPose = null;

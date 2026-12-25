@@ -547,80 +547,109 @@ function buildBoneFramesFromMap(jmap, rest) {
   const negZT = vNeg(zT);
   const rDown = colsToRot(xT, negYT, negZT);
 
-  // 1. Head frame: origin = shMid, end = earMid | nose | eyeMid | mean(0..4).
+  // 1. Head frame: origin = shMid, end = earMid | eyeMid | skull center.
+  // Mirrors central/avatar_rig.py nose-only yaw framing (prevents sideways roll
+  // when 7-joint MoveNet only provides joint 0 = nose).
   const jNose = get(J_NOSE);
   const jLe = get(J_L_EYE);
   const jRe = get(J_R_EYE);
   const jLa = get(J_L_EAR);
   const jRa = get(J_R_EAR);
+  const noseOnly = (
+    jNose !== null &&
+    jLa === null && jRa === null &&
+    jLe === null && jRe === null
+  );
 
   let headEnd;
-  if (jLa !== null && jRa !== null) {
-    headEnd = vMid(jLa, jRa);
-  } else if (jNose !== null) {
-    headEnd = jNose;
-  } else if (jLe !== null && jRe !== null) {
-    headEnd = vMid(jLe, jRe);
-  } else {
-    const facePts = [];
-    if (jNose !== null) facePts.push(jNose);
-    if (jLe !== null) facePts.push(jLe);
-    if (jRe !== null) facePts.push(jRe);
-    if (jLa !== null) facePts.push(jLa);
-    if (jRa !== null) facePts.push(jRa);
-    if (facePts.length > 0) {
-      let sx = 0, sy = 0, sz = 0;
-      for (let i = 0; i < facePts.length; i++) {
-        sx += facePts[i][0];
-        sy += facePts[i][1];
-        sz += facePts[i][2];
-      }
-      const inv = 1.0 / facePts.length;
-      headEnd = [sx * inv, sy * inv, sz * inv];
-    } else if (rest !== null) {
-      headEnd = vAdd(
-        shMid,
-        restVecInLiveTorso(vSub(rest[BONE_HEAD].end, rest[BONE_HEAD].origin), rTorso)
-      );
+  let rHead;
+  if (noseOnly) {
+    const nd = vSub(jNose, shMid);
+    const yProj = vDot(nd, yT);
+    const hLenRef = restLen(BONE_HEAD, REF_HEAD_LEN);
+    const headH = Math.max(0.12, Math.min(0.32, yProj >= 0.08 ? yProj : hLenRef));
+    const fwdRaw = vSub(nd, vScale(yT, yProj));
+    const fwdX = vDot(fwdRaw, xT);
+    const fwdZ = vDot(fwdRaw, zT);
+    const fwdN = Math.hypot(fwdX, fwdZ);
+    if (fwdN > 0.03 && fwdZ > -0.02) {
+      const maxYaw = 65.0 * (Math.PI / 180.0);
+      const yawH = Math.max(-maxYaw, Math.min(maxYaw, Math.atan2(fwdX, Math.max(fwdZ, 0.03))));
+      const cyH = Math.cos(yawH);
+      const syH = Math.sin(yawH);
+      const zH = vNormalize(vAdd(vScale(zT, cyH), vScale(xT, syH)), zT);
+      const xH = vNormalize(vCross(yT, zH), xT);
+      rHead = colsToRot(xH, yT, zH);
     } else {
-      headEnd = vAdd(shMid, vScale(yT, REF_HEAD_LEN));
+      rHead = rTorso.slice();
     }
-  }
-
-  const headDiff = vSub(headEnd, shMid);
-  const headDiffLen = vNorm(headDiff);
-  let yH;
-  if (headDiffLen >= 0.02) {
-    yH = [headDiff[0] / headDiffLen, headDiff[1] / headDiffLen, headDiff[2] / headDiffLen];
+    headEnd = vAdd(shMid, vScale(yT, headH));
   } else {
-    yH = [yT[0], yT[1], yT[2]];
-    headEnd = vAdd(shMid, vScale(yT, restLen(BONE_HEAD, REF_HEAD_LEN)));
-  }
+    if (jLa !== null && jRa !== null) {
+      headEnd = vMid(jLa, jRa);
+    } else if (jLe !== null && jRe !== null) {
+      headEnd = vMid(jLe, jRe);
+    } else {
+      const facePts = [];
+      if (jNose !== null) facePts.push(jNose);
+      if (jLe !== null) facePts.push(jLe);
+      if (jRe !== null) facePts.push(jRe);
+      if (jLa !== null) facePts.push(jLa);
+      if (jRa !== null) facePts.push(jRa);
+      if (facePts.length > 0) {
+        let sx = 0, sy = 0, sz = 0;
+        for (let i = 0; i < facePts.length; i++) {
+          sx += facePts[i][0];
+          sy += facePts[i][1];
+          sz += facePts[i][2];
+        }
+        const inv = 1.0 / facePts.length;
+        headEnd = [sx * inv, sy * inv, sz * inv];
+      } else if (rest !== null) {
+        headEnd = vAdd(
+          shMid,
+          restVecInLiveTorso(vSub(rest[BONE_HEAD].end, rest[BONE_HEAD].origin), rTorso)
+        );
+      } else {
+        headEnd = vAdd(shMid, vScale(yT, REF_HEAD_LEN));
+      }
+    }
 
-  const rHSwing = rMul(shortestArcRotation(yT, yH, xT), rTorso);
-  const swingX = rCol(rHSwing, 0);
-  let hLeft = null;
-  if (jLa !== null && jRa !== null && vNorm(vSub(jLa, jRa)) > 0.04) {
-    hLeft = vSub(jLa, jRa);
-  } else if (jLe !== null && jRe !== null && vNorm(vSub(jLe, jRe)) > 0.02) {
-    hLeft = vSub(jLe, jRe);
-  }
+    const headDiff = vSub(headEnd, shMid);
+    const headDiffLen = vNorm(headDiff);
+    let yH;
+    if (headDiffLen >= 0.02) {
+      yH = [headDiff[0] / headDiffLen, headDiff[1] / headDiffLen, headDiff[2] / headDiffLen];
+    } else {
+      yH = [yT[0], yT[1], yT[2]];
+      headEnd = vAdd(shMid, vScale(yT, restLen(BONE_HEAD, REF_HEAD_LEN)));
+    }
 
-  let xH;
-  if (hLeft !== null) {
-    const d = vDot(hLeft, yH);
-    const hlP = [hLeft[0] - d * yH[0], hLeft[1] - d * yH[1], hLeft[2] - d * yH[2]];
-    const hlLen = vNorm(hlP);
-    if (hlLen > 1e-4 && vDot(hlP, swingX) > 0.0) {
-      xH = [hlP[0] / hlLen, hlP[1] / hlLen, hlP[2] / hlLen];
+    const rHSwing = rMul(shortestArcRotation(yT, yH, xT), rTorso);
+    const swingX = rCol(rHSwing, 0);
+    let hLeft = null;
+    if (jLa !== null && jRa !== null && vNorm(vSub(jLa, jRa)) > 0.04) {
+      hLeft = vSub(jLa, jRa);
+    } else if (jLe !== null && jRe !== null && vNorm(vSub(jLe, jRe)) > 0.02) {
+      hLeft = vSub(jLe, jRe);
+    }
+
+    let xH;
+    if (hLeft !== null) {
+      const d = vDot(hLeft, yH);
+      const hlP = [hLeft[0] - d * yH[0], hLeft[1] - d * yH[1], hLeft[2] - d * yH[2]];
+      const hlLen = vNorm(hlP);
+      if (hlLen > 1e-4 && vDot(hlP, swingX) > 0.0) {
+        xH = [hlP[0] / hlLen, hlP[1] / hlLen, hlP[2] / hlLen];
+      } else {
+        xH = orthoUnit(swingX, yH, xT);
+      }
     } else {
       xH = orthoUnit(swingX, yH, xT);
     }
-  } else {
-    xH = orthoUnit(swingX, yH, xT);
+    const zH = vNormalize(vCross(xH, yH));
+    rHead = colsToRot(xH, yH, zH);
   }
-  const zH = vNormalize(vCross(xH, yH));
-  const rHead = colsToRot(xH, yH, zH);
 
   const buildLimb = (bUpper, bLower, jRootIn, jMid, jEnd, sideSign, isArm) => {
     let jRoot = jRootIn;

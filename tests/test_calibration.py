@@ -368,13 +368,337 @@ def test_stationary_late_join():
           % (s.captures, n2_old, n2))
 
 
+def test_segment_ball_on_stick_and_heavy_clutter():
+    """Regression: a 10 cm radius ball mounted on a stick (or held near a body /
+    160k noisy foreground) previously merged into the stick connected component
+    or starved under stride subsampling, causing one camera to lose lock."""
+    r10 = 0.10
+    center = np.array([0.0, 1.1, -1.6])
+    ball = sphere_cap(center, r10, view_origin=np.zeros(3), n=550, noise=0.003)
+    # 2.5 cm diameter stick attached directly to the bottom of the ball
+    sy = np.linspace(center[1] - r10, center[1] - r10 - 0.45, 180)
+    sa = RNG.uniform(0, 2 * np.pi, 180)
+    stick = np.column_stack([
+        center[0] + 0.0125 * np.cos(sa),
+        sy,
+        center[2] + 0.0125 * np.sin(sa),
+    ]) + RNG.normal(scale=0.003, size=(180, 3))
+    body = np.column_stack([
+        RNG.uniform(-0.35, 0.35, 20000),
+        RNG.uniform(0.0, 1.70, 20000),
+        RNG.uniform(-2.25, -1.95, 20000),
+    ])
+    wall = np.column_stack([
+        RNG.uniform(-1.4, 1.4, 120000),
+        RNG.uniform(0.0, 2.0, 120000),
+        np.full(120000, -2.5) + RNG.normal(scale=0.004, size=120000),
+    ])
+
+    for label, pts in (
+        ("stick", np.vstack([ball, stick])),
+        ("stick+body", np.vstack([ball, stick, body])),
+        ("stick+120k_wall", np.vstack([ball, stick, wall])),
+    ):
+        c, rms, n = segment_ball(pts, r10)
+        assert c is not None, "missed ball in %s" % label
+        err = float(np.linalg.norm(c - center))
+        assert err < 0.008, "%s center off by %.1f mm" % (label, err * 1000)
+        assert n >= 200, "%s starved to %d pts" % (label, n)
+
+    # Hint fast-track must converge to the same sub-mm center
+    c_hint, _, _ = segment_ball(np.vstack([ball, stick, body]), r10,
+                                hint=center + np.array([0.015, -0.01, 0.01]))
+    assert c_hint is not None and np.linalg.norm(c_hint - center) < 0.006
+
+    # 10 cm radius vertical leg cylinder (tilted view) must still be rejected
+    ly = np.linspace(-0.22, 0.22, 800)
+    la = RNG.uniform(-1.2, 1.2, 800)
+    leg10 = np.column_stack([
+        0.10 * np.sin(la) + 0.3,
+        ly + 0.6,
+        0.10 * np.cos(la) - 1.8,
+    ]) + RNG.normal(scale=0.003, size=(800, 3))
+    assert segment_ball(leg10, r10)[0] is None, "10 cm cylinder false-locked"
+    assert segment_ball(wall, r10)[0] is None, "noisy flat wall false-locked"
+    print("segment_ball stick + 120k clutter + cylinder guard: OK")
+
+
+def test_stationary_single_spike_resilience():
+    """A single noisy ToF frame (13 mm jitter) in a held window must not block
+    the 3rd camera from settling and joining the capture."""
+    poses = _ring_poses()
+    s = StationaryBallSampler(BALL_R, move_dist=0.06, min_samples=3)
+    spot = np.array([0.1, 1.0, 0.0])
+    t = 0.0
+    for f in range(36):
+        for sid, (R, tt) in poses.items():
+            cam = -R.T.dot(tt)
+            # Inject 1 single 13 mm spike on sensor 2 mid-hold
+            c_use = spot + (np.array([0.013, 0.0, 0.0])
+                            if (sid == 2 and f == 16) else np.zeros(3))
+            cap = sphere_cap(c_use, BALL_R, view_origin=cam, n=180)
+            cap = cap.dot(R.T) + tt + RNG.normal(scale=0.0008, size=cap.shape)
+            s.add(sid, t + 0.005 * sid, cap)
+        t += 0.033
+    assert s.captures == 1, "expected 1 capture, got %d" % s.captures
+    assert s.capture_members() == {0, 1, 2}, (
+        "sensor 2 blocked by single ToF spike: members=%s" % s.capture_members())
+    print("stationary single-spike resilience: OK (all 3 joined)")
+
+
+def test_solve_rig_locked_anchors():
+    """Locking K0+K1 keeps their exact (R, t) bit-for-bit identical while
+    pooling K0+K2 and K1+K2 observations to align K2 into the locked world."""
+    from central import calib_session
+    # True world->cam poses: cam_pt = R_w2c @ world_pt + t_w2c
+    # So cam->world (stored in rig) is R = R_w2c.T, t = -R_w2c.T @ t_w2c
+    poses_w2c = _ring_poses()
+    true_c2w = {}
+    for sid, (Rw, tw) in poses_w2c.items():
+        Rc = Rw.T
+        tc = -Rc.dot(tw) + np.array([0.42, 0.15, -0.31])  # non-centered world!
+        true_c2w[sid] = (Rc, tc)
+
+    def world_to_cam(sid, pw):
+        Rc, tc = true_c2w[sid]
+        return Rc.T.dot(pw - tc)
+
+    # 4 spots seen ONLY by K0+K2, 4 spots seen ONLY by K1+K2 (never all 3, and
+    # < min_pairs=6 with either single camera alone -> proves world pooling!)
+    spots_02 = [
+        np.array([0.0, 0.6, 0.2]), np.array([0.3, 1.4, -0.3]),
+        np.array([-0.4, 1.1, 0.4]), np.array([0.2, 0.8, -0.5]),
+    ]
+    spots_12 = [
+        np.array([0.8, 0.7, 0.3]), np.array([0.6, 1.5, -0.2]),
+        np.array([1.0, 1.2, 0.1]), np.array([0.5, 0.9, 0.6]),
+    ]
+    tracks = {0: [], 1: [], 2: []}
+    cid = 1.0
+    for pw in spots_02:
+        tracks[0].append((cid, world_to_cam(0, pw) + RNG.normal(scale=0.0005, size=3)))
+        tracks[2].append((cid, world_to_cam(2, pw) + RNG.normal(scale=0.0005, size=3)))
+        cid += 1.0
+    for pw in spots_12:
+        tracks[1].append((cid, world_to_cam(1, pw) + RNG.normal(scale=0.0005, size=3)))
+        tracks[2].append((cid, world_to_cam(2, pw) + RNG.normal(scale=0.0005, size=3)))
+        cid += 1.0
+
+    locked_rig = {0: true_c2w[0], 1: true_c2w[1]}
+    locked_meta = {0: {"rms": 0.0, "pairs": 14}, 1: {"rms": 0.0021, "pairs": 12}}
+    sol = solve_rig(tracks, min_pairs=6, locked_rig=locked_rig, locked_meta=locked_meta)
+    assert set(sol) == {0, 1, 2}, "expected all 3 solved, got %s" % sorted(sol)
+    for sid in (0, 1):
+        assert np.array_equal(sol[sid]["R"], true_c2w[sid][0]), "locked K%d R moved!" % sid
+        assert np.array_equal(sol[sid]["t"], true_c2w[sid][1]), "locked K%d t moved!" % sid
+    assert sol[1]["rms"] == 0.0021 and sol[1]["pairs"] == 12
+    assert sol[2]["pairs"] == 8, "expected 8 pooled pairs, got %d" % sol[2]["pairs"]
+    assert sol[2]["rms"] < 0.003, "K2 rms too high: %.4f" % sol[2]["rms"]
+    assert np.allclose(sol[2]["R"], true_c2w[2][0], atol=1e-2)
+    assert np.allclose(sol[2]["t"], true_c2w[2][1], atol=1e-2)
+
+    # Also verify _solve_session skips center_rig_xz when locked anchors are set!
+    class _StubTracker:
+        def __init__(self, tr):
+            self.tracks = tr
+    sess = {
+        "tier": "fine", "tracker": _StubTracker(tracks), "min_pairs": 6,
+        "mode": "stationary", "locked_sensors": [0, 1],
+    }
+    rig_meta = {"ref": 0, "tier": "fine", "sensors": locked_meta}
+    tier, rig, kept, unsolved, reason = calib_session._solve_session(
+        sess, {}, locked_rig, rig_meta)
+    assert reason is None and tier == "fine" and unsolved == []
+    assert np.array_equal(rig[0]["t"], true_c2w[0][1]), "_solve_session shifted locked K0!"
+    assert np.array_equal(rig[1]["t"], true_c2w[1][1]), "_solve_session shifted locked K1!"
+
+    # When K2 has no tracks, _solve_session must fail with a clear reason (not fake success)
+    sess_empty = {
+        "tier": "fine", "tracker": _StubTracker({0: tracks[0], 1: tracks[1]}),
+        "min_pairs": 6, "mode": "stationary", "locked_sensors": [0, 1],
+    }
+    _, rig_bad, _, _, reason_bad = calib_session._solve_session(
+        sess_empty, {}, locked_rig, rig_meta)
+    assert not rig_bad and reason_bad and "locked" in reason_bad.lower()
+    print("solve_rig locked anchors + session guard: OK (K2 rms %.2f mm over 8 pooled pairs)"
+          % (sol[2]["rms"] * 1000))
+
+
+def test_stationary_locked_gating():
+    """With K0+K1 locked, StationaryBallSampler must NOT commit a capture when
+    only K0+K1 see the ball, and MUST commit once K2 + a locked camera settle."""
+    poses = _ring_poses()
+    s = StationaryBallSampler(BALL_R, move_dist=0.06, min_samples=3,
+                              locked_sensors=[0, 1])
+    spot1 = np.array([0.1, 1.0, 0.0])
+    t = 0.0
+    # Hold still with ONLY locked K0 and K1 -> must NOT commit
+    for _ in range(28):
+        for sid in (0, 1):
+            R, tt = poses[sid]
+            cam = -R.T.dot(tt)
+            cap = sphere_cap(spot1, BALL_R, view_origin=cam, n=180)
+            cap = cap.dot(R.T) + tt + RNG.normal(scale=0.0006, size=cap.shape)
+            s.add(sid, t + 0.004 * sid, cap)
+        t += 0.033
+    assert s.captures == 0, "wasted capture on locked-only K0+K1!"
+
+    # Now unlocked K2 joins at the same spot -> must commit capture #1!
+    for _ in range(24):
+        for sid in (1, 2):
+            R, tt = poses[sid]
+            cam = -R.T.dot(tt)
+            cap = sphere_cap(spot1, BALL_R, view_origin=cam, n=180)
+            cap = cap.dot(R.T) + tt + RNG.normal(scale=0.0006, size=cap.shape)
+            s.add(sid, t + 0.004 * sid, cap)
+        t += 0.033
+    assert s.captures == 1, "expected 1 capture once K2 joined, got %d" % s.captures
+    assert 2 in s.capture_members() and 1 in s.capture_members()
+    print("stationary locked gating: OK (skipped locked-only, captured K1+K2)")
+
+
+def test_stationary_rejects_stale_lagged_camera():
+    """A lagged camera still holding Spot #1's stale buffer must NEVER be paired
+    with Spot #2 when the other cameras move and settle at Spot #2."""
+    poses = _ring_poses()
+    s = StationaryBallSampler(BALL_R, move_dist=0.06, min_samples=3,
+                              settle_grace=0.0)
+    spot1 = np.array([-0.2, 1.0, 0.1])
+    spot2 = np.array([0.3, 1.1, -0.2])
+
+    def feed(center_w, t_s, sids):
+        for sid in sids:
+            R, tt = poses[sid]
+            cam = -R.T.dot(tt)
+            cap = sphere_cap(center_w, BALL_R, view_origin=cam, n=180)
+            cap = cap.dot(R.T) + tt + RNG.normal(scale=0.0005, size=cap.shape)
+            s.add(sid, t_s + 0.003 * sid, cap)
+
+    t = 0.0
+    for _ in range(26):
+        feed(spot1, t, (0, 1, 2))
+        t += 0.033
+    assert s.captures == 1 and s.capture_members() == {0, 1, 2}
+
+    # Move K0 & K1 to spot2, while K2 stays stalled/lagged on spot1 (or silent)
+    for _ in range(4):
+        feed(spot2, t, (0, 1))
+        t += 0.033
+    assert s.state == "armed", "should have re-armed once K0/K1 moved"
+    # Even if K2 sends one stale frame from spot1 while K0+K1 settle at spot2,
+    # K2 must NOT be committed into capture #2!
+    for f in range(26):
+        feed(spot2, t, (0, 1))
+        if f < 4:
+            feed(spot1, t, (2,))
+        t += 0.033
+    assert s.captures == 2, "expected capture #2 for K0+K1, got %d" % s.captures
+    assert 2 not in s.capture_members(), (
+        "lagged K2 at spot1 was wrongly committed to spot2: %s" % s.capture_members())
+    assert len(s.tracks[2]) == 1, "K2 track corrupted with stale spot1"
+
+    # Once K2 genuinely arrives at spot2 and settles, it cleanly joins capture #2
+    for _ in range(26):
+        feed(spot2, t, (0, 1, 2))
+        t += 0.033
+    assert len(s.tracks[2]) == 2
+    assert np.linalg.norm(s.tracks[2][1][1] - s.tracks[2][0][1]) > 0.35
+    print("stationary stale/lagged camera rejection: OK")
+
+
+def test_stationary_rejects_mismatched_camera():
+    """Both calibration-free rigid distance (capture >= 3) and prior-rig
+    agreement (capture #1) must reject a camera mis-locked onto the wrong spot."""
+    poses = _ring_poses()
+
+    def feed_custom(sampler, per_sid_world, t_s):
+        for sid, pw in per_sid_world.items():
+            R, tt = poses[sid]
+            cam = -R.T.dot(tt)
+            cap = sphere_cap(pw, BALL_R, view_origin=cam, n=180)
+            cap = cap.dot(R.T) + tt + RNG.normal(scale=0.0005, size=cap.shape)
+            sampler.add(sid, t_s + 0.003 * sid, cap)
+
+    # Part A: Zero prior rig -> capture 1 & 2 clean, capture 3 has K2 mis-locked 25 cm off
+    s = StationaryBallSampler(BALL_R, move_dist=0.06, min_samples=3,
+                              settle_grace=0.0)
+    spots = [np.array([-0.3, 0.9, 0.2]),
+             np.array([0.3, 1.2, -0.2]),
+             np.array([0.0, 0.7, -0.1])]
+    t = 0.0
+    for idx, sp in enumerate(spots):
+        for _ in range(26):
+            if idx == 2:
+                # K2 mis-locks 25 cm away from the real ball!
+                feed_custom(s, {0: sp, 1: sp, 2: sp + np.array([0.25, 0.10, 0.0])}, t)
+            else:
+                feed_custom(s, {0: sp, 1: sp, 2: sp}, t)
+            t += 0.033
+        if idx < 2:
+            for step in range(4):
+                nxt = sp + (spots[idx + 1] - sp) * (step + 1) / 4.0
+                feed_custom(s, {0: nxt, 1: nxt, 2: nxt}, t)
+                t += 0.033
+    assert s.captures == 3, "expected 3 captures, got %d" % s.captures
+    assert len(s.tracks[0]) == 3 and len(s.tracks[1]) == 3
+    assert len(s.tracks[2]) == 2, (
+        "mismatched K2 should have been rejected on capture #3 (got %d)" % len(s.tracks[2]))
+    assert s.mismatch.get(2) is True, "expected mismatch flag set on K2"
+
+    # Part B: Prior rig catches K2 mis-lock immediately on Capture #1!
+    prior_c2w = {sid: (R.T, -R.T.dot(tt)) for sid, (R, tt) in poses.items()}
+    s2 = StationaryBallSampler(BALL_R, move_dist=0.06, min_samples=3,
+                               prior_rig=prior_c2w, prior_tol=0.16,
+                               settle_grace=0.0)
+    t = 0.0
+    sp0 = np.array([0.1, 1.0, 0.0])
+    for _ in range(26):
+        feed_custom(s2, {0: sp0, 1: sp0, 2: sp0 + np.array([0.30, 0.0, 0.0])}, t)
+        t += 0.033
+    assert s2.captures == 1 and s2.capture_members() == {0, 1}
+    assert len(s2.tracks.get(2, [])) == 0 and s2.mismatch.get(2) is True
+    print("stationary mismatched camera rejection (rigid-dist + prior-rig): OK")
+
+
+def test_stationary_waits_for_settling_third_camera():
+    """When 2 cameras settle while a 3rd camera already sees the ball and is
+    still settling, settle_grace holds off briefly so all 3 commit together."""
+    poses = _ring_poses()
+    s = StationaryBallSampler(BALL_R, move_dist=0.06, min_samples=3,
+                              late_join_window=6.0, settle_grace=0.55)
+    sp = np.array([0.0, 1.0, 0.0])
+    t = 0.0
+    for f in range(36):
+        sids = (0, 1) if f < 8 else (0, 1, 2)
+        for sid in sids:
+            R, tt = poses[sid]
+            cam = -R.T.dot(tt)
+            cap = sphere_cap(sp, BALL_R, view_origin=cam, n=180)
+            cap = cap.dot(R.T) + tt + RNG.normal(scale=0.0005, size=cap.shape)
+            s.add(sid, t + 0.003 * sid, cap)
+        if f == 18:
+            # At f=18 (0.59s), K0 & K1 are still, K2 has seen ball for 0.33s
+            # (actively settling) -> must STILL be waiting, not committed early!
+            assert s.captures == 0, "committed early before settling K2 finished"
+        t += 0.033
+    assert s.captures == 1 and s.capture_members() == {0, 1, 2}
+    print("stationary wait-for-settling grace: OK (all 3 committed together)")
+
+
 if __name__ == "__main__":
     test_fit_sphere()
     test_segment_ball()
+    test_segment_ball_on_stick_and_heavy_clutter()
     test_solve_rigid()
     test_pair_tracks()
     test_solve_rig_end_to_end()
     test_solve_rig_robust_to_outliers()
     test_stationary_sampler()
     test_stationary_late_join()
+    test_stationary_single_spike_resilience()
+    test_solve_rig_locked_anchors()
+    test_stationary_locked_gating()
+    test_stationary_rejects_stale_lagged_camera()
+    test_stationary_rejects_mismatched_camera()
+    test_stationary_waits_for_settling_third_camera()
     print("\nALL CALIBRATION TESTS PASSED")

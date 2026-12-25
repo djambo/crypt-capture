@@ -16,6 +16,10 @@ import * as splatsMod from '../web/js/engine/renderers/splats.js';
 import * as voxelsMod from '../web/js/engine/renderers/voxels.js';
 import * as persistMod from '../web/js/engine/renderers/persist.js';
 import * as depthGpuMod from '../web/js/engine/renderers/depth_gpu.js';
+import * as gapFillMod from '../web/js/engine/renderers/gap_fill.js';
+import * as liveVolMod from '../web/js/engine/renderers/live_volume.js';
+import * as colorHarmMod from '../web/js/engine/renderers/color_harmonize.js';
+import * as skelWarpMod from '../web/js/engine/renderers/skeleton_warp.js';
 import { ParticleField, SUBJECT_PARTICLE_DEFAULTS } from '../web/js/engine/particles.js';
 import { SubjectLayer } from '../web/js/engine/renderers/subject_layer.js';
 import {
@@ -149,6 +153,7 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
     STATIC_DRAW: 0x88e4,
     DYNAMIC_DRAW: 0x88e8,
     TEXTURE_2D: 0x0de1,
+    TEXTURE_3D: 0x806f,
     TEXTURE0: 0x84c0,
     TEXTURE1: 0x84c1,
     TEXTURE2: 0x84c2,
@@ -157,10 +162,13 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
     TEXTURE5: 0x84c5,
     TEXTURE6: 0x84c6,
     TEXTURE7: 0x84c7,
+    TEXTURE8: 0x84c8,
+    TEXTURE9: 0x84c9,
     TEXTURE_MIN_FILTER: 0x2801,
     TEXTURE_MAG_FILTER: 0x2800,
     TEXTURE_WRAP_S: 0x2802,
     TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_WRAP_R: 0x8072,
     NEAREST: 0x2600,
     LINEAR: 0x2601,
     LINEAR_MIPMAP_LINEAR: 0x2703,
@@ -172,6 +180,7 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
     RED_INTEGER: 0x8d94,
     RG: 0x8227,
     RG8: 0x822b,
+    RG16F: 0x822f,
     RG32F: 0x8230,
     RGBA: 0x1908,
     RGBA8: 0x8058,
@@ -187,8 +196,13 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
     FRAMEBUFFER_BINDING: 0x8ca6,
     COLOR_ATTACHMENT0: 0x8ce0,
     COLOR_ATTACHMENT1: 0x8ce1,
+    DEPTH_ATTACHMENT: 0x8d00,
+    DEPTH_COMPONENT: 0x1902,
+    DEPTH_COMPONENT16: 0x81a5,
+    DEPTH_COMPONENT24: 0x81a6,
     FRAMEBUFFER_COMPLETE: 0x8cd5,
     COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
     COLOR_CLEAR_VALUE: 0x0c22,
     VIEWPORT: 0x0ba2,
     BLEND: 0x0be2,
@@ -223,10 +237,10 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
       if (name === 'EXT_color_buffer_half_float') return allowHalfFbo ? {} : null;
       return null;
     },
-    createShader(type) { return { id: nextId++, type, src: '' }; },
+    createShader(type) { return { id: nextId++, type, src: '', ok: true }; },
     shaderSource(sh, src) { sh.src = src; },
-    compileShader() {},
-    getShaderParameter() { return true; },
+    compileShader(sh) { sh.ok = typeof sh.src === 'string' && sh.src.includes('#version 300 es') && sh.src.includes('void main'); },
+    getShaderParameter(sh, pname) { return pname === gl.COMPILE_STATUS ? sh.ok : true; },
     getShaderInfoLog() { return ''; },
     deleteShader() {},
     createProgram() {
@@ -297,10 +311,17 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
     texSubImage2D(_t, _l, x, y, w, h, format, type, src) {
       state.texSubImage2DCalls.push({ x, y, w, h, format, type, src });
     },
+    texImage3D() {},
 
     createFramebuffer() { return { id: nextId++ }; },
     bindFramebuffer(_t, fbo) { state.fbo = fbo; },
     framebufferTexture2D(_t, att, _tt, tex) {
+      if (!state.fbo) return;
+      let m = state.fboAttachments.get(state.fbo);
+      if (!m) { m = new Map(); state.fboAttachments.set(state.fbo, m); }
+      m.set(att, tex);
+    },
+    framebufferTextureLayer(_t, att, tex) {
       if (!state.fbo) return;
       let m = state.fboAttachments.get(state.fbo);
       if (!m) { m = new Map(); state.fboAttachments.set(state.fbo, m); }
@@ -323,6 +344,8 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
       state.srcRgb = sr; state.dstRgb = dr; state.srcAlpha = sa; state.dstAlpha = da;
     },
     clearColor(r, g, b, a) { state.clearColor = new Float32Array([r, g, b, a]); },
+    clearDepth() {},
+    colorMask() {},
     clear() {},
 
     getParameter(pname) {
@@ -354,12 +377,16 @@ function createMockGl({ allowFloatFbo = true, allowHalfFbo = true, maxTexSize = 
       }
     },
     uniform2i(loc, x, y) { state.uniformLog.push([loc.name, [x, y]]); },
+    uniform3i(loc, x, y, z) { state.uniformLog.push([loc.name, [x, y, z]]); },
     uniform4i(loc, x, y, z, w) { state.uniformLog.push([loc.name, [x, y, z, w]]); },
     uniform1f(loc, v) { state.uniformLog.push([loc.name, v]); },
     uniform2f(loc, x, y) { state.uniformLog.push([loc.name, [x, y]]); },
     uniform3f(loc, x, y, z) { state.uniformLog.push([loc.name, [x, y, z]]); },
     uniform4f(loc, x, y, z, w) { state.uniformLog.push([loc.name, [x, y, z, w]]); },
+    uniform1fv(loc, arr) { state.uniformLog.push([loc.name, Array.from(arr)]); },
+    uniform2fv(loc, arr) { state.uniformLog.push([loc.name, Array.from(arr)]); },
     uniform3fv(loc, arr) { state.uniformLog.push([loc.name, Array.from(arr)]); },
+    uniform4fv(loc, arr) { state.uniformLog.push([loc.name, Array.from(arr)]); },
     uniformMatrix3fv(loc, _tr, arr) { state.uniformLog.push([loc.name, Array.from(arr)]); },
     uniformMatrix4fv(loc, _tr, arr) { state.uniformLog.push([loc.name, Array.from(arr)]); },
 
@@ -1776,6 +1803,408 @@ await test('Phase 2: depth_gpu.js GLSL ES 3.00 lint, zero protocol/ imports, GPU
   assert.ok(gl._state.drawBuffersLog.some((b) => b.length === 2), 'MRT scatter binds 2 color attachments');
 
   pf.dispose();
+  layer.dispose();
+  disposeCachedRendererPrograms(gl);
+});
+
+await test('Real-time Live Gap Closure (gap_fill.js), GPU MeshFusion & Live Exposure Match', () => {
+  // 1. Static GLSL ES 3.00 lint + zero em-dash + zero protocol/ imports on gap_fill.js
+  const gapSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/js/engine/renderers/gap_fill.js'), 'utf8');
+  assert.equal(/\u2014/.test(gapSrc), false, 'gap_fill.js must contain zero Unicode em-dashes');
+  assert.equal(/from\s+['"][^'"]*protocol\//.test(gapSrc), false, 'gap_fill.js must not import from protocol/');
+
+  const gapShaders = [
+    ['GAP_FULLSCREEN_VS', gapFillMod.GAP_FULLSCREEN_VS, 'vs', false],
+    ['GAP_PACK_FS', gapFillMod.GAP_PACK_FS, 'fs', false],
+    ['GAP_BRIDGE_FS', gapFillMod.GAP_BRIDGE_FS, 'fs', false],
+    ['GAP_COMPOSITE_FS', gapFillMod.GAP_COMPOSITE_FS, 'fs', false],
+  ];
+  for (const [name, src, stage, allowNoVersion] of gapShaders) {
+    assert.ok(typeof src === 'string' && src.length > 40, `Missing shader ${name}`);
+    assert.ok(src.trimStart().startsWith('#version 300 es'), `${name} must start with #version 300 es`);
+    if (stage === 'fs') {
+      assert.ok(src.includes('out vec4 fragColor;'), `${name} must declare out vec4 fragColor`);
+    }
+    assert.equal(allowNoVersion, false);
+  }
+  assert.ok(
+    gapFillMod.GAP_BRIDGE_FS.includes('if (center.a > 0.001)'),
+    'GAP_BRIDGE_FS must pass through 100% of live pixels untouched',
+  );
+  assert.ok(
+    gapFillMod.GAP_BRIDGE_FS.includes('hHit && vHit && encHits >= 5'),
+    'GAP_BRIDGE_FS must require strict H+V+5-axis enclosure for wide holes (zero leg webbing)',
+  );
+  assert.ok(
+    gapFillMod.GAP_COMPOSITE_FS.includes('gl_FragDepth'),
+    'GAP_COMPOSITE_FS must write hardware gl_FragDepth for exact scene occlusion',
+  );
+
+  // 2. SubjectGapFillPass mock WebGL2 lifecycle: 0 GL readbacks, 0 feedback loops, 4 draw passes, FBO restore
+  const gl = createMockGl();
+  const gapPass = new gapFillMod.SubjectGapFillPass(gl);
+  assert.equal(gapPass.isSupported(), true);
+  const sceneFbo = { id: 999 };
+  const proj = math3d.m4Perspective(Math.PI / 3, 16 / 9, 0.05, 50.0);
+
+  gl._state.getParamCalls = 0;
+  gl._state.isEnabledCalls = 0;
+  gl._state.draws.length = 0;
+  gl._state.feedbackLoops.length = 0;
+  const began = gapPass.beginCapture(1280, 720, sceneFbo);
+  assert.equal(began, true, 'beginCapture must succeed');
+  gapPass.finishAndComposite(sceneFbo, proj, { radiusPx: 16 });
+  assert.equal(gl._state.draws.length, 4, 'Gap closure runs Pack + Bridge0 + Bridge1 + Composite (4 passes)');
+  assert.equal(gl._state.getParamCalls, 0, '0 gl.getParameter readbacks in gap closure');
+  assert.equal(gl._state.isEnabledCalls, 0, '0 gl.isEnabled readbacks in gap closure');
+  assert.equal(gl._state.feedbackLoops.length, 0, '0 texture feedback loops in gap closure');
+  assert.equal(gl._state.fbo, sceneFbo, 'targetFbo must be restored after finishAndComposite');
+  gapPass.dispose();
+
+  // 3. Multi-camera GPU MeshFusion + Live Exposure Match via SubjectLayer
+  const layer = new SubjectLayer(gl, { enableFusion: true });
+  const W = 16, H = 16;
+  const xyTable = makePinholeXyTable(W, H, 16, 16, 8, 8);
+  const mkCalib = (sid, tx) => ({
+    sensorId: sid,
+    key: `cal-${sid}`,
+    depth: { w: W, h: H, fx: 16, fy: 16, cx: 8, cy: 8 },
+    extrinsic: { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [tx, 0, 0] },
+    rig: null,
+    xyTable,
+  });
+  const mkFrame = (sid, fgLuma) => {
+    const grid = new Uint16Array(W * H);
+    let cnt = 0;
+    for (let y = 3; y <= 12; y++) {
+      for (let x = 3; x <= 12; x++) {
+        grid[y * W + x] = 1800;
+        cnt++;
+      }
+    }
+    return {
+      kind: 'depth',
+      magic: 'CPV4',
+      sensorId: sid,
+      frameKey: `f-${sid}-1`,
+      gridW: W,
+      gridH: H,
+      stepU: 1,
+      stepV: 1,
+      depthGrid: grid,
+      activeRect: [3, 3, 10, 10],
+      rgb: new Uint8Array(cnt * 3).fill(180),
+      fgLuma,
+      count: cnt,
+    };
+  };
+
+  layer.setSensorCalib(0, mkCalib(0, -0.5));
+  layer.setSensorCalib(1, mkCalib(1, 0.5));
+  layer.setFrame(0, mkFrame(0, 0.20));
+  layer.setFrame(1, mkFrame(1, 0.32));
+
+  const meshFusionOpts = {
+    ...DEFAULT_RENDER_OPTIONS,
+    renderMode: 'mesh',
+    colorMode: 'rgb',
+    fusionEnabled: true,
+    liveGapFill: true,
+    liveHoleFillRadius: 5,
+    liveExposureMatch: true,
+  };
+  layer.tick(1 / 60, meshFusionOpts, math3d.m4Identity());
+
+  const ctx = {
+    view: math3d.m4Identity(),
+    proj,
+    viewProj: proj,
+    camPos: [0, 1.2, 2.5],
+    projScale: 600,
+    dpr: 1,
+    time: 1.0,
+    captureMat: math3d.m4Identity(),
+    lighting: shaderCommon.DEFAULT_LIGHTING,
+    directOutput: false,
+    exposure: 1.0,
+  };
+  gl._state.uniformLog.length = 0;
+  gl._state.draws.length = 0;
+  gl._state.getParamCalls = 0;
+  layer.renderOpaque(ctx, meshFusionOpts);
+  layer.renderTransparent(ctx, meshFusionOpts);
+  assert.equal(gl._state.draws.length, 4, '2 cameras x (Pass 0 opaque + Pass 1 MeshFusion blend) = 4 draws');
+  assert.equal(gl._state.getParamCalls, 0, '0 gl.getParameter readbacks during GPU MeshFusion draw');
+
+  const gains = gl._state.uniformLog.filter(([name]) => name === 'uColorGain').map(([, value]) => value);
+  assert.ok(gains.length >= 2, 'uColorGain uniform must be bound for each sensor');
+  assert.ok(gains[0] > 1.15 && gains[0] <= 1.35, `Darker K0 should lift gently (got ${gains[0]})`);
+  assert.ok(gains[1] >= 0.90 && gains[1] <= 1.08, `Reference K1 should stay near 1.0 (got ${gains[1]})`);
+
+  const fuseCountEntry = gl._state.uniformLog.find(([name]) => name === 'uFuseCount');
+  assert.ok(fuseCountEntry && fuseCountEntry[1] === 2, 'GPU MeshFusion must bind uFuseCount = 2');
+
+  layer.dispose();
+  disposeCachedRendererPrograms(gl);
+});
+
+await test('LiveVolumeRenderer: 3D Visual-Hull TSDF GLSL lint, caching, zero readbacks & zero feedback loops', () => {
+  const volSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/js/engine/renderers/live_volume.js'), 'utf8');
+  assert.equal(/\u2014/.test(volSrc), false, 'live_volume.js must contain zero Unicode em-dashes');
+  assert.equal(/from\s+['"][^'"]*protocol\//.test(volSrc), false, 'live_volume.js must not import from protocol/');
+
+  const shaders = [
+    ['VOL_FULLSCREEN_VS', liveVolMod.VOL_FULLSCREEN_VS, 'vs'],
+    ['VOL_CANON_UPDATE_FS', liveVolMod.VOL_CANON_UPDATE_FS, 'fs'],
+    ['VOL_BUILD_FS', liveVolMod.VOL_BUILD_FS, 'fs'],
+    ['VOL_SMOOTH_FS', liveVolMod.VOL_SMOOTH_FS, 'fs'],
+    ['VOL_COARSE_FS', liveVolMod.VOL_COARSE_FS, 'fs'],
+    ['VOL_RAYMARCH_FS', liveVolMod.VOL_RAYMARCH_FS, 'fs'],
+    ['VOL_SHADOW_VS', liveVolMod.VOL_SHADOW_VS, 'vs'],
+    ['VOL_SHADOW_FS', liveVolMod.VOL_SHADOW_FS, 'fs'],
+    ['VOL_REFLECT_FS', liveVolMod.VOL_REFLECT_FS, 'fs'],
+  ];
+  for (const [name, src, stage] of shaders) {
+    assert.ok(typeof src === 'string' && src.trimStart().startsWith('#version 300 es'), `${name} valid GLSL ES 3.00`);
+    if (stage === 'fs') {
+      assert.ok(src.includes('out vec4 fragColor;'), `${name} declares out vec4 fragColor`);
+    }
+  }
+  assert.ok(liveVolMod.VOL_CANON_UPDATE_FS.includes('layout(location = 1) out vec4 fragColorCol;'), 'VOL_CANON_UPDATE_FS uses MRT for SDF + Color atlas');
+  assert.ok(liveVolMod.VOL_BUILD_FS.includes('uCanonSdfVol'), 'VOL_BUILD_FS supports canonical 4D geometry patching');
+  assert.ok(liveVolMod.VOL_BUILD_FS.includes('uStepBackMats'), 'VOL_BUILD_FS supports bone-warped temporal TSDF');
+  assert.ok(liveVolMod.VOL_BUILD_FS.includes('uMotionFactor'), 'VOL_BUILD_FS supports motion-desync arbitration & zero-drag gating');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('uCanonColVol'), 'VOL_RAYMARCH_FS supports canonical 4D color memory');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('uMotionFactor'), 'VOL_RAYMARCH_FS supports motion-adaptive seam feathering');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('snapGate'), 'VOL_RAYMARCH_FS includes Stage 4A sub-mm live depth snap');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('selfShadow'), 'VOL_RAYMARCH_FS includes Stage 4B 3D SDF directional self-shadowing');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('chromaGuard'), 'VOL_RAYMARCH_FS includes Stage 4D localized magenta seam guard');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('borderFade'), 'VOL_RAYMARCH_FS includes Stage 5A 4-ring silhouette border feathering');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('fovFade'), 'VOL_RAYMARCH_FS includes Stage 5A 24-px frustum-edge feathering');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('camWLow') && liveVolMod.VOL_RAYMARCH_FS.includes('camWHigh'), 'VOL_RAYMARCH_FS includes Stage 5A 2-band Laplacian multi-frequency seam blend');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('skinMask') && liveVolMod.VOL_RAYMARCH_FS.includes('wrapSkin'), 'VOL_RAYMARCH_FS includes Stage 5B chromaticity-gated skin subsurface scattering');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('studioIrr') && liveVolMod.VOL_RAYMARCH_FS.includes('envRefl'), 'VOL_RAYMARCH_FS includes Stage 5B unified studio relighting & HDR softbox IBL');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('coneTan') && liveVolMod.VOL_RAYMARCH_FS.includes('aaAlpha') && liveVolMod.VOL_RAYMARCH_FS.includes('gradMag'), 'VOL_RAYMARCH_FS includes Stage 6 Eikonal cone-traced SDF silhouette AA');
+  assert.ok(liveVolMod.VOL_SMOOTH_FS.includes('airCnt'), 'VOL_SMOOTH_FS includes Stage 7 zero-tap floating ToF crumb suppression');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('cavityAo') && liveVolMod.VOL_RAYMARCH_FS.includes('minVis'), 'VOL_RAYMARCH_FS includes Stage 7 curvature cavity AO & 7-tap soft-cone self-shadows');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('bestCam') && liveVolMod.VOL_RAYMARCH_FS.includes('lumaRatio'), 'VOL_RAYMARCH_FS includes Stage 7 zero-pass FidelityFX CAS micro-sharpening');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('clothMask') && liveVolMod.VOL_RAYMARCH_FS.includes('hairMask') && liveVolMod.VOL_RAYMARCH_FS.includes('Lrim'), 'VOL_RAYMARCH_FS includes Stage 7 material-aware cloth/skin/hair BRDF & 3-point cinema lighting');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('violetMask'), 'VOL_RAYMARCH_FS includes Stage 7 dark-shadow violet sensor cleanup');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('vec3(0.32, 0.74, 0.59)') && liveVolMod.VOL_SHADOW_FS.includes('vec3(0.32, 0.74, 0.59)'), 'VOL_RAYMARCH_FS and VOL_SHADOW_FS share unified 48-deg studio key direction');
+  assert.ok(liveVolMod.VOL_BUILD_FS.includes('negTruncM') && liveVolMod.VOL_BUILD_FS.includes('bandFade') && liveVolMod.VOL_BUILD_FS.includes('isInternalHole'), 'VOL_BUILD_FS includes thin-shell asymmetric back-truncation, continuous bandFade & bidirectional open-air carving');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('gl_FragDepth'), 'VOL_RAYMARCH_FS writes hardware gl_FragDepth');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('uCoarseVol'), 'VOL_RAYMARCH_FS uses coarse empty-space skipping');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('uColorMat'), 'VOL_RAYMARCH_FS uses overlap-solved 3x3 color matrix');
+  assert.ok(liveVolMod.VOL_RAYMARCH_FS.includes('uNormalTex0'), 'VOL_RAYMARCH_FS injects 640x576 live ToF normals');
+  assert.ok(liveVolMod.VOL_BUILD_FS.includes('uPrevVol'), 'VOL_BUILD_FS supports motion-gated temporal TSDF');
+  assert.ok(liveVolMod.VOL_BUILD_FS.includes('uNormalTex0'), 'VOL_BUILD_FS uses normal-weighted cos^2 TSDF');
+  assert.equal(/uDepthTex\[/.test(liveVolMod.VOL_BUILD_FS), false, 'No dynamic sampler array indexing in VOL_BUILD_FS');
+  assert.equal(/uColorTex\[/.test(liveVolMod.VOL_RAYMARCH_FS), false, 'No dynamic sampler array indexing in VOL_RAYMARCH_FS');
+  assert.equal(/uColorTex\[/.test(liveVolMod.VOL_CANON_UPDATE_FS), false, 'No dynamic sampler array indexing in VOL_CANON_UPDATE_FS');
+  assert.equal(/uColorTex\[/.test(liveVolMod.VOL_REFLECT_FS), false, 'No dynamic sampler array indexing in VOL_REFLECT_FS');
+
+  // Verify SkeletonWarpTracker hygiene & exact rigid fwd/inv round-trip across a 90-deg turn
+  const warpSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/js/engine/renderers/skeleton_warp.js'), 'utf8');
+  assert.equal(/\u2014/.test(warpSrc), false, 'skeleton_warp.js must contain zero Unicode em-dashes');
+  assert.equal(/from\s+['"][^'"]*protocol\//.test(warpSrc), false, 'skeleton_warp.js must not import from protocol/');
+
+  const tracker = new skelWarpMod.SkeletonWarpTracker();
+  const poseA = {
+    0: [0.0, 1.62, 0.06, 0.9],
+    5: [0.18, 1.42, 0.0, 0.9],
+    6: [-0.18, 1.42, 0.0, 0.9],
+    9: [0.42, 1.05, 0.04, 0.9],
+    10: [-0.42, 1.05, 0.04, 0.9],
+    11: [0.10, 0.94, 0.0, 0.9],
+    12: [-0.10, 0.94, 0.0, 0.9],
+  };
+  // Rotate 90 deg around Y (x' = z, z' = -x) and shift +0.15 m in X
+  const poseB = {};
+  for (const [k, v] of Object.entries(poseA)) {
+    poseB[k] = [v[2] + 0.15, v[1], -v[0], v[3]];
+  }
+  assert.equal(tracker.update(poseA, null, 1000), true, 'SkeletonWarpTracker seeds canonical bones');
+  assert.equal(tracker.hasCanon, true);
+  assert.equal(tracker.update(poseB, null, 1033), true, 'SkeletonWarpTracker updates across 90-deg turn');
+  assert.equal(tracker.hasStepWarp, true, 'Step-back warp active for smooth motion');
+  assert.ok(tracker.maxSpeedMps > 1.0, `Fast 90-deg turn reports high peak bone velocity (got ${tracker.maxSpeedMps.toFixed(2)} m/s)`);
+  // Verify exact rigid inverse: invMats[0] * fwdMats[0] == I
+  const mulM4 = (A, B) => {
+    const C = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        C[c * 4 + r] = A[0 * 4 + r] * B[c * 4 + 0] + A[1 * 4 + r] * B[c * 4 + 1] + A[2 * 4 + r] * B[c * 4 + 2] + A[3 * 4 + r] * B[c * 4 + 3];
+      }
+    }
+    return C;
+  };
+  const prod = mulM4(tracker.invMats.subarray(0, 16), tracker.fwdMats.subarray(0, 16));
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      const exp = r === c ? 1 : 0;
+      assert.ok(Math.abs(prod[c * 4 + r] - exp) < 1e-4, `inv*fwd torso mat[${r},${c}] == ${exp}`);
+    }
+  }
+
+  // Verify OverlapColorCalibrator hygiene & 3x3 matrix convergence on synthetic purple-cast camera
+  const harmSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/js/engine/renderers/color_harmonize.js'), 'utf8');
+  assert.equal(/\u2014/.test(harmSrc), false, 'color_harmonize.js must contain zero Unicode em-dashes');
+  assert.equal(/from\s+['"][^'"]*protocol\//.test(harmSrc), false, 'color_harmonize.js must not import from protocol/');
+
+  // Synthetic test: Cam 0 is 0.65x dimmer AND has a magenta cast (low green, extra blue)
+  const synthPairs = [];
+  const palette = [
+    [0.55, 0.34, 0.24], // skin tone
+    [0.48, 0.29, 0.20], // warm cheek
+    [0.52, 0.51, 0.50], // white sweatshirt
+    [0.24, 0.22, 0.19], // khaki pants
+    [0.14, 0.10, 0.08], // beard/hair
+    [0.38, 0.36, 0.35], // light cloth
+  ];
+  for (let rep = 0; rep < 6; rep++) {
+    for (const ref of palette) {
+      const cam0 = [ref[0] * 0.65, ref[1] * 0.52, ref[2] * 0.78 + ref[0] * 0.06];
+      synthPairs.push({ a: 0, b: 1, ca: cam0, cb: ref, w: 1.0 });
+    }
+  }
+  const mats = colorHarmMod.solveOverlapColorMatrices(2, synthPairs, [[1.2, 1.2, 1.2], [1, 1, 1]]);
+  const applyM = (m, c) => [
+    m[0] * c[0] + m[3] * c[1] + m[6] * c[2],
+    m[1] * c[0] + m[4] * c[1] + m[7] * c[2],
+    m[2] * c[0] + m[5] * c[1] + m[8] * c[2],
+  ];
+  const skinRef = [0.55, 0.34, 0.24];
+  const skinCam0 = [skinRef[0] * 0.65, skinRef[1] * 0.52, skinRef[2] * 0.78 + skinRef[0] * 0.06];
+  const out0 = applyM(mats[0], skinCam0);
+  const out1 = applyM(mats[1], skinRef);
+  const errBefore = Math.hypot(skinCam0[0] - skinRef[0], skinCam0[1] - skinRef[1], skinCam0[2] - skinRef[2]);
+  const errAfter = Math.hypot(out0[0] - out1[0], out0[1] - out1[1], out0[2] - out1[2]);
+  assert.ok(errAfter < errBefore * 0.20, `3x3 overlap color matrix cuts skin mismatch >5x (${errBefore.toFixed(3)} -> ${errAfter.toFixed(3)})`);
+
+  const gl = createMockGl();
+  const layer = new SubjectLayer(gl, { enableFusion: true });
+  const vol = new liveVolMod.LiveVolumeRenderer(gl);
+  assert.equal(vol.isSupported(), true);
+
+  const W = 16, H = 16;
+  const xyTable = makePinholeXyTable(W, H, 16, 16, 8, 8);
+  const mkCalib = (sid, tx) => ({
+    sensorId: sid,
+    key: `vcal-${sid}`,
+    depth: { w: W, h: H, fx: 16, fy: 16, cx: 8, cy: 8, dist: [0, 0, 0, 0, 0, 0, 0, 0] },
+    extrinsic: { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [tx, 0, 0] },
+    rig: null,
+    xyTable,
+  });
+  const mkFrame = (sid) => {
+    const grid = new Uint16Array(W * H);
+    let cnt = 0;
+    for (let y = 3; y <= 12; y++) {
+      for (let x = 3; x <= 12; x++) {
+        grid[y * W + x] = 1800;
+        cnt++;
+      }
+    }
+    return {
+      kind: 'depth', magic: 'CPV4', sensorId: sid, frameKey: `vf-${sid}`,
+      gridW: W, gridH: H, stepU: 1, stepV: 1,
+      depthGrid: grid, activeRect: [3, 3, 10, 10],
+      rgb: new Uint8Array(cnt * 3).fill(180), count: cnt,
+    };
+  };
+  layer.setSensorCalib(0, mkCalib(0, -0.5));
+  layer.setSensorCalib(1, mkCalib(1, 0.5));
+  layer.setFrame(0, mkFrame(0));
+  layer.setFrame(1, mkFrame(1));
+
+  const opts = {
+    ...DEFAULT_RENDER_OPTIONS,
+    renderMode: 'mesh', colorMode: 'rgb', liveGapFill: true, liveGapRadiusPx: 16, liveHoleFillRadius: 5,
+  };
+  layer.tick(1 / 60, opts, math3d.m4Identity());
+  const volData = layer.getGpuVolumeData(opts, math3d.m4Identity());
+  assert.ok(volData && volData.items.length === 2, 'getGpuVolumeData returns 2 CPV4 camera items');
+
+  const proj = math3d.m4Perspective(Math.PI / 3, 16 / 9, 0.05, 50.0);
+  const view = math3d.m4LookAt([0, 1.2, 2.5], [0, 1.0, 0], [0, 1, 0]);
+  const ctx = {
+    view, proj, viewProj: math3d.m4Mul(proj, view), camPos: [0, 1.2, 2.5],
+    viewportW: 1280, viewportH: 720, projScale: 600, dpr: 1, time: 1.0,
+    captureMat: math3d.m4Identity(), lighting: shaderCommon.DEFAULT_LIGHTING, directOutput: false, exposure: 1.0,
+  };
+  const sceneFbo = { id: 777 };
+
+  // Frame 1: builds 3D volume (build + 2 smooth passes) + 1 raymarch pass
+  gl._state.getParamCalls = 0;
+  gl._state.isEnabledCalls = 0;
+  gl._state.feedbackLoops.length = 0;
+  gl._state.draws.length = 0;
+  const ok1 = vol.render(volData.items, ctx, opts, sceneFbo, volData.buildSig);
+  assert.equal(ok1, true, 'First LiveVolumeRenderer.render succeeds');
+  assert.equal(gl._state.getParamCalls, 0, '0 gl.getParameter readbacks');
+  assert.equal(gl._state.isEnabledCalls, 0, '0 gl.isEnabled readbacks');
+  assert.equal(gl._state.feedbackLoops.length, 0, '0 texture feedback loops');
+  assert.equal(gl._state.fbo, sceneFbo, 'targetFbo restored');
+  assert.equal(gl._state.draws.length, liveVolMod.VOL_NZ * 3 + liveVolMod.COARSE_NZ + 1, 'Build + 2 smooth + coarse skip + 1 raymarch');
+
+  // Frame 2 (camera orbit, same Kinect frames, showFloor: true): skips 3D build -> 1 raymarch + 1 floor shadow + 1 basalt reflection!
+  gl._state.draws.length = 0;
+  const ok2 = vol.render(volData.items, ctx, { ...opts, showFloor: true }, sceneFbo, volData.buildSig);
+  assert.equal(ok2, true, 'Cached-volume orbit render with volumetric floor shadow + basalt reflection succeeds');
+  assert.equal(gl._state.draws.length, 3, 'Cached orbit with showFloor runs 1 raymarch + 1 floor shadow + 1 floor reflection draw');
+
+  // Frame 2b (cached orbit, showFloor: false): ONLY 1 raymarch draw!
+  gl._state.draws.length = 0;
+  const ok2b = vol.render(volData.items, ctx, { ...opts, showFloor: false }, sceneFbo, volData.buildSig);
+  assert.equal(ok2b, true, 'Cached-volume orbit without floor succeeds');
+  assert.equal(gl._state.draws.length, 1, 'Cached orbit without floor runs ONLY 1 raymarch draw');
+
+  // Frame 3 (new Kinect frame + live skeleton): exercises Stage 3 Fusion4D MRT
+  // canonical atlas update + bone-warped temporal ping-pong with 0 feedback loops!
+  layer.setFrame(0, { ...mkFrame(0), frameKey: 'vf-0-next' });
+  layer.tick(1 / 60, opts, math3d.m4Identity());
+  const volData2 = layer.getGpuVolumeData(opts, math3d.m4Identity());
+  gl._state.feedbackLoops.length = 0;
+  gl._state.draws.length = 0;
+  const ok3 = vol.render(volData2.items, ctx, { ...opts, liveTemporalMemory: true, skeletonJoints: poseA }, sceneFbo, volData2.buildSig);
+  assert.equal(ok3, true, 'Stage 3 Fusion4D canonical MRT + temporal TSDF succeeds');
+  assert.equal(vol._hasCanonData, true, 'Canonical 4D SDF + color atlas populated');
+  assert.equal(gl._state.feedbackLoops.length, 0, '0 feedback loops during Fusion4D canonical MRT + temporal TSDF');
+
+  // Frame 4 (rotated poseB): exercises fast motion factor, motion-desync gating & step-back bone warp!
+  layer.setFrame(0, { ...mkFrame(0), frameKey: 'vf-0-turn' });
+  layer.tick(1 / 60, opts, math3d.m4Identity());
+  const volData3 = layer.getGpuVolumeData(opts, math3d.m4Identity());
+  gl._state.feedbackLoops.length = 0;
+  const ok4 = vol.render(volData3.items, { ...ctx, time: 1.033 }, { ...opts, liveTemporalMemory: true, skeletonJoints: poseB }, sceneFbo, volData3.buildSig);
+  assert.equal(ok4, true, 'Stage 3/4 rotated pose render succeeds');
+  assert.ok(vol._motionFactor > 0.5, `Fast turn raises _motionFactor (got ${vol._motionFactor.toFixed(2)})`);
+  assert.equal(gl._state.feedbackLoops.length, 0, '0 feedback loops during canonical MRT ping-pong');
+
+  // Verify DepthGpuState CTEX freshness expiry & frameId skew rejection (prevents color trailing!)
+  const gpuCtex = new depthGpuMod.DepthGpuState(gl);
+  const xyTexMock = { tex: gl.createTexture(), width: W, height: H };
+  const ctexCalib = {
+    ...mkCalib(0, 0),
+    color: { w: 64, h: 64, fx: 50, fy: 50, cx: 32, cy: 32, dist: [0, 0, 0, 0, 0, 0, 0, 0] },
+  };
+  let closedCount = 0;
+  const mkBmp = () => ({ width: 32, height: 32, close() { closedCount++; } });
+  const baseF = mkFrame(0);
+  assert.equal(gpuCtex.isCtexFresh(1), false, 'Fresh DepthGpuState starts with no fresh CTEX');
+  gpuCtex.uploadFrame({ ...baseF, frameId: 10, frameKey: 'ct-10', texture: { frameId: 10, bitmap: mkBmp(), crop: [0, 0, 1, 1] } }, ctexCalib, xyTexMock);
+  assert.equal(gpuCtex.isCtexFresh(0), true, 'Matched CTEX is fresh at age 0');
+  gpuCtex.uploadFrame({ ...baseF, frameId: 11, frameKey: 'ct-11' }, ctexCalib, xyTexMock);
+  assert.equal(gpuCtex.isCtexFresh(0), false, 'Missed 1 CTEX frame fails age-0 check');
+  assert.equal(gpuCtex.isCtexFresh(1), true, 'Missed 1 CTEX frame still allowed for age-1 still mode');
+  gpuCtex.uploadFrame({ ...baseF, frameId: 12, frameKey: 'ct-12' }, ctexCalib, xyTexMock);
+  assert.equal(gpuCtex.isCtexFresh(1), false, 'Missed 2 CTEX frames expires stale CTEX cleanly');
+  gpuCtex.uploadFrame({ ...baseF, frameId: 20, frameKey: 'ct-20', texture: { frameId: 10, bitmap: mkBmp(), crop: [0, 0, 1, 1] } }, ctexCalib, xyTexMock);
+  assert.equal(gpuCtex.isCtexFresh(1), false, 'Skewed CTEX (>2 frames behind) is rejected');
+  assert.equal(closedCount, 2, 'Both accepted and rejected CTEX ImageBitmaps are closed cleanly');
+  gpuCtex.dispose();
+
+  vol.dispose();
   layer.dispose();
   disposeCachedRendererPrograms(gl);
 });

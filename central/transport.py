@@ -143,8 +143,12 @@ class SceneBundler:
     GRACE_S = 0.003                 # min wait after a bundle's first frame
     FID_SYNC_MAX_DIFF = 8           # max fid spread to treat fids as synced
     FID_RESET_DROP_MAX = 30         # drop late fids up to this many behind
+    FID_SKEW_FALLBACK_FAILS = 8     # incomplete/late streak -> cap/latest
+    FID_SKEW_COOLDOWN_S = 60.0      # re-probe fid mode after 60 s
     SYNC_CAP_WINDOW_NS = 16_000_000 # +/-16 ms capture_ns matching window
-    CAP_CLOCK_MAX_DIFF_NS = 1_000_000_000  # 1s max spread for shared clock
+    CAP_CLOCK_MAX_DIFF_NS = 25_000_000     # 25 ms max spread for shared clock
+    CAP_SKEW_FALLBACK_FAILS = 8            # incomplete/late streak -> latest
+    CAP_SKEW_COOLDOWN_S = 60.0             # re-probe cap mode after 60 s
     CAP_MIN_REAL_NS = 5_000_000     # >= 5 ms distinguishes real ns timestamps
     CAP_RESET_BACK_NS = 2_000_000_000      # >2s backwards jump -> clock reset
     MAX_BUCKETS = 2
@@ -162,6 +166,10 @@ class SceneBundler:
         self._last_flushed_fid = None
         self._last_flushed_cap = None
         self._last_flushed_sids = set()
+        self._fid_skew_fails = 0
+        self._fid_bad_until = 0.0
+        self._cap_skew_fails = 0
+        self._cap_clock_bad_until = 0.0
         self._last_flush = time.monotonic()
         self._closed = False
         self._stat = {"n": 0, "complete": 0, "late_dropped": 0,
@@ -183,11 +191,12 @@ class SceneBundler:
                 return "cap"
             return "latest"
         fids = [self._last_fid.get(s) for s in active]
-        if all(f is not None for f in fids):
+        if now >= self._fid_bad_until and all(f is not None for f in fids):
             if (max(fids) - min(fids)) <= self.FID_SYNC_MAX_DIFF:
                 return "fid"
         caps = [self._last_cap.get(s, 0) for s in active]
-        if (all(c >= self.CAP_MIN_REAL_NS for c in caps)
+        if (now >= self._cap_clock_bad_until
+                and all(c >= self.CAP_MIN_REAL_NS for c in caps)
                 and (max(caps) - min(caps)) <= self.CAP_CLOCK_MAX_DIFF_NS):
             return "cap"
         return "latest"
@@ -263,6 +272,13 @@ class SceneBundler:
                 behind = self._last_flushed_fid - fid
                 if 0 <= behind <= self.FID_RESET_DROP_MAX:
                     self._stat["late_dropped"] += 1
+                    self._fid_skew_fails += 1
+                    if self._fid_skew_fails >= self.FID_SKEW_FALLBACK_FAILS:
+                        self._fid_bad_until = now + self.FID_SKEW_COOLDOWN_S
+                        self._fid_skew_fails = 0
+                        self._switch_mode_if_needed(self._detect_mode(now))
+                        self._insert_bucket(sensor_id, payload, cap, now, fid)
+                        self._cv.notify()
                     return
                 if behind > self.FID_RESET_DROP_MAX:
                     # Counter wrapped or node restarted from 0: reset anchor.
@@ -277,6 +293,13 @@ class SceneBundler:
                       or (cap <= self._last_flushed_cap + self.SYNC_CAP_WINDOW_NS
                           and sensor_id not in self._last_flushed_sids)):
                     self._stat["late_dropped"] += 1
+                    self._cap_skew_fails += 1
+                    if self._cap_skew_fails >= self.CAP_SKEW_FALLBACK_FAILS:
+                        self._cap_clock_bad_until = now + self.CAP_SKEW_COOLDOWN_S
+                        self._cap_skew_fails = 0
+                        self._switch_mode_if_needed("latest")
+                        self._insert_bucket(sensor_id, payload, cap, now, fid)
+                        self._cv.notify()
                     return
 
             self._insert_bucket(sensor_id, payload, cap, now, fid)
@@ -337,6 +360,15 @@ class SceneBundler:
                     self._last_flushed_fid = flushed_key
                     self._buckets = [b for b in self._buckets
                                      if b[0] > flushed_key]
+                    if len(active) > 1:
+                        if len(entries) >= len(active):
+                            self._fid_skew_fails = 0
+                        else:
+                            self._fid_skew_fails += 1
+                            if self._fid_skew_fails >= self.FID_SKEW_FALLBACK_FAILS:
+                                self._fid_bad_until = now + self.FID_SKEW_COOLDOWN_S
+                                self._fid_skew_fails = 0
+                                self._switch_mode_if_needed(self._detect_mode(now))
                 elif self._mode == "cap":
                     caps = [c for (_p, c, _a, _f) in entries.values() if c > 0]
                     ref_cap = max(caps) if caps else flushed_key
@@ -344,6 +376,15 @@ class SceneBundler:
                     self._last_flushed_sids = set(entries.keys())
                     cutoff = ref_cap + self.SYNC_CAP_WINDOW_NS
                     self._buckets = [b for b in self._buckets if b[0] > cutoff]
+                    if len(active) > 1:
+                        if len(entries) >= len(active):
+                            self._cap_skew_fails = 0
+                        else:
+                            self._cap_skew_fails += 1
+                            if self._cap_skew_fails >= self.CAP_SKEW_FALLBACK_FAILS:
+                                self._cap_clock_bad_until = now + self.CAP_SKEW_COOLDOWN_S
+                                self._cap_skew_fails = 0
+                                self._switch_mode_if_needed("latest")
                 else:
                     self._buckets = []
                 batch = sorted(entries.items())
@@ -370,10 +411,10 @@ class SceneBundler:
                 s["cap_max"] = max(s["cap_max"], cap)
         now = time.monotonic()
         if now - self._last_report >= self.REPORT_EVERY_S and s["n"]:
-            print("[preview] %s: %.1f bundles/s | %d%% complete | %d late drop | "
+            print("[preview] %s [%s]: %.1f bundles/s | %d%% complete | %d late drop | "
                   "arrival spread avg %.1f max %.1f ms | capture spread avg "
                   "%.1f max %.1f ms (node clocks)" % (
-                      self.label, s["n"] / (now - self._last_report),
+                      self.label, self._mode, s["n"] / (now - self._last_report),
                       100 * s["complete"] // s["n"],
                       s["late_dropped"],
                       s["arr"] / s["n"], s["arr_max"],

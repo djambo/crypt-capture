@@ -874,6 +874,112 @@ def test_calibrate_floor_seeded_and_imu_refresh():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_rough_after_floor_preserves_y0():
+    """Pick Floor followed by Rough Align (skeleton upgrade + repeated rough)
+    must keep every camera's floor glued to y = 0 and persist floor_y/floor_sensors."""
+    from node.sim_node import parse_pose
+    root = tempfile.mkdtemp()
+    try:
+        rig_path = os.path.join(root, "rig_calib.json")
+        srv = PreviewServer(rig_calib=rig_path, wire="cpv4",
+                            recordings_dir=root, scene_sync=False)
+        srv.send_to_nodes = lambda cmd: 2
+        msgs = []
+        srv._broadcast_text = msgs.append
+
+        rng = np.random.RandomState(11)
+        floor_w = np.column_stack([
+            rng.uniform(-1.5, 1.5, 900),
+            rng.normal(scale=0.003, size=900),
+            rng.uniform(-1.5, 1.5, 900),
+        ])
+        poses = {
+            0: parse_pose("0,0.0,1.4,2.2,-18,90"),
+            1: parse_pose("115,1.8,1.25,-1.0,-15,-90"),
+        }
+        poses = {s: (np.array(R), np.array(t)) for s, (R, t) in poses.items()}
+        raw_floors = {}
+        seeds = {}
+        for sid, (R_vw, t_vw) in poses.items():
+            R_wv, t_wv = R_vw.T, -R_vw.T.dot(t_vw)
+            raw_floors[sid] = (floor_w.dot(R_wv.T) + t_wv).astype(np.float32)
+            seed_pt = R_wv.dot(np.array([0.0, 0.0, 0.0])) + t_wv
+            seeds[str(sid)] = [float(seed_pt[0]), float(seed_pt[1]), float(seed_pt[2])]
+            srv._sensor_rotation[sid] = 90 if sid == 0 else 270
+            g = R_vw.T.dot([0.0, -1.0, 0.0])
+            srv._sensor_gravity[sid] = (float(g[0]), float(g[1]), float(g[2]))
+
+        # 1) Seeded floor calibration (Pick Floor)
+        calib_session.start_calibration(srv, {
+            "cmd": "calibrate_floor", "seconds": 30.0, "seeds": seeds,
+        })
+        sess = srv._calib_session
+        for sid in (0, 1):
+            calib_session.feed_calibration(srv, sid, raw_floors[sid])
+        calib_session.finish_calibration(srv, sess)
+        assert srv._rig_meta["tier"] == "floor"
+        assert srv._rig_meta["floor_y"] == 0.0
+        assert srv._rig_meta["floor_sensors"] == [0, 1]
+
+        # 2) Rough Align (auto-upgrades to skeleton) — run TWICE to verify
+        # repeated rough passes still preserve y = 0.
+        joint_offsets = np.array([
+            [0.0, 1.6, 0.0], [-0.2, 1.35, 0.0], [0.2, 1.35, 0.0],
+            [-0.15, 0.9, 0.0], [0.15, 0.9, 0.0], [0.0, 0.45, 0.05],
+        ])
+        for run_idx in range(2):
+            msgs.clear()
+            calib_session.start_calibration(srv, {
+                "cmd": "calibrate_rough", "seconds": 30.0, "min_joint_pairs": 40,
+            })
+            sess = srv._calib_session
+            t0 = time.time()
+            for k in range(25):
+                tk = t0 + k * 0.03
+                center = np.array([-0.5 + 0.04 * k, 0.0, -0.3 + 0.03 * (k % 8)])
+                for sid, (R_vw, t_vw) in poses.items():
+                    R_wv, t_wv = R_vw.T, -R_vw.T.dot(t_vw)
+                    joints = []
+                    for jid, off in enumerate(joint_offsets):
+                        pw = center + off + rng.normal(scale=0.03, size=3)
+                        joints.append((jid, R_wv.dot(pw) + t_wv, 0.9))
+                    calib_session.feed_joints(srv, sid, tk, joints)
+            calib_session.finish_calibration(srv, sess)
+
+            done = [m for m in msgs
+                    if m.get("type") == "calib_status" and m.get("state") == "done"]
+            assert len(done) == 1, msgs
+            assert done[0]["tier"] == "skeleton", done[0]
+            assert done[0].get("floor_y") == 0.0, done[0]
+            assert srv._rig_meta["floor_y"] == 0.0
+            assert srv._rig_meta["floor_sensors"] == [0, 1]
+
+            # Both sensors' floors stay glued to y = 0 AND subject aligns.
+            test_w = np.array([0.1, 1.0, 0.2])
+            mapped = {}
+            for sid, (R_vw, t_vw) in poses.items():
+                R, t = srv._rig[sid]
+                fl = raw_floors[sid].dot(R.T) + t
+                assert abs(float(np.median(fl[:, 1]))) < 0.01, (
+                    "run %d sensor %d floor drifted to y=%.3f"
+                    % (run_idx, sid, float(np.median(fl[:, 1]))))
+                p_raw = R_vw.T.dot(test_w - t_vw)
+                mapped[sid] = R.dot(p_raw) + t
+            err = float(np.linalg.norm(mapped[1] - mapped[0]))
+            assert err < 0.08, "run %d inter-sensor err=%.3f m" % (run_idx, err)
+            # Capture volume center between the cameras is anchored near (0, 0) XZ.
+            R0, t0 = srv._rig[0]
+            R1, t1 = srv._rig[1]
+            # The cameras' viewing rays converge near (0, 0) XZ (not at K0=[0,0]).
+            assert float(np.hypot(t0[0], t0[2])) > 0.5, (t0, t1)
+            f0 = R0.dot([0.0, 0.0, -1.0])
+            d0 = -t0[0] * f0[0] - t0[2] * f0[2]
+            assert d0 > 0.5, (t0, f0)
+        print("rough after floor preserves y=0: OK")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_static_http_and_ranges()
     test_cpr1_sidecar_calib_and_meta_endpoint()
@@ -883,4 +989,5 @@ if __name__ == "__main__":
     test_http_keepalive_etag_304_and_immutable_cache()
     test_set_rotation_persistence_replay_and_display_rig()
     test_calibrate_floor_seeded_and_imu_refresh()
+    test_rough_after_floor_preserves_y0()
     print("all relay modern tests passed")

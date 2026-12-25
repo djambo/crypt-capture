@@ -16,9 +16,10 @@ import tempfile
 import numpy as np
 
 from central.calibration import (
-    BallTracker, CentroidTracker, FloorSampler, fit_floor, fit_floor_at_seed,
-    fit_sphere, level_rotation, load_rig_calib, rig_to_dict, save_rig_calib,
-    solve_floor_level, solve_rig, solve_rough, solve_yaw_translation,
+    BallTracker, CentroidTracker, FloorSampler, JointTracker, center_rig_xz,
+    fit_floor, fit_floor_at_seed, fit_sphere, level_rotation, load_rig_calib,
+    rig_to_dict, save_rig_calib, solve_floor_level, solve_rig, solve_rough,
+    solve_skeleton, solve_yaw_translation,
 )
 from node.camera_modes import roll_matrix_view, rotation_from_gravity_view
 from node.sim_node import parse_pose
@@ -370,6 +371,156 @@ def test_vertical_floor_and_seeded_level():
     print("vertical floor + seeded level: OK")
 
 
+def test_align_after_floor_preserves_ground():
+    """Pick Floor / Detect Floor followed by Rough (centroid or skeleton) or
+    Fine must keep the room floor glued to y = 0 instead of dropping it below
+    the ground (sensor ref t=[0,0,0])."""
+    world = synth_room()
+    poses = {
+        0: parse_pose("0,0.0,1.4,2.2,-20,90"),
+        1: parse_pose("120,1.9,1.2,-1.1,-15,-90"),
+        2: parse_pose("-120,-1.8,1.3,-1.2,-18,90"),
+    }
+    poses = {sid: (np.array(R), np.array(t)) for sid, (R, t) in poses.items()}
+    samples, hints, init_rots = {}, {}, {}
+    for sid, (R_vw, t_vw) in poses.items():
+        R_wv, t_wv = R_vw.T, -R_vw.T.dot(t_vw)
+        samples[sid] = world.dot(R_wv.T) + t_wv
+        rot = rotation_from_gravity_view(R_vw.T.dot([0.0, -1.0, 0.0])) or 0
+        init_rots[sid] = rot
+        hints[sid] = np.array(roll_matrix_view(rot)).dot(
+            R_vw.T.dot([0.0, 1.0, 0.0]))
+
+    floor_sol = solve_floor_level(
+        samples, hints, rig=None, initial_rotations=init_rots, target_y=0.0)
+    assert set(floor_sol) == {0, 1, 2}
+
+    # Build a walking L-path + 6-joint skeleton + wand trajectory in world y>=0.
+    rng = np.random.RandomState(42)
+    times = np.arange(80) / 20.0
+    path = np.column_stack([
+        np.where(times < 2.0, -0.8 + 0.8 * times, 0.8),
+        np.full_like(times, 1.0),
+        np.where(times < 2.0, -0.4, -0.4 + 0.6 * (times - 2.0)),
+    ])
+    joint_offsets = np.array([
+        [0.0, 0.65, 0.0], [-0.2, 0.45, 0.0], [0.2, 0.45, 0.0],
+        [-0.15, 0.0, 0.0], [0.15, 0.0, 0.0], [0.0, -0.45, 0.05],
+    ])
+    centroid_tracks = {}
+    joint_tracks = {}
+    wand_tracks = {}
+    wand_world = rng.uniform([-0.8, 0.4, -0.8], [0.8, 1.8, 0.8], size=(80, 3))
+    for sid, (R_vw, t_vw) in poses.items():
+        R_wv, t_wv = R_vw.T, -R_vw.T.dot(t_vw)
+        centroid_tracks[sid] = [
+            (times[k], R_wv.dot(path[k] + rng.normal(scale=0.02, size=3)) + t_wv)
+            for k in range(len(times))
+        ]
+        jt = JointTracker(min_conf=0.3)
+        for k in range(len(times)):
+            joints_k = []
+            for jid, off in enumerate(joint_offsets):
+                # Deliberately heavy jitter (5 cm) that would tilt 6-DoF Kabsch.
+                pw = path[k] + off + rng.normal(scale=0.05, size=3)
+                joints_k.append((jid, R_wv.dot(pw) + t_wv, 0.9))
+            jt.add(sid, times[k], joints_k)
+        joint_tracks[sid] = jt.tracks[sid]
+        wand_tracks[sid] = [
+            (times[k], R_wv.dot(wand_world[k] + rng.normal(scale=0.002, size=3)) + t_wv)
+            for k in range(len(times))
+        ]
+
+    # 1) Centroid rough with floor_rig
+    rough = solve_rough(centroid_tracks, {}, ref=0, floor_rig=floor_sol)
+    assert set(rough) == {0, 1, 2}
+    # 2) Skeleton rough with floor_rig
+    skel = solve_skeleton(joint_tracks, ref=0, min_pairs=40, floor_rig=floor_sol)
+    assert set(skel) == {0, 1, 2}
+    # 3) Fine wand with floor_rig
+    fine = solve_rig(wand_tracks, ref=0, min_pairs=30, floor_rig=floor_sol)
+    assert set(fine) == {0, 1, 2}
+    # 4) Partial floor_rig (only 0 & 1 floored; 2 aligns into 0's y=0 world frame)
+    partial_floor = {0: floor_sol[0], 1: floor_sol[1]}
+    skel_partial = solve_skeleton(
+        joint_tracks, ref=0, min_pairs=40, floor_rig=partial_floor)
+    assert set(skel_partial) == {0, 1, 2}
+
+    test_pt_w = np.array([0.2, 1.0, 0.1])
+    for name, sol, max_reg, max_y in (
+        ("rough", rough, 0.08, 0.01),
+        ("skeleton", skel, 0.08, 0.01),
+        ("fine", fine, 0.02, 0.02),
+        ("skeleton-partial", skel_partial, 0.12, 0.08),
+    ):
+        mapped_pts = {}
+        for sid in (0, 1, 2):
+            R = np.asarray(sol[sid]["R"])
+            t = np.asarray(sol[sid]["t"])
+            Wp = samples[sid].dot(R.T) + t
+            nf, cf, _, _ = fit_floor(Wp, (0, 1, 0))
+            assert nf is not None, "%s sensor %d lost floor" % (name, sid)
+            tilt = np.degrees(np.arccos(np.clip(nf[1], -1, 1)))
+            limit_y = 0.01 if (name == "skeleton-partial" and sid in (0, 1)) else max_y
+            assert abs(cf[1]) < limit_y, "%s sensor %d floor y=%.3f" % (name, sid, cf[1])
+            if name != "skeleton-partial" or sid in (0, 1):
+                assert tilt < 1.0, "%s sensor %d floor tilt=%.2f" % (name, sid, tilt)
+            R_vw, t_vw = poses[sid]
+            p_raw = R_vw.T.dot(test_pt_w - t_vw)
+            mapped_pts[sid] = R.dot(p_raw) + t
+        for sid in (1, 2):
+            err = float(np.linalg.norm(mapped_pts[sid] - mapped_pts[0]))
+            assert err < max_reg, "%s sensor %d reg err=%.3f m" % (name, sid, err)
+    print("align after floor preserves ground: OK (rough, skeleton, fine, partial)")
+
+
+def test_center_rig_xz():
+    """center_rig_xz shifts a multi-camera rig horizontally so the optical
+    convergence point between the cameras sits at (x=0, z=0), leaving Y and R
+    and all pairwise transforms untouched; falls back to centroid if parallel."""
+    # 3 cameras arranged around an off-center subject at (1.5, 0, -2.0).
+    target = np.array([1.5, 0.0, -2.0])
+    cam_specs = [
+        (0, 0.0, 1.4, 2.0),
+        (1, 120.0, 1.2, 2.2),
+        (2, -120.0, 1.3, 1.8),
+    ]
+    rig = {}
+    for sid, az_deg, h, dist in cam_specs:
+        R_vw, t_vw = parse_pose("%g,%g,%g,%g,-15,90" % (
+            az_deg,
+            target[0] + dist * np.sin(np.radians(az_deg)),
+            h,
+            target[2] + dist * np.cos(np.radians(az_deg)),
+        ))
+        rig[sid] = {"R": np.array(R_vw), "t": np.array(t_vw), "rms": 0.01, "pairs": 50}
+    centered = center_rig_xz(rig)
+    # Pairwise distances and Y heights must be identical.
+    for sid in rig:
+        assert np.allclose(centered[sid]["R"], rig[sid]["R"])
+        assert abs(centered[sid]["t"][1] - rig[sid]["t"][1]) < 1e-12
+    # Each camera's forward ray should now point straight at (0, 0) in XZ.
+    for sid in centered:
+        R = centered[sid]["R"]
+        t = centered[sid]["t"]
+        f = R.dot([0.0, 0.0, -1.0])
+        f_xz = np.array([f[0], f[2]])
+        f_xz /= np.linalg.norm(f_xz)
+        to_origin = np.array([-t[0], -t[2]])
+        dist = float(np.linalg.norm(to_origin))
+        assert np.dot(f_xz, to_origin / dist) > 0.999, (sid, t, f_xz)
+    # Parallel cameras fall back to camera XZ centroid.
+    par = {
+        0: {"R": np.eye(3), "t": np.array([1.0, 1.2, 3.0]), "rms": 0.0, "pairs": 1},
+        1: {"R": np.eye(3), "t": np.array([3.0, 1.2, 3.0]), "rms": 0.0, "pairs": 1},
+    }
+    par_c = center_rig_xz(par)
+    assert np.allclose([par_c[0]["t"][0], par_c[1]["t"][0]], [-1.0, 1.0])
+    assert np.allclose([par_c[0]["t"][2], par_c[1]["t"][2]], [0.0, 0.0])
+    assert abs(par_c[0]["t"][1] - 1.2) < 1e-12
+    print("center_rig_xz: OK")
+
+
 if __name__ == "__main__":
     test_ball_tracker_gates()
     test_centroid_tracker()
@@ -380,6 +531,8 @@ if __name__ == "__main__":
     test_fit_floor()
     test_solve_floor_level()
     test_vertical_floor_and_seeded_level()
+    test_align_after_floor_preserves_ground()
+    test_center_rig_xz()
     test_floor_sampler()
     test_apply_registers_views()
     print("\nALL RIG-WIRING TESTS PASSED")

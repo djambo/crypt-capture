@@ -500,6 +500,213 @@ def test_apply_color_controls_and_relay_latch():
     print("_apply_color_controls & relay latch: OK")
 
 
+def test_resolve_auto_sync_and_start_camera_auto():
+    """Verify --sync auto jack-sense mapping (3-camera daisy chain + standalone
+    + delay override) and chunked subordinate wait before master boots."""
+    from node import kinect_node as kn
+
+    assert kn.resolve_auto_sync(False, False) == ("standalone", 0)
+    assert kn.resolve_auto_sync(False, True) == ("master", 0)
+    assert kn.resolve_auto_sync(True, True) == ("sub", 160)
+    assert kn.resolve_auto_sync(True, False) == ("sub", 320)
+    assert kn.resolve_auto_sync(True, True, sub_delay_us=480) == ("sub", 480)
+    assert kn.resolve_auto_sync(True, False, sub_delay_us=640) == ("sub", 640)
+    assert kn.resolve_auto_sync(False, True, sub_delay_us=160) == ("master", 0)
+
+    orig_pyk4a = kn.PyK4A
+    orig_cfg = kn.Config
+    orig_probe = kn._probe_sync_jack
+
+    class FakeConfig(object):
+        def __init__(self, **kw):
+            self.kw = kw
+
+    try:
+        kn.Config = FakeConfig
+        cfg = {
+            "depth_mode": "NFOV_UNBINNED",
+            "color_resolution": "1536P",
+            "fps": 30,
+            "align": "color_to_depth",
+        }
+
+        # 1) All 4 jack states + unavailable probe resolve properly.
+        cases = [
+            ((False, True), "master", 0, kn.WiredSyncMode.MASTER),
+            ((True, True), "sub", 160, kn.WiredSyncMode.SUBORDINATE),
+            ((True, False), "sub", 320, kn.WiredSyncMode.SUBORDINATE),
+            ((False, False), "standalone", 0, kn.WiredSyncMode.STANDALONE),
+            (None, "standalone", 0, kn.WiredSyncMode.STANDALONE),
+        ]
+        for jack_ret, exp_mode, exp_delay, exp_enum in cases:
+            started = []
+
+            class FakeK4AOk(object):
+                def __init__(self, c):
+                    self.c = c
+
+                def start(self):
+                    started.append(self.c.kw)
+
+                def get_capture(self, timeout=0):
+                    return object()
+
+                def stop(self):
+                    pass
+
+                def close(self):
+                    pass
+
+            kn.PyK4A = FakeK4AOk
+            kn._probe_sync_jack = lambda device_id=0, r=jack_ret: r
+            st = {"mode": "auto", "delay": 0}
+            cam = kn._start_camera(cfg, st, sensor_id=0, sync_timeout=2.0)
+            assert isinstance(cam, FakeK4AOk)
+            assert st == {"mode": exp_mode, "delay": exp_delay}, (jack_ret, st)
+            assert started[-1]["wired_sync_mode"] == exp_enum
+            assert started[-1]["subordinate_delay_off_master_usec"] == exp_delay
+
+        # 2) Subordinate booting before master: retries TimeoutError chunks and
+        #    locks onto wired sync as soon as master pulse arrives!
+        attempts = [0]
+
+        class FakeK4ADelayedMaster(object):
+            def __init__(self, c):
+                self.c = c
+
+            def start(self):
+                pass
+
+            def get_capture(self, timeout=0):
+                attempts[0] += 1
+                if attempts[0] < 3:
+                    raise TimeoutError("waiting for master pulse")
+                return object()
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        kn.PyK4A = FakeK4ADelayedMaster
+        kn._probe_sync_jack = lambda device_id=0: (True, True)
+        st = {"mode": "auto", "delay": 0}
+        cam = kn._start_camera(cfg, st, sensor_id=1, sync_timeout=2.0)
+        assert isinstance(cam, FakeK4ADelayedMaster)
+        assert attempts[0] == 3, attempts
+        assert st == {"mode": "sub", "delay": 160}, st
+
+        # 3) Subordinate with NO master ever arriving times out and falls back.
+        closed = []
+
+        class FakeK4ANoMaster(object):
+            def __init__(self, c):
+                self.c = c
+
+            def start(self):
+                pass
+
+            def get_capture(self, timeout=0):
+                time.sleep(0.06)
+                raise TimeoutError("master offline")
+
+            def stop(self):
+                pass
+
+            def close(self):
+                closed.append(self.c.kw["wired_sync_mode"])
+
+        kn.PyK4A = FakeK4ANoMaster
+        kn._probe_sync_jack = lambda device_id=0: (True, False)
+        st = {"mode": "auto", "delay": 0}
+        cam = kn._start_camera(cfg, st, sensor_id=2, sync_timeout=0.18)
+        assert isinstance(cam, FakeK4ANoMaster)
+        assert st == {"mode": "standalone", "delay": 0}, st
+        assert kn.WiredSyncMode.SUBORDINATE in closed
+    finally:
+        kn.PyK4A = orig_pyk4a
+        kn.Config = orig_cfg
+        kn._probe_sync_jack = orig_probe
+    print("resolve_auto_sync & chunked _start_camera: OK")
+
+
+def test_color_controls_auto_wakeup_node_and_server():
+    """Verify automatic Manual (30 ms, gain 128) -> Auto ISP wake-up on both
+    kinect_node startup and PreviewServer node connect."""
+    from node import kinect_node as kn
+    from central.preview_server import PreviewServer
+    from protocol import control
+
+    calls = []
+
+    class FakeK4AWake(object):
+        def __setattr__(self, name, val):
+            calls.append((name, val))
+            object.__setattr__(self, name, val)
+
+    # Default auto boot: wakeup_auto=True must nudge manual -> auto.
+    cam = FakeK4AWake()
+    kn._apply_color_controls(
+        cam, exposure=None, powerline=50, sensor_id=0,
+        wakeup_auto=True, wakeup_delay_s=0.0)
+    names = [k for k, _ in calls]
+    assert names == [
+        "powerline_frequency", "exposure", "gain", "brightness",
+        "exposure_mode_auto",
+    ], calls
+    assert calls[1] == ("exposure", 30000)
+    assert calls[2] == ("gain", 128)
+    assert calls[3] == ("brightness", 128)
+    assert calls[4] == ("exposure_mode_auto", True)
+
+    # Explicit manual exposure: wakeup_auto=True must NOT override back to auto!
+    calls.clear()
+    cam_m = FakeK4AWake()
+    kn._apply_color_controls(
+        cam_m, exposure=20000, powerline=None, sensor_id=0,
+        gain=180, auto_exposure=False, wakeup_auto=True, wakeup_delay_s=0.0)
+    assert ("exposure", 20000) in calls
+    assert ("gain", 180) in calls
+    assert ("exposure_mode_auto", True) not in calls
+
+    # PreviewServer._wakeup_node_exposure sends Manual -> Auto when unset,
+    # and skips when auto_exposure=False is latched.
+    srv = PreviewServer(rig_calib=None, scene_sync=False)
+    srv._auto_exposure_wakeup_delay = 0.01
+
+    class FakeConn(object):
+        def __init__(self):
+            self.sent = []
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+    conn = FakeConn()
+    with srv._lock:
+        srv._nodes.append(conn)
+    srv._wakeup_node_exposure(conn, ("127.0.0.1", 12345))
+    import json
+    assert len(conn.sent) == 2, conn.sent
+    assert conn.sent[0][:4] == control.MAGIC
+    assert conn.sent[1][:4] == control.MAGIC
+    cmd1 = json.loads(conn.sent[0][control.HEADER_SIZE:].decode("utf-8"))
+    cmd2 = json.loads(conn.sent[1][control.HEADER_SIZE:].decode("utf-8"))
+    assert cmd1["cmd"] == "set_color_controls"
+    assert cmd1["auto_exposure"] is False and cmd1["exposure_us"] == 30000
+    assert cmd2["cmd"] == "set_color_controls" and cmd2["auto_exposure"] is True
+
+    # Latched manual mode suppresses automatic wake-up.
+    srv._latch_command({"cmd": "set_color_controls", "auto_exposure": False,
+                        "exposure_us": 25000})
+    conn2 = FakeConn()
+    with srv._lock:
+        srv._nodes.append(conn2)
+    srv._wakeup_node_exposure(conn2, ("127.0.0.1", 12346))
+    assert conn2.sent == [], conn2.sent
+    print("Manual->Auto exposure wake-up (node + server): OK")
+
+
 def test_python36_ast_safety():
     """Every file in node/*.py and protocol/*.py must parse cleanly as
     Python 3.6 AST (1st-gen Jetson Nano JetPack 4 compatibility)."""
@@ -532,5 +739,7 @@ if __name__ == "__main__":
     test_pose_preletterbox_equivalence()
     test_start_camera_wired_sync_start_fallback()
     test_apply_color_controls_and_relay_latch()
+    test_resolve_auto_sync_and_start_camera_auto()
+    test_color_controls_auto_wakeup_node_and_server()
     test_python36_ast_safety()
     print("\nALL PHASE 1 NODE & PROTOCOL TESTS PASSED")

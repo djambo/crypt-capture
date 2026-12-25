@@ -201,6 +201,55 @@ def test_capture_ns_fallback_when_frame_ids_diverge():
         b.close()
 
 
+def test_unsynced_wall_clocks_fall_back_to_latest_barrier():
+    """Nodes with 200 ms wall-clock offset (no PTP/NTP sync) must NOT enter
+    +/-16 ms cap mode and drop the slower-clock sensor; they must fall back to
+    latest-slot barrier mode and flush complete multi-sensor bundles."""
+    got = _Collector()
+    b = SceneBundler(got, timeout=0.15)
+    try:
+        base_ns = 1_700_000_000_000_000_000
+        for i in range(3):
+            t0 = base_ns + i * 33_333_333
+            # Sensor 0 clock is 200 ms behind sensor 2 clock!
+            b.add(0, f"k0_{i}", t0 - 200_000_000, frame_id=100 + i)
+            b.add(2, f"k2_{i}", t0, frame_id=5000 + i)
+            assert got.wait(i + 1), f"bundle {i} stuck with 200 ms clock skew"
+            assert {s: p for s, p in got.bundles[-1]} == {0: f"k0_{i}", 2: f"k2_{i}"}
+        assert b._stat["late_dropped"] == 0, "must not drop frames on unsynced clocks"
+    finally:
+        b.close()
+
+
+def test_skewed_frame_ids_fall_back_instead_of_starving():
+    """If cameras have a small constant frame_id offset (e.g. NTP clock offset
+    crossing the 16.7 ms rounding boundary so K0 stamps N+1, K1 stamps N, K2
+    stamps N-1 at the same wall instant), SceneBundler must NOT starve K1/K2
+    at 0% complete in 'fid' mode; it must fall back and emit complete 3-sensor
+    bundles."""
+    got = _Collector()
+    b = SceneBundler(got, timeout=0.04)
+    try:
+        base_ns = 1_700_000_000_000_000_000
+        # Stream 18 frames where K0/K1/K2 arrive together every 33ms, but their
+        # frame_ids differ by +/-1 (within FID_SYNC_MAX_DIFF=8) and clocks are
+        # skewed by +/-35ms (outside +/-16ms cap window).
+        for i in range(18):
+            t_cap = base_ns + i * 33_333_333
+            b.add(0, f"k0_{i}", t_cap + 35_000_000, frame_id=1000 + i + 1)
+            b.add(1, f"k1_{i}", t_cap,              frame_id=1000 + i)
+            b.add(2, f"k2_{i}", t_cap - 35_000_000, frame_id=1000 + i - 1)
+            time.sleep(0.036)
+        assert got.wait(8), "bundles stalled"
+        tail = got.bundles[-5:]
+        complete = [bun for bun in tail if len(bun) == 3]
+        assert len(complete) >= 4, (
+            "expected complete 3-sensor bundles after fid skew fallback, got: %r"
+            % (tail,))
+    finally:
+        b.close()
+
+
 if __name__ == "__main__":
     test_complete_bundle_flushes_before_timeout()
     test_missing_sensor_flushes_at_timeout()
@@ -209,4 +258,6 @@ if __name__ == "__main__":
     test_dead_sensor_leaves_barrier()
     test_frame_id_prevents_phase_lock_after_late_sensor()
     test_capture_ns_fallback_when_frame_ids_diverge()
+    test_unsynced_wall_clocks_fall_back_to_latest_barrier()
+    test_skewed_frame_ids_fall_back_instead_of_starving()
     print("scene sync OK")

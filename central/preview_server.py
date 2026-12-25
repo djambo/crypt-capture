@@ -125,6 +125,10 @@ RECORD_STATUS_EVERY_S = 1.0   # live REC stats broadcast cadence
 
 # Recent JPEG textures kept per sensor for frame_id pairing with geometry.
 TEXTURE_BUFFER = 16
+# Max capture frame_id skew allowed when pairing async CTEX JPEG onto a live
+# depth frame (2 frames ~= 66 ms at 30 fps; larger skew causes color trailing
+# outside moving 3D geometry so the browser should use frame-locked colorBitmap).
+MAX_TEXTURE_SKEW = 2
 
 # How long after a node's own CPOS message the relay keeps its central pose
 # fallback suppressed for that sensor (docs/skeleton_pose.md).
@@ -1341,10 +1345,19 @@ class PreviewServer:
         CPV1/CPV2/CPV3/CPV4 bytes. Returns (out_bytes, npoints, xyz_raw_or_None)."""
         # CPV4 on-demand re-pack path (used when server-side denoise, stride,
         # max_points, or central pose_model decoded the frame; the fast zero-
-        # copy pass-through bypasses _finish_frame in _serve_node).
-        if self.wire_format == "cpv4" and self._calib_session is None:
+        # copy pass-through bypasses _finish_frame in _serve_node). Even while
+        # a calibration session is active we keep CPV4 on the wire and only do
+        # a lightweight raw XYZ-only unproject (no RGB, no UV, no 2.5 MB CPV2
+        # serialization) for _feed_calibration.
+        if self.wire_format == "cpv4":
             ir_cfg = self._latched_settings.get("ir")
             ir_gray = bool(ir_cfg.get("enabled")) if isinstance(ir_cfg, dict) else False
+            xyz_calib = None
+            if self._calib_session is not None:
+                cal_stride = 2 if (frame.width * frame.height) > 100_000 else 1
+                xyz_calib, _, _ = unproject(
+                    depth, frame.width, frame.height, ray_x, ray_y,
+                    cal_stride, ns, None, extrinsic, max_points=0)
             if self.stride == 1 and self.max_points == 0:
                 d_arr = np.frombuffer(depth, dtype=np.uint16).reshape(
                     frame.height, frame.width)
@@ -1364,7 +1377,7 @@ class PreviewServer:
                     color_bytes=cbytes, color_jpeg=cjpeg, color_rect=crect,
                     ir_gray=ir_gray, gravity=gravity,
                     texture=texture, color_calib=ccalib)
-                return out, n_valid, None
+                return out, n_valid, xyz_calib
             sub, m, su, sv = _coarsen_depth_grid(
                 depth, frame.width, frame.height, self.stride, self.max_points)
             gh, gw = sub.shape
@@ -1377,7 +1390,7 @@ class PreviewServer:
                 step_u=su * ns, step_v=sv * ns, count=n_valid, depth_rvl=True,
                 color_bytes=cbytes, color_jpeg=False, ir_gray=ir_gray,
                 gravity=gravity, texture=texture, color_calib=ccalib)
-            return out, n_valid, None
+            return out, n_valid, xyz_calib
 
         # CPV3 ships raw depth + bitmap + optional rgb + pre-rig view-frame
         # gravity; the browser unprojects and applies extrinsic + rig on GPU.
@@ -1541,19 +1554,70 @@ class PreviewServer:
 
     def _take_texture(self, sensor_id, frame_id):
         """Pick the buffered JPEG whose capture frame_id is nearest `frame_id`,
-        bounded to TEXTURE_BUFFER frames of skew so a stopped texture stream
-        never freezes the last RGB photo over newer geometry."""
+        bounded strictly to MAX_TEXTURE_SKEW frames so async CTEX encoding
+        never smears stale RGB photos onto fast-moving 3D geometry."""
         buf = self._pending_texture.get(sensor_id)
         if not buf:
             return None
         best_fid, best_tex = min(buf, key=lambda ft: abs(ft[0] - frame_id))
-        if abs(best_fid - frame_id) > TEXTURE_BUFFER:
-            if best_fid < frame_id:
+        if abs(best_fid - frame_id) > MAX_TEXTURE_SKEW:
+            if best_fid < frame_id - TEXTURE_BUFFER:
                 buf.clear()
             return None
         while buf and buf[0][0] < best_fid:
             buf.popleft()
         return best_tex
+
+    _auto_exposure_wakeup_delay = 0.35
+
+    def _wakeup_node_exposure(self, conn, addr):
+        """Work around the Azure Kinect Linux/UVC dark-on-connect ISP quirk by
+        nudging a newly connected node through Manual (30 ms, gain 128) -> Auto
+        when no manual exposure is latched. Runs off the ingest loop so connect
+        latency stays zero and aborts immediately if manual mode is chosen or
+        the socket closes."""
+        delay = float(getattr(self, "_auto_exposure_wakeup_delay", 0.35))
+        if delay > 0.0:
+            time.sleep(delay)
+        with self._lock:
+            if conn not in self._nodes:
+                return
+            cc = self._latched_settings.get("color_controls")
+            if isinstance(cc, dict) and cc.get("auto_exposure") is False:
+                return
+            brightness = (cc.get("brightness") if isinstance(cc, dict)
+                          and cc.get("brightness") is not None else 128)
+        try:
+            conn.sendall(control.encode({
+                "cmd": "set_color_controls",
+                "auto_exposure": False,
+                "exposure_us": 30000,
+                "gain": 128,
+                "brightness": brightness,
+            }))
+        except Exception:
+            return
+        if delay > 0.0:
+            time.sleep(delay)
+        with self._lock:
+            if conn not in self._nodes:
+                return
+            cc = self._latched_settings.get("color_controls")
+            if isinstance(cc, dict) and cc.get("auto_exposure") is False:
+                return
+            restore = {"cmd": "set_color_controls", "auto_exposure": True}
+            if isinstance(cc, dict):
+                for key in ("powerline", "brightness", "backlight_compensation"):
+                    if cc.get(key) is not None:
+                        restore[key] = cc[key]
+            if "brightness" not in restore:
+                restore["brightness"] = 128
+        try:
+            conn.sendall(control.encode(restore))
+            print("[preview] node %s: auto-exposure wake-up (manual 30ms -> auto)"
+                  % (addr[0],))
+        except Exception:
+            return
 
     def _serve_node(self, conn, addr):
         print("[preview] node connected %s" % (addr[0],))
@@ -1570,6 +1634,11 @@ class PreviewServer:
                 conn.sendall(control.encode(replay_cmd))
             except OSError:
                 pass
+        if not (isinstance(latched_cc, dict)
+                and latched_cc.get("auto_exposure") is False):
+            threading.Thread(
+                target=self._wakeup_node_exposure, args=(conn, addr),
+                daemon=True).start()
         for r_sid, r_deg in sorted(latched_rots.items()):
             try:
                 conn.sendall(control.encode({
@@ -1646,17 +1715,39 @@ class PreviewServer:
                 enhance_on = self._enhance_active()
                 # True zero-copy CPV4 pass-through: forward RVL depth + cropped
                 # JPEG color + optional CTEX verbatim with 0 RVL/JPEG decode.
+                # When a calibration session is active, KEEP CPV4 passthrough on
+                # the wire (preventing the 2.5 MB/f CPV2 CPU/WS bottleneck that
+                # dropped sensors from 30 fps to 6 fps) and perform ONLY a fast
+                # raw XYZ-only unproject directly into _feed_calibration().
                 if (self.wire_format == "cpv4"
-                        and self._calib_session is None
                         and self.pose_model is None
                         and self.stride == 1
                         and self.max_points == 0
                         and self._temporal_denoise is None
                         and self._spatial_denoise is None
                         and not enhance_on):
-                    self._ray_table(frame.sensor_id,
-                                    frame.width * ns, frame.height * ns)
+                    ray_x, ray_y = self._ray_table(
+                        frame.sensor_id, frame.width * ns, frame.height * ns)
                     t0 = time.perf_counter()
+                    if self._calib_session is not None:
+                        npix = frame.width * frame.height
+                        if frame.depth_rvl:
+                            if decompress_into is not None:
+                                if rvl_buf is None or rvl_buf.size != npix:
+                                    rvl_buf = np.empty(npix, dtype=np.uint16)
+                                decompress_into(frame.depth, rvl_buf)
+                                depth_cal = rvl_buf
+                            else:
+                                depth_cal = rvl.decompress(frame.depth, npix)
+                        else:
+                            depth_cal = frame.depth
+                        cal_stride = 2 if npix > 100_000 else 1
+                        xyz_raw, _, _ = unproject(
+                            depth_cal, frame.width, frame.height,
+                            ray_x, ray_y, cal_stride, ns, None,
+                            self._sensor_extrinsic.get(frame.sensor_id),
+                            max_points=0)
+                        self._feed_calibration(frame.sensor_id, xyz_raw)
                     cbytes, cjpeg, crect, chint = _extract_passthrough_color(frame)
                     texture = self._take_texture(frame.sensor_id, frame.frame_id)
                     ccalib = (self._sensor_color_calib.get(frame.sensor_id)
@@ -1667,7 +1758,7 @@ class PreviewServer:
                     out = build_message_v4(
                         frame.sensor_id, frame.frame_id, frame.depth,
                         frame.width, frame.height,
-                        step_u=ns, step_v=ns, count=chint, depth_rvl=True,
+                        step_u=ns, step_v=ns, count=chint, depth_rvl=bool(frame.depth_rvl),
                         color_bytes=cbytes, color_jpeg=cjpeg, color_rect=crect,
                         ir_gray=ir_gray,
                         gravity=self._sensor_gravity.get(frame.sensor_id),
@@ -1736,7 +1827,6 @@ class PreviewServer:
                 raw_rgb = None
                 cpv4_skip_color_decode = (
                     self.wire_format == "cpv4"
-                    and self._calib_session is None
                     and self.pose_model is None
                     and self.stride == 1
                     and self.max_points == 0

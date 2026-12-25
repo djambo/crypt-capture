@@ -32,6 +32,7 @@ import {
   UNPROJECT_UNIFORMS,
   FULLSCREEN_VS,
   COLOR_MODE_MAP,
+  MAX_SHADER_SENSORS,
   bindLightingUniforms,
   bindDirectOutputUniforms,
 } from '../shader_common.js';
@@ -167,6 +168,39 @@ vec3 sampleCropColor(
   vec2 uv = clamp(localUv, vec2(0.0), vec2(1.0)) * uvScale;
   uv = min(uv, uvMax);
   vec3 srgb = texture(tex, uv).rgb;
+  // Hole-filled ToF dropout pixels (e.g. glasses lens / dark hair) can sample
+  // masked-black (0,0,0) in depth-aligned color crops; grab nearest valid color.
+  if (max(srgb.r, max(srgb.g, srgb.b)) < 0.015) {
+    vec2 stepUv = vec2(crop.z, crop.w) * uvScale;
+    vec3 acc = vec3(0.0);
+    float wSum = 0.0;
+    vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0), vec2(1.0, -1.0));
+    for (int a = 0; a < 4; a++) {
+      for (int s = 1; s <= 4; s++) {
+        vec2 duv = dirs[a] * (float(s) * stepUv);
+        vec3 cP = texture(tex, clamp(uv + duv, vec2(0.0), uvMax)).rgb;
+        if (max(cP.r, max(cP.g, cP.b)) >= 0.02) {
+          float w = 1.0 / float(s);
+          acc += cP * w;
+          wSum += w;
+          break;
+        }
+      }
+      for (int s = 1; s <= 4; s++) {
+        vec2 duv = dirs[a] * (float(s) * stepUv);
+        vec3 cN = texture(tex, clamp(uv - duv, vec2(0.0), uvMax)).rgb;
+        if (max(cN.r, max(cN.g, cN.b)) >= 0.02) {
+          float w = 1.0 / float(s);
+          acc += cN * w;
+          wSum += w;
+          break;
+        }
+      }
+    }
+    if (wSum > 1e-4) {
+      srgb = acc / wSum;
+    }
+  }
   if (uIsIrGray > 0.5) {
     float g = srgb.r;
     return vec3(g, g, g);
@@ -240,20 +274,21 @@ void main() {
   bool holeFilled = false;
   if (zRaw < 1.0) {
     // Opposing-side edge-preserving interior ToF dropout infill: requires valid
-    // pixels on BOTH opposite sides of an axis (L+R, U+D, or either diagonal)
-    // within 45 mm so interior holes (up to 3 px radius when enabled) seal
-    // cleanly without ever dilating silhouettes or bridging limbs.
-    int rad = int(clamp(floor(uHoleFillRadius + 0.5), 0.0, 3.0));
+    // pixels on BOTH opposite sides of an axis (L+R, U+D, or diagonals) so
+    // interior ToF holes (glasses lenses, dark hair, fabric specks up to 6 px
+    // radius) seal cleanly without ever dilating silhouettes or bridging limbs.
+    int rad = int(clamp(floor(uHoleFillRadius + 0.5), 0.0, 6.0));
     if (rad > 0) {
       float sumZ = 0.0;
       float sumW = 0.0;
       int pairHits = 0;
+      float minSpan = 1e6;
       ivec2 axes[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
       for (int a = 0; a < 4; a++) {
         ivec2 dir = axes[a];
         float zPos = 0.0;
         float dPos = 0.0;
-        for (int s = 1; s <= 3; s++) {
+        for (int s = 1; s <= 6; s++) {
           if (s > rad) break;
           ivec2 nb = ij + dir * s;
           if (nb.x < 0 || nb.y < 0 || nb.x >= uGridSize.x || nb.y >= uGridSize.y) break;
@@ -268,7 +303,7 @@ void main() {
 
         float zNeg = 0.0;
         float dNeg = 0.0;
-        for (int s = 1; s <= 3; s++) {
+        for (int s = 1; s <= 6; s++) {
           if (s > rad) break;
           ivec2 nb = ij - dir * s;
           if (nb.x < 0 || nb.y < 0 || nb.x >= uGridSize.x || nb.y >= uGridSize.y) break;
@@ -281,8 +316,10 @@ void main() {
         }
         if (zNeg < 1.0) continue;
 
-        if (abs(zPos - zNeg) <= 45.0) {
-          float span = dPos + dNeg;
+        float span = dPos + dNeg;
+        bool narrowOk = (span <= 4.0) && (abs(zPos - zNeg) <= 45.0);
+        bool wideOk = (span > 4.0) && (abs(zPos - zNeg) <= 60.0);
+        if (narrowOk || wideOk) {
           float t = dPos / max(span, 1.0);
           float zInterp = mix(zPos, zNeg, t);
           float axisScale = (a >= 2) ? 0.7071 : 1.0;
@@ -290,9 +327,14 @@ void main() {
           sumZ += zInterp * w;
           sumW += w;
           pairHits++;
+          minSpan = min(minSpan, span);
         }
       }
-      if (pairHits >= 1 && sumW > 1e-5) {
+      // Require >= 2 opposing axes for multi-pixel gaps (prevents webbing between
+      // open fingers or arm-to-torso gaps while still sealing interior ToF holes
+      // and 1-px pinholes cleanly).
+      bool okFill = (sumW > 1e-5) && ((minSpan <= 2.0 && pairHits >= 1) || (pairHits >= 2));
+      if (okFill) {
         zRaw = sumZ / sumW;
         holeFilled = true;
       } else {
@@ -462,7 +504,25 @@ void main() {
     if (nOpt.z > 0.0) nOpt = -nOpt;
   }
 
-  fragColor = vec4(nOpt, borderFactor);
+  // Multi-ring silhouette distance (up to 4 rings) for smooth multi-camera
+  // MeshFusion feathering without a harsh 1-pixel border step.
+  float borderRings = borderFactor;
+  if (borderFactor > 0.99) {
+    float minRing = 4.0;
+    ivec2 dirs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    for (int d = 0; d < 4; d++) {
+      for (int r = 2; r <= 4; r++) {
+        vec3 pR;
+        if (!fetchOpticalPos(ij + dirs[d] * r, pR) || length(pR - pC) > uMaxEdgeM * float(r) * 0.75) {
+          minRing = min(minRing, float(r - 1));
+          break;
+        }
+      }
+    }
+    borderRings = clamp(minRing * 0.25, 0.25, 1.0);
+  }
+
+  fragColor = vec4(nOpt, borderRings);
 }
 `;
 
@@ -602,13 +662,15 @@ out vec4 fragColor;
 uniform int uPass;
 uniform vec3 uCamPos;
 uniform mat3 uInvViewRot;
+uniform int uColorModeFs;
+uniform float uColorGain;
 
 void main() {
   vec2 c = gl_PointCoord - 0.5;
   float r2 = dot(c, c);
   if (r2 > 0.25) discard;
 
-  vec3 col = vColor;
+  vec3 col = (uColorModeFs == 2) ? (vColor * max(uColorGain, 0.1)) : vColor;
   if (uPass == 0) {
     vec3 N = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
     vec3 V = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
@@ -645,8 +707,13 @@ ${COLOR_MODE_GLSL}
 ${UNPROJECT_UNIFORMS}
 ${GPU_DEPTH_SAMPLE_GLSL}
 
+uniform mat4 uView;
+uniform mat4 uProj;
 uniform mat4 uViewProj;
 uniform ivec4 uActiveRect; // (x0, y0, rectW, rectH)
+uniform int uPass; // 0 = opaque base (receded when uFuseOn), 1 = fusion blend
+uniform float uFuseOn;
+uniform float uFuseEps;
 uniform float uMaxEdge;
 uniform int uColorMode;
 uniform vec3 uSensorColor;
@@ -814,7 +881,16 @@ void main() {
   vec3 nWorld = safeNormalize(uR_d2w * nSample.xyz, safeNormalize(uR_d2w * fallbackN, vec3(0.0, 1.0, 0.0)));
 
   vec2 ctexUv = (uHasCtex > 0.5 && uHasColorCalib > 0.5) ? projectColorUvOpt(myOpt) : vec2(0.0);
-  gl_Position = uViewProj * vec4(myP, 1.0);
+  if (uPass == 0 && uFuseOn > 0.5 && uFuseEps > 0.0) {
+    vec4 mv = uView * vec4(myP, 1.0);
+    float len = length(mv.xyz);
+    if (len > 1e-5) {
+      mv.xyz *= (len + uFuseEps) / len;
+    }
+    gl_Position = uProj * mv;
+  } else {
+    gl_Position = uViewProj * vec4(myP, 1.0);
+  }
   vWorldPos = myP;
   vWorldNormal = nWorld;
   vGridMeta = vec4(vec2(myC), myB, myI ? 1.0 : 0.0);
@@ -844,9 +920,41 @@ uniform sampler2D uCtexTex;
 uniform vec2 uCtexUvScale;
 uniform vec2 uCtexUvMax;
 uniform float uHasCtex;
+uniform float uColorGain;
 uniform int uPass; // 0 = opaque, 1 = fusion blend
 uniform float uFusionAnglePow;
+uniform float uFuseFeather;
+uniform float uFuseDebug;
+uniform vec2 uFuseFovCos;
+uniform int uFuseCount;
+uniform int uFuseSelf;
+uniform vec3 uFusePos[${MAX_SHADER_SENSORS}];
+uniform vec3 uFuseFwd[${MAX_SHADER_SENSORS}];
 uniform vec3 uSensorOriginFs;
+
+float evalGpuFusionAlpha(vec3 wp, vec3 nrm, float border) {
+  if (uFuseSelf < 0 || uFuseCount < 2) return 1.0;
+  float anglePow = max(uFusionAnglePow, 0.01);
+  float wSelf = 0.0;
+  float wTotal = 0.0;
+  for (int i = 0; i < ${MAX_SHADER_SENSORS}; i++) {
+    if (i >= uFuseCount) break;
+    vec3 toCam = uFusePos[i] - wp;
+    float dist = max(length(toCam), 1e-6);
+    toCam /= dist;
+    float w = pow(max(abs(dot(nrm, toCam)), 1e-6), anglePow);
+    if (i == uFuseSelf) {
+      w *= border;
+      wSelf = w;
+    } else {
+      float inCone = smoothstep(uFuseFovCos.x, uFuseFovCos.y, dot(-toCam, uFuseFwd[i]));
+      w *= inCone;
+    }
+    wTotal += w;
+  }
+  if (wTotal <= 1e-6) return border;
+  return clamp(wSelf / wTotal, 0.0, 1.0);
+}
 
 void main() {
   vec3 N = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
@@ -862,13 +970,19 @@ void main() {
   }
 
   vec3 baseCol = evalGpuColorMode(uColorMode, uSensorColor, rgbSrgb, vMeshMeta.x, uDepthRangeM);
+  if (uColorMode == 2) {
+    baseCol *= max(uColorGain, 0.1);
+  }
   vec3 lit = applyCaptureLighting(baseCol, vWorldPos, N, clamp(dot(N, V), 0.0, 1.0));
 
   if (uPass == 1) {
-    vec3 toSensor = safeNormalize(uSensorOriginFs - vWorldPos, N);
-    float cosA = pow(clamp(abs(dot(N, toSensor)), 0.08, 1.0), max(uFusionAnglePow, 0.5));
-    float w = max(cosA * clamp(vMeshMeta.y, 0.15, 1.0), 0.02);
-    fragColor = vec4(encodeSceneColor(lit) * w, w);
+    float border = clamp(vMeshMeta.y * (4.0 / max(min(uFuseFeather, 6.0), 1.0)), 0.0, 1.0);
+    float fuseA = evalGpuFusionAlpha(vWorldPos, N, border);
+    if (uFuseDebug > 0.5) {
+      fragColor = vec4(encodeSceneColor(vec3(fuseA, 1.0 - fuseA, 0.0)), 1.0);
+    } else {
+      fragColor = vec4(encodeSceneColor(lit), fuseA);
+    }
     return;
   }
 
@@ -1007,6 +1121,8 @@ uniform vec3 uCamPos;
 uniform float uSplatSharp;
 uniform float uSplatCore;
 uniform int uSplatPass; // 0 = opaque core, 1 = soft gaussian blend
+uniform int uColorModeFs;
+uniform float uColorGain;
 
 void main() {
   vec2 c = (gl_PointCoord - 0.5) * 2.0;
@@ -1021,16 +1137,17 @@ void main() {
   vec3 V = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
   if (dot(N, V) < 0.0) N = -N;
 
-  vec3 lit = applyCaptureLighting(vColor, vWorldPos, N, clamp(dot(N, V), 0.0, 1.0));
+  vec3 baseCol = (uColorModeFs == 2) ? (vColor * max(uColorGain, 0.1)) : vColor;
+  vec3 lit = applyCaptureLighting(baseCol, vWorldPos, N, clamp(dot(N, V), 0.0, 1.0));
   if (uSplatPass == 0) {
     if (r2 > uSplatCore * uSplatCore) discard;
     fragColor = vec4(encodeSceneColor(lit), 1.0);
     return;
   }
 
-  float g = exp(-r2 * max(uSplatSharp, 1.0)) * clamp(vSplatFrame.w, 0.2, 1.0);
+  float g = exp(-r2 * max(uSplatSharp, 1.0)) * clamp(vSplatFrame.w, 0.25, 1.0);
   if (g < 0.01) discard;
-  fragColor = vec4(encodeSceneColor(lit) * g, g);
+  fragColor = vec4(encodeSceneColor(lit), g);
 }
 `;
 
@@ -1142,6 +1259,8 @@ export class DepthGpuState {
     ];
     this._ctex = this._makeColorSlot();
     this._ctexNormCrop = [0, 0, 1, 1];
+    this._ctexAgeFrames = 999;
+    this._ctexFrameId = -1;
     this._curr = 0;
     this._hasCurr = false;
     this._hasPrev = false;
@@ -1173,6 +1292,15 @@ export class DepthGpuState {
 
   hasContent() {
     return this._hasCurr && this.count > 0 && this.gridW > 0 && this.gridH > 0;
+  }
+
+  isCtexFresh(maxAgeFrames = 1) {
+    return Boolean(
+      this._ctex &&
+      this._ctex.hasColor &&
+      this._ctex.tex &&
+      this._ctexAgeFrames <= maxAgeFrames
+    );
   }
 
   _allocGridTextures(w, h) {
@@ -1416,30 +1544,46 @@ export class DepthGpuState {
       cSlot.hasColor = false;
     }
 
-    // Optional full-res CTEX texture bitmap.
+    // Optional full-res CTEX texture bitmap with strict freshness / frame-skew
+    // gating so delayed async CTEX JPEGs never trail across moving 3D geometry.
     if (frame.texture && frame.texture.bitmap) {
+      let acceptedCtex = false;
       try {
-        const bmp = frame.texture.bitmap;
-        const bw = bmp.width | 0;
-        const bh = bmp.height | 0;
-        this._uploadColorSlot(this._ctex, bmp, null, bw, bh, null);
-        if (frame.texture.crop && frame.texture.crop.length >= 4) {
-          this._ctexNormCrop = frame.texture.crop.slice(0, 4);
-        } else if (frame.texture.rect && calib && calib.color && calib.color.w > 0 && calib.color.h > 0) {
-          const [tx0, ty0, tw, th] = frame.texture.rect;
-          this._ctexNormCrop = [
-            tx0 / calib.color.w,
-            ty0 / calib.color.h,
-            (tx0 + tw) / calib.color.w,
-            (ty0 + th) / calib.color.h,
-          ];
-        } else {
-          this._ctexNormCrop = [0, 0, 1, 1];
+        const hasBothFids = Number.isFinite(frame.frameId) && Number.isFinite(frame.texture.frameId);
+        const fidSkewOk = !hasBothFids || Math.abs(frame.texture.frameId - frame.frameId) <= 2;
+        if (fidSkewOk) {
+          const bmp = frame.texture.bitmap;
+          const bw = bmp.width | 0;
+          const bh = bmp.height | 0;
+          this._uploadColorSlot(this._ctex, bmp, null, bw, bh, null);
+          if (frame.texture.crop && frame.texture.crop.length >= 4) {
+            this._ctexNormCrop = frame.texture.crop.slice(0, 4);
+          } else if (frame.texture.rect && calib && calib.color && calib.color.w > 0 && calib.color.h > 0) {
+            const [tx0, ty0, tw, th] = frame.texture.rect;
+            this._ctexNormCrop = [
+              tx0 / calib.color.w,
+              ty0 / calib.color.h,
+              (tx0 + tw) / calib.color.w,
+              (ty0 + th) / calib.color.h,
+            ];
+          } else {
+            this._ctexNormCrop = [0, 0, 1, 1];
+          }
+          this._ctexAgeFrames = 0;
+          this._ctexFrameId = Number.isFinite(frame.texture.frameId)
+            ? frame.texture.frameId
+            : (Number.isFinite(frame.frameId) ? frame.frameId : -1);
+          acceptedCtex = true;
         }
       } finally {
         if (typeof frame.texture.bitmap.close === 'function') frame.texture.bitmap.close();
         frame.texture.bitmap = null;
       }
+      if (!acceptedCtex) {
+        this._ctexAgeFrames = Math.min(999, this._ctexAgeFrames + 1);
+      }
+    } else {
+      this._ctexAgeFrames = Math.min(999, this._ctexAgeFrames + 1);
     }
 
     // 3. Run Pass 1 (One-Euro + Joint-Bilateral + Flying-Pixel Reject) & Pass 2 (Normals).
@@ -1523,13 +1667,14 @@ export class DepthGpuState {
     this.stepV = Math.max(1, frame.stepV || 1);
     this.count = frame.count | 0;
     this.isIrGray = Boolean(frame.colorIrGray);
-    // Pad activeRect by 1 px for bilateral / quad boundary safety.
+    // Pad activeRect for bilateral / hole-fill / quad boundary safety.
+    const pad = Math.max(1, Math.min(6, Math.ceil(opts.holeFillRadius || 0)));
     const ar = frame.activeRect || [0, 0, w, h];
     if (ar[2] > 0 && ar[3] > 0) {
-      const x0 = Math.max(0, (ar[0] | 0) - 1);
-      const y0 = Math.max(0, (ar[1] | 0) - 1);
-      const x1 = Math.min(w, (ar[0] | 0) + (ar[2] | 0) + 1);
-      const y1 = Math.min(h, (ar[1] | 0) + (ar[3] | 0) + 1);
+      const x0 = Math.max(0, (ar[0] | 0) - pad);
+      const y0 = Math.max(0, (ar[1] | 0) - pad);
+      const x1 = Math.min(w, (ar[0] | 0) + (ar[2] | 0) + pad);
+      const y1 = Math.min(h, (ar[1] | 0) + (ar[3] | 0) + pad);
       this.activeRect = [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
     } else {
       this.activeRect = [0, 0, 0, 0];
@@ -1621,6 +1766,8 @@ export class DepthGpuState {
     this._colorSlots[0].hasColor = false;
     this._colorSlots[1].hasColor = false;
     this._ctex.hasColor = false;
+    this._ctexAgeFrames = 999;
+    this._ctexFrameId = -1;
   }
 
   _destroyGridTextures() {
@@ -1699,6 +1846,7 @@ export function drawGpuPointsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
     if (u.uInvViewRot != null) gl.uniformMatrix3fv(u.uInvViewRot, false, invViewRot);
     if (u.uPass != null) gl.uniform1i(u.uPass, passKind);
     if (u.uColorMode != null) gl.uniform1i(u.uColorMode, COLOR_MODE_MAP[opts.colorMode] ?? 0);
+    if (u.uColorModeFs != null) gl.uniform1i(u.uColorModeFs, COLOR_MODE_MAP[opts.colorMode] ?? 0);
     if (u.uPointSize != null) gl.uniform1f(u.uPointSize, opts.pointSize ?? 1.0);
     if (u.uProjScale != null) gl.uniform1f(u.uProjScale, ctx.projScale);
     if (u.uDpr != null) gl.uniform1f(u.uDpr, dpr);
@@ -1749,6 +1897,7 @@ export function drawGpuPointsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
 
       const col = resolveSensorColorLin(it.style, it.sensorId, it.slotIndex);
       if (u.uSensorColor != null) gl.uniform3f(u.uSensorColor, col[0], col[1], col[2]);
+      if (u.uColorGain != null) gl.uniform1f(u.uColorGain, Number.isFinite(it.colorGain) ? it.colorGain : 1.0);
       if (u.uWavePhase != null) gl.uniform1f(u.uWavePhase, computeWavePhase(opts, it.slotIndex, sensorCount));
 
       gl.drawArrays(gl.POINTS, 0, nVerts);
@@ -1780,19 +1929,56 @@ export function drawGpuMeshPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS, p
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(false);
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
 
     gl.useProgram(P.prog);
     const captureMat = ctx.captureMat || IDENTITY_M4;
+    if (u.uView != null) gl.uniformMatrix4fv(u.uView, false, ctx.view || IDENTITY_M4);
+    if (u.uProj != null) gl.uniformMatrix4fv(u.uProj, false, ctx.proj || IDENTITY_M4);
     if (u.uViewProj != null) gl.uniformMatrix4fv(u.uViewProj, false, ctx.viewProj);
     if (u.uCamPos != null) gl.uniform3f(u.uCamPos, ctx.camPos[0], ctx.camPos[1], ctx.camPos[2]);
     if (u.uMaxEdge != null) gl.uniform1f(u.uMaxEdge, opts.meshMaxEdge ?? 0.08);
     if (u.uColorMode != null) gl.uniform1i(u.uColorMode, COLOR_MODE_MAP[opts.colorMode] ?? 0);
     if (u.uPass != null) gl.uniform1i(u.uPass, passKind);
+    if (u.uFuseOn != null) gl.uniform1f(u.uFuseOn, fusionActive ? 1.0 : 0.0);
+    if (u.uFuseEps != null) gl.uniform1f(u.uFuseEps, opts.fusionEps ?? 0.015);
     if (u.uFusionAnglePow != null) gl.uniform1f(u.uFusionAnglePow, opts.fusionAnglePow ?? 2.0);
+    if (u.uFuseFeather != null) gl.uniform1f(u.uFuseFeather, opts.fusionFeather ?? 6.0);
+    if (u.uFuseDebug != null) gl.uniform1f(u.uFuseDebug, opts.fusionDebug ? 1.0 : 0.0);
+    if (u.uFuseFovCos != null) gl.uniform2f(u.uFuseFovCos, Math.cos(44 * Math.PI / 180), Math.cos(34 * Math.PI / 180));
     const [dMin, dMax] = getDepthRampRange(opts, false);
     if (u.uDepthRangeM != null) gl.uniform2f(u.uDepthRangeM, dMin, dMax);
+
+    // Populate multi-camera fusion origins & forward axes in scene world space.
+    const fusePos = new Float32Array(MAX_SHADER_SENSORS * 3);
+    const fuseFwd = new Float32Array(MAX_SHADER_SENSORS * 3);
+    const fuseSlotForItem = new Int32Array(items.length);
+    fuseSlotForItem.fill(-1);
+    let fuseCount = 0;
+    const shellSep = opts.shellSeparation ?? 0.0;
+    if (fusionActive) {
+      for (let i = 0; i < items.length && fuseCount < MAX_SHADER_SENSORS; i++) {
+        const it = items[i];
+        if (!it.depthGpu || !it.depthGpu.hasContent() || !it.transforms) continue;
+        const o = it.transforms.sensorOrigin;
+        const f = it.transforms.sensorFwd;
+        let ox = o[0], oy = o[1], oz = o[2];
+        if (shellSep > 0.0001) {
+          const pdLen = Math.hypot(ox, oz) || 1.0;
+          ox += (ox / pdLen) * shellSep;
+          oz += (oz / pdLen) * shellSep;
+        }
+        const off = fuseCount * 3;
+        fusePos[off] = ox; fusePos[off + 1] = oy; fusePos[off + 2] = oz;
+        fuseFwd[off] = f[0]; fuseFwd[off + 1] = f[1]; fuseFwd[off + 2] = f[2];
+        fuseSlotForItem[i] = fuseCount;
+        fuseCount++;
+      }
+    }
+    if (u.uFuseCount != null) gl.uniform1i(u.uFuseCount, fuseCount);
+    if (u.uFusePos != null) gl.uniform3fv(u.uFusePos, fusePos);
+    if (u.uFuseFwd != null) gl.uniform3fv(u.uFuseFwd, fuseFwd);
 
     bindLightingUniforms(gl, u, ctx.lighting);
     bindDirectOutputUniforms(gl, u, ctx.directOutput, ctx.exposure ?? 1.0);
@@ -1824,12 +2010,14 @@ export function drawGpuMeshPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS, p
 
       const col = resolveSensorColorLin(it.style, it.sensorId, it.slotIndex);
       if (u.uSensorColor != null) gl.uniform3f(u.uSensorColor, col[0], col[1], col[2]);
+      if (u.uColorGain != null) gl.uniform1f(u.uColorGain, Number.isFinite(it.colorGain) ? it.colorGain : 1.0);
+      if (u.uFuseSelf != null) gl.uniform1i(u.uFuseSelf, fuseSlotForItem[i]);
       if (u.uSensorOriginFs != null) {
         const o = it.transforms.sensorOrigin;
         gl.uniform3f(u.uSensorOriginFs, o[0], o[1], o[2]);
       }
 
-      const useCtex = Boolean(allowTex && gpu._ctex.hasColor && gpu._ctex.tex && it.g2c && it.calib && it.calib.color);
+      const useCtex = Boolean(allowTex && gpu.isCtexFresh(1) && it.g2c && it.calib && it.calib.color);
       gl.activeTexture(gl.TEXTURE7);
       gl.bindTexture(gl.TEXTURE_2D, useCtex ? gpu._ctex.tex : shared.whiteTex);
       if (u.uCtexTex != null) gl.uniform1i(u.uCtexTex, 7);
@@ -1885,7 +2073,7 @@ export function drawGpuSplatsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(false);
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
 
     gl.useProgram(P.prog);
@@ -1904,6 +2092,7 @@ export function drawGpuSplatsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
     if (u.uDpr != null) gl.uniform1f(u.uDpr, dpr);
     if (u.uMaxPointSize != null) gl.uniform1f(u.uMaxPointSize, maxPt);
     if (u.uColorMode != null) gl.uniform1i(u.uColorMode, COLOR_MODE_MAP[opts.colorMode] ?? 0);
+    if (u.uColorModeFs != null) gl.uniform1i(u.uColorModeFs, COLOR_MODE_MAP[opts.colorMode] ?? 0);
     const [dMin, dMax] = getDepthRampRange(opts, false);
     if (u.uDepthRangeM != null) gl.uniform2f(u.uDepthRangeM, dMin, dMax);
 
@@ -1936,6 +2125,7 @@ export function drawGpuSplatsPass(gl, items, ctx, opts = DEFAULT_RENDER_OPTIONS,
 
       const col = resolveSensorColorLin(it.style, it.sensorId, it.slotIndex);
       if (u.uSensorColor != null) gl.uniform3f(u.uSensorColor, col[0], col[1], col[2]);
+      if (u.uColorGain != null) gl.uniform1f(u.uColorGain, Number.isFinite(it.colorGain) ? it.colorGain : 1.0);
 
       gl.drawArrays(gl.POINTS, 0, nVerts);
     }

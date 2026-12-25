@@ -49,10 +49,129 @@ import {
   drawGpuSplatsPass,
   scatterGpuDepthToParticleHome,
 } from './depth_gpu.js';
+import { OverlapColorCalibrator } from './color_harmonize.js';
 
 export { DEFAULT_RENDER_OPTIONS, disposeCachedRendererPrograms };
 
 const VALID_MODES = new Set(['points', 'mesh', 'splats', 'voxels', 'persist']);
+
+const SRGB_TO_LIN_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    lut[i] = c <= 0.04045 ? (c / 12.92) : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  return lut;
+})();
+
+const _rgbLumaScratch = new Float32Array(1024);
+const _rgbRScratch = new Float32Array(1024);
+const _rgbGScratch = new Float32Array(1024);
+const _rgbBScratch = new Float32Array(1024);
+let _bitmapLumaCanvas = null;
+let _bitmapLumaCtx = null;
+
+function estimateBitmapFgColorStats(bmp) {
+  if (!bmp) return null;
+  try {
+    if (!_bitmapLumaCanvas) {
+      if (typeof OffscreenCanvas === 'function') {
+        _bitmapLumaCanvas = new OffscreenCanvas(32, 32);
+      } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        _bitmapLumaCanvas = document.createElement('canvas');
+        _bitmapLumaCanvas.width = 32;
+        _bitmapLumaCanvas.height = 32;
+      } else {
+        return null;
+      }
+      _bitmapLumaCtx = _bitmapLumaCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!_bitmapLumaCtx) return null;
+    _bitmapLumaCtx.clearRect(0, 0, 32, 32);
+    _bitmapLumaCtx.drawImage(bmp, 0, 0, 32, 32);
+    const data = _bitmapLumaCtx.getImageData(0, 0, 32, 32).data;
+    // Detect CPV4 mean-gray masked background fill from the 4 corners so
+    // background padding never biases foreground exposure/white-balance stats.
+    const cIdx = [0, 31 * 4, 31 * 32 * 4, (32 * 32 - 1) * 4];
+    let hasPadBg = false;
+    let bgR = 0, bgG = 0, bgB = 0;
+    for (let a = 0; a < 4 && !hasPadBg; a++) {
+      const ia = cIdx[a];
+      const ar = data[ia], ag = data[ia + 1], ab = data[ia + 2];
+      let matches = 0;
+      for (let b = 0; b < 4; b++) {
+        const ib = cIdx[b];
+        if (Math.abs(data[ib] - ar) + Math.abs(data[ib + 1] - ag) + Math.abs(data[ib + 2] - ab) <= 18) {
+          matches++;
+        }
+      }
+      if (matches >= 2) {
+        hasPadBg = true;
+        bgR = ar; bgG = ag; bgB = ab;
+      }
+    }
+    let n = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      if (r <= 14 && g <= 14 && b <= 14) continue;
+      if (hasPadBg && Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) <= 24) continue;
+      const lr = SRGB_TO_LIN_LUT[r];
+      const lg = SRGB_TO_LIN_LUT[g];
+      const lb = SRGB_TO_LIN_LUT[b];
+      const y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+      if (y > 0.004 && y < 0.92) {
+        _rgbLumaScratch[n] = y;
+        _rgbRScratch[n] = lr;
+        _rgbGScratch[n] = lg;
+        _rgbBScratch[n] = lb;
+        n++;
+      }
+    }
+    if (n < 20) return null;
+    const idx = Math.min(n - 1, Math.floor(n * 0.75));
+    const ys = _rgbLumaScratch.subarray(0, n); ys.sort();
+    const rs = _rgbRScratch.subarray(0, n); rs.sort();
+    const gs = _rgbGScratch.subarray(0, n); gs.sort();
+    const bs = _rgbBScratch.subarray(0, n); bs.sort();
+    return { luma: ys[idx], rgb: [rs[idx], gs[idx], bs[idx]] };
+  } catch {
+    return null;
+  }
+}
+
+function estimateSparseRgbColorStats(rgb) {
+  if (!rgb || rgb.length < 60) return null;
+  const count = Math.floor(rgb.length / 3);
+  const step = Math.max(1, Math.floor(count / 512));
+  let n = 0;
+  for (let i = 0; i < count && n < 512; i += step) {
+    const i3 = i * 3;
+    const r = rgb[i3];
+    const g = rgb[i3 + 1];
+    const b = rgb[i3 + 2];
+    if (r <= 14 && g <= 14 && b <= 14) continue;
+    const lr = SRGB_TO_LIN_LUT[r];
+    const lg = SRGB_TO_LIN_LUT[g];
+    const lb = SRGB_TO_LIN_LUT[b];
+    const y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+    if (y > 0.004 && y < 0.92) {
+      _rgbLumaScratch[n] = y;
+      _rgbRScratch[n] = lr;
+      _rgbGScratch[n] = lg;
+      _rgbBScratch[n] = lb;
+      n++;
+    }
+  }
+  if (n < 20) return null;
+  const idx = Math.min(n - 1, Math.floor(n * 0.75));
+  const ys = _rgbLumaScratch.subarray(0, n); ys.sort();
+  const rs = _rgbRScratch.subarray(0, n); rs.sort();
+  const gs = _rgbGScratch.subarray(0, n); gs.sort();
+  const bs = _rgbBScratch.subarray(0, n); bs.sort();
+  return { luma: ys[idx], rgb: [rs[idx], gs[idx], bs[idx]] };
+}
 
 let _sparseColorCanvas = null;
 let _sparseColorCtx = null;
@@ -189,6 +308,7 @@ export class SubjectLayer {
     this._cachedPrep = null;
     this._cachedPrepSig = '';
     this._cachedPrepCap = new Float32Array(16);
+    this._colorCalib = new OverlapColorCalibrator();
     this._disposed = false;
   }
 
@@ -210,11 +330,14 @@ export class SubjectLayer {
     const allowTex = o.meshTextureEnabled !== false && !o.irMode ? 1 : 0;
     const skipFly = o.flyingPixels === false ? 1 : 0;
     const ns = o.noiseScale ?? 1.0;
+    const liveGap = o.liveGapFill ? (o.liveHoleFillRadius ?? 5) : -1;
+    const expMatch = o.liveExposureMatch !== false ? 1 : 0;
+    const liveKey = `${liveGap}|${expMatch}`;
     if (reqMode === 'mesh') {
-      return `${this._dirtyVersion}|mesh|${allowTex}|${skipFly}|${ns}|${o.meshMaxEdge ?? 0.08}|${o.meshSmoothing ?? 1}|${o.fusionEnabled ? 1 : 0}`;
+      return `${this._dirtyVersion}|mesh|${allowTex}|${skipFly}|${ns}|${o.meshMaxEdge ?? 0.08}|${o.meshSmoothing ?? 1}|${o.fusionEnabled ? 1 : 0}|${liveKey}`;
     }
     if (reqMode === 'splats') {
-      return `${this._dirtyVersion}|splats|${allowTex}|${skipFly}|${ns}|${o.splatMaxEdge ?? 0.08}`;
+      return `${this._dirtyVersion}|splats|${allowTex}|${skipFly}|${ns}|${o.splatMaxEdge ?? 0.08}|${liveKey}`;
     }
     if (reqMode === 'voxels') {
       return `${this._dirtyVersion}|voxels|${allowTex}|${skipFly}|${ns}|${o.voxelSize ?? 0.012}|${o.unprojection === 'pinhole' ? 1 : 0}|${o.shellSeparation ?? 0.0}`;
@@ -222,7 +345,7 @@ export class SubjectLayer {
     if (reqMode === 'persist') {
       return `${this._dirtyVersion}|persist|${allowTex}|${skipFly}|${ns}|${o.unprojection === 'pinhole' ? 1 : 0}|${o.persistFade ?? 2.5}`;
     }
-    return `${this._dirtyVersion}|points|${allowTex}`;
+    return `${this._dirtyVersion}|points|${allowTex}|${liveKey}`;
   }
 
   _sameCapMat(cap) {
@@ -267,6 +390,8 @@ export class SubjectLayer {
         ownsXyTex: false,
         frame: null,
         frameSeq: 0,
+        fgLuma: 0,
+        fgRgb: null,
         awaitingCalib: false,
         points: null,
         mesh: null,
@@ -466,6 +591,31 @@ export class SubjectLayer {
     rec.frame = frame;
     rec.awaitingCalib = frame.kind === 'depth' && !(rec.calib && rec.xyTex && rec.xyTex.tex);
     rec.frameSeq++;
+    if (!frame.colorIrGray) {
+      let measured = (Number.isFinite(frame.fgLuma) && frame.fgLuma > 0.004) ? frame.fgLuma : 0;
+      let measuredRgb = (Array.isArray(frame.fgRgb) && frame.fgRgb.length === 3) ? frame.fgRgb : null;
+      if (measured <= 0 && (rec.fgLuma <= 0 || (rec.frameSeq % 8) === 0)) {
+        const stats = frame.colorBitmap
+          ? estimateBitmapFgColorStats(frame.colorBitmap)
+          : (frame.rgb ? estimateSparseRgbColorStats(frame.rgb) : null);
+        if (stats && stats.luma > 0.004) {
+          measured = stats.luma;
+          measuredRgb = stats.rgb;
+        }
+      }
+      if (measured > 0.004) {
+        rec.fgLuma = rec.fgLuma > 0 ? (rec.fgLuma * 0.88 + measured * 0.12) : measured;
+      }
+      if (measuredRgb && measuredRgb[0] > 0.002 && measuredRgb[1] > 0.002 && measuredRgb[2] > 0.002) {
+        if (!rec.fgRgb) {
+          rec.fgRgb = [measuredRgb[0], measuredRgb[1], measuredRgb[2]];
+        } else {
+          rec.fgRgb[0] = rec.fgRgb[0] * 0.88 + measuredRgb[0] * 0.12;
+          rec.fgRgb[1] = rec.fgRgb[1] * 0.88 + measuredRgb[1] * 0.12;
+          rec.fgRgb[2] = rec.fgRgb[2] * 0.88 + measuredRgb[2] * 0.12;
+        }
+      }
+    }
     this._invalidatePrepCache();
 
     if (!(frame.count > 0)) {
@@ -509,6 +659,7 @@ export class SubjectLayer {
       if (rec.depthGpu) rec.depthGpu.clear();
     }
     if (this._mergedVoxels) this._mergedVoxels.clear();
+    if (this._colorCalib) this._colorCalib.clear();
     this._mergedVoxelKey = null;
     this._fallbackReason = null;
     this._invalidatePrepCache();
@@ -523,6 +674,7 @@ export class SubjectLayer {
     this._sortedIds = [];
     this._idsDirty = false;
     if (this._mergedVoxels) this._mergedVoxels.clear();
+    if (this._colorCalib) this._colorCalib.clear();
     this._mergedVoxelKey = null;
     this._fallbackReason = null;
     this._invalidatePrepCache();
@@ -550,11 +702,81 @@ export class SubjectLayer {
     return allowTex;
   }
 
+  _computeColorGains(recs, enabled) {
+    const scalar = new Map();
+    const rgb = new Map();
+    if (!enabled) return { scalar, rgb };
+    const valid = [];
+    for (let i = 0; i < recs.length; i++) {
+      const rec = recs[i];
+      if (!rec.visible || !isReadyFrame(rec) || !(rec.frame.count > 0)) continue;
+      if (rec.frame.colorIrGray) continue;
+      if (rec.fgLuma > 0.005) valid.push(rec);
+    }
+    if (valid.length < 2) return { scalar, rgb };
+    const lumas = valid.map((r) => r.fgLuma).sort((a, b) => a - b);
+    const n = lumas.length;
+    const med = (n & 1) ? lumas[n >> 1] : 0.5 * (lumas[(n >> 1) - 1] + lumas[n >> 1]);
+    const p75 = lumas[Math.min(n - 1, Math.floor(n * 0.75))];
+    // Median-anchored target keeps well-exposed cameras near 1.0 while taming a
+    // single blown-out outlier camera instead of dragging the whole rig too bright.
+    const target = Math.max(med * 1.06, Math.min(p75 * 0.98, med * 1.38));
+
+    // Per-channel chromaticity white-balance harmonization across sensors.
+    const chromaValid = valid.filter((r) => r.fgRgb && r.fgRgb.length === 3);
+    let targetChroma = null;
+    if (chromaValid.length >= 2) {
+      const medCh = (c) => {
+        const arr = chromaValid.map((r) => r.fgRgb[c] / Math.max(r.fgLuma, 0.005)).sort((a, b) => a - b);
+        const m = arr.length;
+        return (m & 1) ? arr[m >> 1] : 0.5 * (arr[(m >> 1) - 1] + arr[m >> 1]);
+      };
+      targetChroma = [medCh(0), medCh(1), medCh(2)];
+    }
+
+    for (let i = 0; i < valid.length; i++) {
+      const rec = valid[i];
+      const raw = target / Math.max(rec.fgLuma, 0.005);
+      const sGain = Math.max(0.62, Math.min(1.35, raw));
+      const vGain = Math.max(0.56, Math.min(1.65, raw));
+      scalar.set(rec.sensorId, sGain);
+      if (targetChroma && rec.fgRgb) {
+        const gRgb = [vGain, vGain, vGain];
+        for (let c = 0; c < 3; c++) {
+          const ch = rec.fgRgb[c] / Math.max(rec.fgLuma, 0.005);
+          const wb = Math.max(0.82, Math.min(1.22, targetChroma[c] / Math.max(ch, 0.05)));
+          gRgb[c] = Math.max(0.52, Math.min(1.85, vGain * wb));
+        }
+        rgb.set(rec.sensorId, gRgb);
+      } else {
+        rgb.set(rec.sensorId, [vGain, vGain, vGain]);
+      }
+    }
+    return { scalar, rgb };
+  }
+
   _ensureDepthGpu(rec, opts) {
     if (!rec.depthGpu) rec.depthGpu = new DepthGpuState(this.gl);
     if (!rec.depthGpu.isSupported()) return null;
-    const syncKey = `${rec.frameSeq}|${rec.calibVersion}|${opts.meshMaxEdge ?? 0.08}|${opts.meshSmoothing ?? 1}|${opts.unprojection || 'brown-conrady'}`;
-    const ok = rec.depthGpu.uploadFrame(rec.frame, rec.calib, rec.xyTex, { ...opts, syncKey, keepColorBitmap: true });
+    const holeFillRadius = opts.holeFillRadius !== undefined
+      ? Math.max(0, Math.min(6, opts.holeFillRadius))
+      : (opts.liveGapFill ? Math.max(0, Math.min(6, opts.liveHoleFillRadius ?? 5)) : 0);
+    const bilateralStrength = opts.bilateralStrength !== undefined
+      ? opts.bilateralStrength
+      : (opts.liveGapFill ? 0.55 : 0.0);
+    const normalSmooth = opts.normalSmooth !== undefined
+      ? opts.normalSmooth
+      : (opts.liveGapFill ? 0.55 : 0.0);
+    const liveGapKey = opts.liveGapFill ? (opts.liveHoleFillRadius ?? 5) : -1;
+    const syncKey = `${rec.frameSeq}|${rec.calibVersion}|${opts.meshMaxEdge ?? 0.08}|${opts.meshSmoothing ?? 1}|${opts.unprojection || 'brown-conrady'}|lg${liveGapKey}`;
+    const ok = rec.depthGpu.uploadFrame(rec.frame, rec.calib, rec.xyTex, {
+      ...opts,
+      holeFillRadius,
+      bilateralStrength,
+      normalSmooth,
+      syncKey,
+      keepColorBitmap: true,
+    });
     return ok ? rec.depthGpu : null;
   }
 
@@ -584,6 +806,7 @@ export class SubjectLayer {
 
     const skipFlying = o.flyingPixels === false;
     const noiseScale = o.noiseScale ?? 1.0;
+    const colorGains = this._computeColorGains(recs, o.liveExposureMatch !== false && !o.irMode);
 
     if (reqMode === 'points') {
       for (let i = 0; i < recs.length; i++) {
@@ -596,12 +819,19 @@ export class SubjectLayer {
           if (gpu) {
             gpuItems.push({
               depthGpu: gpu,
+              frame: rec.frame,
+              frameSeq: rec.frameSeq,
+              calibVersion: rec.calibVersion,
+              rigVersion: rec.rigVersion,
               sensorId: rec.sensorId,
               slotIndex: rec.slotIndex,
               calib: rec.calib,
               xyTex: rec.xyTex,
               transforms,
               style: rec.style,
+              g2c: rec.g2c,
+              colorGain: colorGains.scalar.get(rec.sensorId) ?? 1.0,
+              colorGainRgb: colorGains.rgb.get(rec.sensorId) || [1, 1, 1],
             });
             continue;
           }
@@ -644,6 +874,10 @@ export class SubjectLayer {
           if (gpu) {
             gpuItems.push({
               depthGpu: gpu,
+              frame: rec.frame,
+              frameSeq: rec.frameSeq,
+              calibVersion: rec.calibVersion,
+              rigVersion: rec.rigVersion,
               sensorId: rec.sensorId,
               slotIndex: rec.slotIndex,
               calib: rec.calib,
@@ -651,6 +885,8 @@ export class SubjectLayer {
               transforms,
               style: rec.style,
               g2c: rec.g2c,
+              colorGain: colorGains.scalar.get(rec.sensorId) ?? 1.0,
+              colorGainRgb: colorGains.rgb.get(rec.sensorId) || [1, 1, 1],
             });
             continue;
           }
@@ -730,12 +966,19 @@ export class SubjectLayer {
           if (gpu) {
             gpuItems.push({
               depthGpu: gpu,
+              frame: rec.frame,
+              frameSeq: rec.frameSeq,
+              calibVersion: rec.calibVersion,
+              rigVersion: rec.rigVersion,
               sensorId: rec.sensorId,
               slotIndex: rec.slotIndex,
               calib: rec.calib,
               xyTex: rec.xyTex,
               transforms,
               style: rec.style,
+              g2c: rec.g2c,
+              colorGain: colorGains.scalar.get(rec.sensorId) ?? 1.0,
+              colorGainRgb: colorGains.rgb.get(rec.sensorId) || [1, 1, 1],
             });
             continue;
           }
@@ -987,6 +1230,28 @@ export class SubjectLayer {
     this._cachedPrep = prep;
     this._cachedPrepSig = this._buildPrepSignature(o);
     this._cachedPrepCap.set(cap);
+  }
+
+  /**
+   * Return active CPV4 GPU sensor items and a change-detection signature for
+   * real-time multi-camera 3D Volumetric Visual-Hull + TSDF stitching.
+   */
+  getGpuVolumeData(opts = DEFAULT_RENDER_OPTIONS, captureMat = IDENTITY_M4) {
+    if (this._disposed) return null;
+    const o = opts || DEFAULT_RENDER_OPTIONS;
+    const cap = captureMat || IDENTITY_M4;
+    const prep = this._getPrepared(o, cap);
+    if (!prep || !prep.gpuItems || prep.gpuItems.length < 2) return null;
+    const expOn = o.liveExposureMatch !== false && !o.irMode;
+    const mats = this._colorCalib ? this._colorCalib.update(prep.gpuItems, expOn, nowMs()) : null;
+    const hf = o.liveGapFill ? (o.liveHoleFillRadius ?? 5) : 0;
+    let sig = `${this._dirtyVersion}|hf${hf}|c${cap[12].toFixed(3)},${cap[13].toFixed(3)},${cap[14].toFixed(3)},${cap[0].toFixed(3)},${cap[5].toFixed(3)}`;
+    for (let i = 0; i < prep.gpuItems.length; i++) {
+      const it = prep.gpuItems[i];
+      if (mats) it.colorMat = mats.get(it.sensorId) || null;
+      sig += `|${it.sensorId}:${it.frameSeq}:${it.calibVersion}:${it.rigVersion}`;
+    }
+    return { items: prep.gpuItems, buildSig: sig };
   }
 
   renderOpaque(ctx, opts = DEFAULT_RENDER_OPTIONS) {

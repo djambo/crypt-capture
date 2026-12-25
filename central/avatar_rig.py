@@ -445,54 +445,88 @@ def build_bone_frames(joints, rest_bones=None, min_conf=DEFAULT_MIN_CONF):
     #   col0 = +x_t (left), col1 = -y_t (down), col2 = -z_t (back).
     R_down = _cols_to_rot(x_t, -y_t, -z_t)
 
-    # 1. Head frame: origin = sh_mid, end = ear_mid | nose | eye_mid | mean(0..4).
+    # 1. Head frame: origin = sh_mid, end = ear_mid | eye_mid | skull center.
+    # When ears/eyes are absent and ONLY the nose (joint 0) is observed (7-joint
+    # MoveNet), the nose sits ~8-15 cm forward of the neck axis: treating
+    # (nose - sh_mid) as the vertical head axis tilts the skull ~45 deg forward
+    # and turns horizontal head yaw into grotesque sideways ear-to-shoulder roll!
+    # Instead, derive an upright yaw-aligned head frame from the nose's horizontal
+    # offset (clamped within +/-65 deg of torso forward so back-facing depth
+    # glitches never snap the head backward) and center `head_end` inside the
+    # cranium directly above `sh_mid`.
     j_nose = _get(J_NOSE)
     j_le = _get(J_L_EYE)
     j_re = _get(J_R_EYE)
     j_la = _get(J_L_EAR)
     j_ra = _get(J_R_EAR)
-    if j_la is not None and j_ra is not None:
-        head_end = 0.5 * (j_la + j_ra)
-    elif j_nose is not None:
-        head_end = j_nose
-    elif j_le is not None and j_re is not None:
-        head_end = 0.5 * (j_le + j_re)
-    else:
-        face_pts = [p for p in (j_nose, j_le, j_re, j_la, j_ra) if p is not None]
-        if face_pts:
-            head_end = sum(face_pts) / float(len(face_pts))
-        elif rest is not None:
-            head_end = sh_mid + _rest_vec_in_live_torso(
-                rest[BONE_HEAD][1] - rest[BONE_HEAD][0], R_torso)
-        else:
-            head_end = sh_mid + _REF_HEAD_LEN * y_t
-
-    head_diff = head_end - sh_mid
-    if _norm(head_diff) >= 0.02:
-        y_h = head_diff / _norm(head_diff)
-    else:
-        y_h = y_t.copy()
-        head_end = sh_mid + _rest_len(BONE_HEAD, _REF_HEAD_LEN) * y_t
-    R_h_swing = shortest_arc_rotation(y_t, y_h, fallback_axis=x_t) @ R_torso
-    h_left = None
-    if j_la is not None and j_ra is not None and _norm(j_la - j_ra) > 0.04:
-        h_left = j_la - j_ra
-    elif j_le is not None and j_re is not None and _norm(j_le - j_re) > 0.02:
-        h_left = j_le - j_re
-    if h_left is not None:
-        hl_p = h_left - float(np.dot(h_left, y_h)) * y_h
-        if _norm(hl_p) > 1e-4 and float(np.dot(hl_p, R_h_swing[:, 0])) > 0.0:
-            x_h = hl_p / _norm(hl_p)
-            z_h = _normalize(np.cross(x_h, y_h))
+    nose_only = (
+        j_nose is not None
+        and j_la is None and j_ra is None
+        and j_le is None and j_re is None
+    )
+    if nose_only:
+        nd = j_nose - sh_mid
+        y_proj = float(np.dot(nd, y_t))
+        h_len_ref = _rest_len(BONE_HEAD, _REF_HEAD_LEN)
+        head_h = max(0.12, min(0.32, y_proj if y_proj >= 0.08 else h_len_ref))
+        fwd_raw = nd - y_proj * y_t
+        fwd_x = float(np.dot(fwd_raw, x_t))
+        fwd_z = float(np.dot(fwd_raw, z_t))
+        fwd_n = math.hypot(fwd_x, fwd_z)
+        if fwd_n > 0.03 and fwd_z > -0.02:
+            yaw_h = math.atan2(fwd_x, max(fwd_z, 0.03))
+            max_yaw = math.radians(65.0)
+            yaw_h = max(-max_yaw, min(max_yaw, yaw_h))
+            cy_h, sy_h = math.cos(yaw_h), math.sin(yaw_h)
+            z_h = _normalize(cy_h * z_t + sy_h * x_t, fallback=z_t)
+            x_h = _normalize(np.cross(y_t, z_h), fallback=x_t)
+            y_h = y_t.copy()
             R_head = _cols_to_rot(x_h, y_h, z_h)
+        else:
+            y_h = y_t.copy()
+            R_head = R_torso.copy()
+        head_end = sh_mid + head_h * y_h
+    else:
+        if j_la is not None and j_ra is not None:
+            head_end = 0.5 * (j_la + j_ra)
+        elif j_le is not None and j_re is not None:
+            head_end = 0.5 * (j_le + j_re)
+        else:
+            face_pts = [p for p in (j_nose, j_le, j_re, j_la, j_ra) if p is not None]
+            if face_pts:
+                head_end = sum(face_pts) / float(len(face_pts))
+            elif rest is not None:
+                head_end = sh_mid + _rest_vec_in_live_torso(
+                    rest[BONE_HEAD][1] - rest[BONE_HEAD][0], R_torso)
+            else:
+                head_end = sh_mid + _REF_HEAD_LEN * y_t
+
+        head_diff = head_end - sh_mid
+        if _norm(head_diff) >= 0.02:
+            y_h = head_diff / _norm(head_diff)
+        else:
+            y_h = y_t.copy()
+            head_end = sh_mid + _rest_len(BONE_HEAD, _REF_HEAD_LEN) * y_t
+        R_h_swing = shortest_arc_rotation(y_t, y_h, fallback_axis=x_t) @ R_torso
+        h_left = None
+        if j_la is not None and j_ra is not None and _norm(j_la - j_ra) > 0.04:
+            h_left = j_la - j_ra
+        elif j_le is not None and j_re is not None and _norm(j_le - j_re) > 0.02:
+            h_left = j_le - j_re
+        if h_left is not None:
+            hl_p = h_left - float(np.dot(h_left, y_h)) * y_h
+            if _norm(hl_p) > 1e-4 and float(np.dot(hl_p, R_h_swing[:, 0])) > 0.0:
+                x_h = hl_p / _norm(hl_p)
+                z_h = _normalize(np.cross(x_h, y_h))
+                R_head = _cols_to_rot(x_h, y_h, z_h)
+            else:
+                x_h = _ortho_unit(R_h_swing[:, 0], y_h, fallback=x_t)
+                z_h = _normalize(np.cross(x_h, y_h))
+                R_head = _cols_to_rot(x_h, y_h, z_h)
         else:
             x_h = _ortho_unit(R_h_swing[:, 0], y_h, fallback=x_t)
             z_h = _normalize(np.cross(x_h, y_h))
             R_head = _cols_to_rot(x_h, y_h, z_h)
-    else:
-        x_h = _ortho_unit(R_h_swing[:, 0], y_h, fallback=x_t)
-        z_h = _normalize(np.cross(x_h, y_h))
-        R_head = _cols_to_rot(x_h, y_h, z_h)
 
     # Helper for 2-segment limbs (arms and legs).
     def _build_limb(b_upper, b_lower, j_root, j_mid, j_end,

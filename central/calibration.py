@@ -72,106 +72,404 @@ def fit_sphere(points, radius, iters=10):
     return c, rms
 
 
+def _verify_sphere_candidate(p_all, c0, r, min_points, max_points,
+                             max_fit_rms, max_extent_factor,
+                             min_extent_factor, min_aspect):
+    """Trimmed full-resolution sphere refit + geometric verification for one
+    candidate center `c0`.
+
+    Verifies:
+      1. Tight radial residual (`rms <= max_fit_rms`) on camera-facing cap;
+      2. Extent and 2D tangent-plane isotropy (`aspect >= min_aspect`);
+      3. Empty solid interior (no dense points at `< 0.72 * r`);
+      4. Tilt-invariant symmetric quadratic curvature along BOTH orthogonal
+         tangent axes (rejects flat walls AND tilted cylinders/legs/arms);
+      5. 12-sector tight-collar silhouette clearance (`1.16*r .. 1.65*r`):
+         cleanly allows a stick (1-2 sectors) or hand (2-4 sectors) while
+         requiring tighter spherical purity on attached candidates to reject
+         human heads on necks/shoulders (typically 9-12 mm RMS).
+    Returns `(score, center, rms, n_inliers)` or `None`.
+    """
+    box = 1.85 * r
+    m_box = ((p_all[:, 0] >= c0[0] - box) & (p_all[:, 0] <= c0[0] + box) &
+             (p_all[:, 1] >= c0[1] - box) & (p_all[:, 1] <= c0[1] + box) &
+             (p_all[:, 2] >= c0[2] - box) & (p_all[:, 2] <= c0[2] + box))
+    p_near = p_all[m_box]
+    if p_near.shape[0] < min_points:
+        return None
+    dvec = p_near - c0
+    d2 = np.einsum("ij,ij->i", dvec, dvec)
+    near_m = d2 < box * box
+    p_near = p_near[near_m]
+    if p_near.shape[0] < min_points:
+        return None
+    dist0 = np.sqrt(d2[near_m])
+    shell_tol = max(0.024, 0.28 * r)
+    tight_tol = max(max_fit_rms * 2.2, 0.018)
+    in_shell = np.abs(dist0 - r) < shell_tol
+    if np.count_nonzero(in_shell) < max(12, min_points // 2):
+        return None
+
+    pts_fit = p_near[in_shell]
+    c = c0
+    for _ in range(2):
+        p_sub = (pts_fit if pts_fit.shape[0] <= 300
+                 else pts_fit[::int(np.ceil(pts_fit.shape[0] / 300.0))])
+        c_new, _ = fit_sphere(p_sub, r)
+        if c_new is None:
+            return None
+        c = c_new
+        cn = float(np.linalg.norm(c))
+        if cn < 0.15:
+            return None
+        vdir = c / cn
+        rel_n = p_near - c
+        dn = np.linalg.norm(rel_n, axis=1)
+        facing = rel_n.dot(-vdir) > -0.15 * r
+        in_tight = (np.abs(dn - r) < tight_tol) & facing
+        if np.count_nonzero(in_tight) < min_points:
+            return None
+        pts_fit = p_near[in_tight]
+
+    p_sub = (pts_fit if pts_fit.shape[0] <= 360
+             else pts_fit[::int(np.ceil(pts_fit.shape[0] / 360.0))])
+    c, rms = fit_sphere(p_sub, r)
+    if c is None or rms > max_fit_rms:
+        return None
+    n_inl = int(pts_fit.shape[0])
+    if n_inl < min_points or n_inl > max_points:
+        return None
+
+    cn = float(np.linalg.norm(c))
+    if cn < 0.15:
+        return None
+    vdir = c / cn
+    rel = p_sub - c
+    z_proj = rel.dot(vdir)
+    perp = rel - z_proj[:, None] * vdir[None, :]
+
+    extent = float(np.max(pts_fit.max(axis=0) - pts_fit.min(axis=0)))
+    if extent < min_extent_factor * r or extent > max_extent_factor * r:
+        return None
+    p_c = perp - perp.mean(axis=0)
+    ev2, evec2 = np.linalg.eigh(p_c.T.dot(p_c) / max(p_sub.shape[0], 1))
+    if ev2[2] <= 1e-12 or np.sqrt(max(ev2[1], 0.0) / ev2[2]) < min_aspect:
+        return None
+
+    rel_all = p_near - c
+    dn_all = np.linalg.norm(rel_all, axis=1)
+    if int(np.count_nonzero(dn_all < 0.72 * r)) > max(8, int(0.08 * n_inl)):
+        return None
+
+    # Tilt-invariant symmetric quadratic curvature along BOTH tangent axes:
+    # 0.5*(z_pos + z_neg) - z_apex cancels linear tilt identically to zero so
+    # flat walls and tilted cylinders fail on >=1 axis while spheres give ~0.25*r.
+    ax1 = evec2[:, 2]
+    ax2 = evec2[:, 1]
+    z_all = rel_all.dot(vdir)
+    perp_all = rel_all - z_all[:, None] * vdir[None, :]
+    front_m = (dn_all < 1.55 * r) & (z_all < 0.25 * r)
+    s1 = perp_all[front_m].dot(ax1)
+    s2 = perp_all[front_m].dot(ax2)
+    zf = z_all[front_m]
+    apex_m = (np.abs(s1) < 0.36 * r) & (np.abs(s2) < 0.36 * r)
+    if np.count_nonzero(apex_m) < 4:
+        return None
+    z_apex = float(np.median(zf[apex_m]))
+
+    def _axis_quad_curve(s_along, s_across):
+        band = np.abs(s_across) < 0.38 * r
+        p_side = band & (s_along > 0.52 * r) & (s_along < 1.05 * r)
+        n_side = band & (s_along < -0.52 * r) & (s_along > -1.05 * r)
+        if int(np.count_nonzero(p_side)) < 3 or int(np.count_nonzero(n_side)) < 3:
+            return -1.0
+        return 0.5 * (float(np.median(zf[p_side])) +
+                      float(np.median(zf[n_side]))) - z_apex
+
+    q1 = _axis_quad_curve(s1, s2)
+    q2 = _axis_quad_curve(s2, s1)
+    if min(q1, q2) < 0.10 * r:
+        return None
+
+    # 12-sector tight silhouette collar (1.16*r .. 1.65*r): inspects only what
+    # physically touches the ball (stick, hand, or neck), NOT a torso 10+ cm away.
+    pr_all = np.linalg.norm(perp_all, axis=1)
+    collar = (pr_all > 1.16 * r) & (pr_all < 1.65 * r) & (np.abs(z_all) < 0.85 * r)
+    occ_sectors = 0
+    if np.any(collar):
+        ang = np.arctan2(perp_all[collar].dot(ax2), perp_all[collar].dot(ax1))
+        sec = np.floor((ang + np.pi) / (2.0 * np.pi) * 12.0).astype(np.int64) % 12
+        sec_cnt = np.bincount(sec, minlength=12)
+        occ_mask = sec_cnt >= max(4, int(0.02 * n_inl))
+        occ_sectors = int(np.count_nonzero(occ_mask))
+        if occ_sectors > 5:
+            return None
+        if occ_sectors >= 1:
+            # Thin stick (1-2 sectors) gets generous headroom (<=8.5 mm);
+            # wider attachment (3-5 sectors, e.g. hand or head-on-shoulders)
+            # requires tighter rigid-sphere purity (<=7.2 mm) so human heads
+            # (typically 8.9-12 mm RMS) never false-lock.
+            lim_f = 0.085 if occ_sectors <= 2 else 0.072
+            attached_rms_lim = min(max_fit_rms, max(lim_f * 0.10, lim_f * r))
+            if rms > attached_rms_lim:
+                return None
+
+    tight_box = (pr_all < 1.05 * r) & (z_all < 0.15 * r) & (z_all > -1.45 * r)
+    n_tight_box = int(np.count_nonzero(tight_box))
+    if n_tight_box > 0 and (float(n_inl) / float(n_tight_box)) < 0.65:
+        return None
+
+    return (rms + 0.0005 * occ_sectors, c, rms, n_inl)
+
+
 def segment_ball(points, radius, min_points=40, max_points=8000,
                  max_fit_rms=0.012, max_extent_factor=2.6,
-                 min_extent_factor=0.5, min_aspect=0.5, max_input=8000):
-    """Find the marker ball as the best spherical CLUSTER in a foreground cloud.
+                 min_extent_factor=0.5, min_aspect=0.5, max_input=8000,
+                 hint=None):
+    """Find the marker ball of known `radius` in a raw camera-frame cloud.
 
-    The old approach fit a sphere to the whole per-sensor cloud, so it only
-    worked when the ball was the *only* foreground — but during a wand pass the
-    operator's body and arm are in frame too (a body is tens of thousands of
-    points), which the point-count gate then rejected outright. That made
-    detection near-impossible on an inward-facing rig, where you cannot keep
-    your body out of every camera while putting the ball in the centre.
-
-    Instead we voxel-cluster the cloud (one cell per radius) and fit_sphere only
-    the compact, ball-sized clusters, returning the one whose fit best matches
-    the known radius. Held out on a thin stick the ball forms its own spatial
-    cluster (a thin dowel rarely fills a whole voxel densely enough to bridge it
-    to the hand); the body is a separate, far larger cluster that fails the
-    count/extent gates, and a cluster that merges ball+arm fails the extent/rms
-    gates. **Capturing a background plate first** (the fine procedure requires
-    it) removes the room/floor entirely, so the only clusters to score are the
-    operator and the ball — cheaper and far more reliable.
+    Works whether the ball is floating in empty air, mounted on a thin or thick
+    stick, held near the operator's body, or embedded in a 200k-point noisy
+    foreground cloud:
+      0. Optional temporal `hint` fast-track (<1 ms steady-state tracking):
+         re-verifies the previous frame's center directly against full-res
+         points before running global search.
+      1. Zero-subsampling O(N) nearest-depth 2D ray Z-buffer (`np.minimum.at`)
+         + jump-safe 3x3 smooth + doubly-convex curvature-gated 3D Normal-Hough
+         voting: detects stick-attached and body-adjacent balls without merging
+         them into the stick/arm connected component, and never starves the
+         ball under heavy background clutter.
+      2. Compact 1D-key connected-components fallback for ultra-sparse far balls.
+      3. Full-resolution AABB trimmed sphere refit + tilt-invariant two-axis
+         curvature + 12-sector tight-collar silhouette verification.
 
     Returns (center (3,), rms, n_inliers) or (None, None, 0).
     """
-    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-    if p.shape[0] < min_points:
+    p_all = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if p_all.shape[0] < min_points:
         return None, None, 0
-    # PERFORMANCE: the voxel np.unique(axis=0) + connected-components below is
-    # SUPERLINEAR in point count (measured: 26 ms @ 21k pts, 135 ms @ 100k,
-    # 318 ms @ 200k). Running that per-sensor per-frame on the relay's single
-    # reader thread is what made fine align crawl on a close-range full-body
-    # foreground. The ball is located from its spatial CLUSTER, not from point
-    # DENSITY, so a coarse subsample finds it identically (validated: sub-mm
-    # centre error at an 8k cap on a 200k cloud) at a fixed ~12 ms cost. Stride-
-    # subsample (deterministic, no RNG) to bound the work; a sparser stick also
-    # separates the ball from the hand more cleanly, not less.
-    if p.shape[0] > max_input:
-        step = int(np.ceil(p.shape[0] / float(max_input)))
-        p = p[::step]
-    cell = float(radius) if radius > 1e-6 else 0.05
-    vox = np.floor(p / cell).astype(np.int64)
-    uniq, inv = np.unique(vox, axis=0, return_inverse=True)
-    inv = np.asarray(inv).reshape(-1)
-    m = uniq.shape[0]
-    # Connected components over the occupied cells (26-neighbourhood, union-find).
-    cell_index = {(int(c[0]), int(c[1]), int(c[2])): i
-                  for i, c in enumerate(uniq)}
-    parent = list(range(m))
+    r = float(radius)
+    if r <= 1e-6:
+        return None, None, 0
 
-    def find(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
+    # 0. Temporal tracking hint fast-track (<1 ms while holding/moving smoothly).
+    if hint is not None:
+        hc = np.asarray(hint, dtype=np.float64).reshape(3)
+        if np.all(np.isfinite(hc)):
+            res_h = _verify_sphere_candidate(
+                p_all, hc, r, min_points, max_points, max_fit_rms,
+                max_extent_factor, min_extent_factor, min_aspect)
+            if res_h is not None and res_h[2] <= min(max_fit_rms, max(0.0075, 0.075 * r)):
+                return res_h[1], res_h[2], res_h[3]
 
-    for c, i in cell_index.items():
-        for dx in (-1, 0, 1):
+    cand_centers = []
+
+    def _add_cand(c0):
+        if len(cand_centers) >= 10:
+            return
+        if any(np.linalg.norm(c0 - prev) < 0.65 * r for prev in cand_centers):
+            return
+        cand_centers.append(c0)
+
+    # 1. Zero-subsampling O(N) nearest-depth 2D ray Z-buffer + Doubly-Convex
+    # 3D Normal-Hough candidate discovery.
+    dist = np.linalg.norm(p_all, axis=1)
+    valid_d = dist > 0.15
+    if np.count_nonzero(valid_d) >= min_points:
+        pw = p_all[valid_d]
+        dw = dist[valid_d]
+        z_abs = np.maximum(np.abs(pw[:, 2]), 0.15)
+        rx = pw[:, 0] / z_abs
+        ry = pw[:, 1] / z_abs
+        d_ref = float(np.percentile(dw, 10))
+        ang_step = float(np.clip(0.32 * r / max(d_ref, 0.4), 0.010, 0.032))
+        rx0, rx1 = float(rx.min()), float(rx.max())
+        ry0, ry1 = float(ry.min()), float(ry.max())
+        gw = int(np.clip(np.ceil((rx1 - rx0) / ang_step) + 1, 6, 84))
+        gh = int(np.clip(np.ceil((ry1 - ry0) / ang_step) + 1, 6, 84))
+        sx = max(ang_step, (rx1 - rx0) / max(gw - 1, 1))
+        sy = max(ang_step, (ry1 - ry0) / max(gh - 1, 1))
+        ix = np.clip(((rx - rx0) / sx).astype(np.int32), 0, gw - 1)
+        iy = np.clip(((ry - ry0) / sy).astype(np.int32), 0, gh - 1)
+        flat = iy * gw + ix
+
+        min_d = np.full(gh * gw, np.inf, dtype=np.float64)
+        np.minimum.at(min_d, flat, dw)
+        front = dw <= (min_d[flat] + 0.004)
+        grid_p = np.zeros((gh * gw, 3), dtype=np.float64)
+        grid_v = np.zeros(gh * gw, dtype=np.bool_)
+        f_front = flat[front]
+        grid_p[f_front] = pw[front]
+        grid_v[f_front] = True
+        G = grid_p.reshape(gh, gw, 3)
+        V = grid_v.reshape(gh, gw)
+
+        if gh >= 3 and gw >= 3:
+            Gs = np.zeros_like(G)
+            Ws = np.zeros((gh, gw), dtype=np.float64)
+            max_sm2 = max(0.85 * r, 0.05) ** 2
+            Gref = G.copy()
+            Vref = V.copy()
+            if not np.all(V):
+                for dy, dx in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                    sy0, sy1 = max(0, -dy), gh - max(0, dy)
+                    sx0, sx1 = max(0, -dx), gw - max(0, dx)
+                    ty0, ty1 = max(0, dy), gh - max(0, -dy)
+                    tx0, tx1 = max(0, dx), gw - max(0, -dx)
+                    fill = (~Vref[ty0:ty1, tx0:tx1]) & V[sy0:sy1, sx0:sx1]
+                    if np.any(fill):
+                        Gref[ty0:ty1, tx0:tx1][fill] = G[sy0:sy1, sx0:sx1][fill]
+                        Vref[ty0:ty1, tx0:tx1][fill] = True
             for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    if dx == 0 and dy == 0 and dz == 0:
+                sy0, sy1 = max(0, -dy), gh - max(0, dy)
+                ty0, ty1 = max(0, dy), gh - max(0, -dy)
+                for dx in (-1, 0, 1):
+                    sx0, sx1 = max(0, -dx), gw - max(0, dx)
+                    tx0, tx1 = max(0, dx), gw - max(0, -dx)
+                    v_nb = V[sy0:sy1, sx0:sx1] & Vref[ty0:ty1, tx0:tx1]
+                    if not np.any(v_nb):
                         continue
-                    j = cell_index.get((c[0] + dx, c[1] + dy, c[2] + dz))
-                    if j is not None and j > i:
-                        ra, rb = find(i), find(j)
-                        if ra != rb:
-                            parent[ra] = rb
-    cell_root = np.array([find(i) for i in range(m)], dtype=np.int64)
-    pt_root = cell_root[inv]
+                    diff = G[sy0:sy1, sx0:sx1] - Gref[ty0:ty1, tx0:tx1]
+                    ok = v_nb & (np.einsum("ijk,ijk->ij", diff, diff) < max_sm2)
+                    w = ok.astype(np.float64)
+                    Gs[ty0:ty1, tx0:tx1] += G[sy0:sy1, sx0:sx1] * w[:, :, None]
+                    Ws[ty0:ty1, tx0:tx1] += w
+            Vs = Ws >= 1.0
+            Gs[Vs] /= Ws[Vs, None]
 
-    best = None                                   # (center, rms, n)
-    for r in np.unique(pt_root):
-        idx = np.nonzero(pt_root == r)[0]
-        n = idx.shape[0]
-        if n < min_points or n > max_points:
-            continue
-        cluster = p[idx]
-        extent = float(np.max(cluster.max(axis=0) - cluster.min(axis=0)))
-        # A ball cap spans ~2r at most and isn't a tiny nub; reject merged
-        # blobs (too big) and specks (too small).
-        if extent > max_extent_factor * radius or \
-                extent < min_extent_factor * radius:
-            continue
-        # SPHERICITY gate — this is what stops the lock jumping onto legs/arms.
-        # A ball cap is roughly isotropic in its tangent plane (its two largest
-        # PCA eigenvalues are comparable); an elongated body part (leg, arm,
-        # torso strip) has one dominant axis, so sqrt(lambda2/lambda1) is small.
-        d = cluster - cluster.mean(axis=0)
-        ev = np.linalg.eigvalsh(d.T.dot(d) / cluster.shape[0])   # ascending
-        l1 = float(max(ev[2], 0.0))
-        l2 = float(max(ev[1], 0.0))
-        if l1 > 1e-12 and np.sqrt(l2 / l1) < min_aspect:
-            continue
-        c, rms = fit_sphere(cluster, radius)
-        if c is None or rms > max_fit_rms:
-            continue
-        if best is None or rms < best[1]:
-            best = (c, rms, n)
-    if best is None:
-        return None, None, 0
-    return best
+            vc = (Vs[1:-1, 1:-1] & Vs[1:-1, 2:] & Vs[1:-1, :-2] &
+                  Vs[2:, 1:-1] & Vs[:-2, 1:-1])
+            if np.any(vc):
+                gc = Gs[1:-1, 1:-1][vc]
+                gl = Gs[1:-1, :-2][vc]
+                gr = Gs[1:-1, 2:][vc]
+                gu = Gs[:-2, 1:-1][vc]
+                gd = Gs[2:, 1:-1][vc]
+                dx = gr - gl
+                dy = gd - gu
+                max_jmp = max(1.4 * r, 0.08)
+                dx2 = np.einsum("ij,ij->i", dx, dx)
+                dy2 = np.einsum("ij,ij->i", dy, dy)
+                ok_jmp = (dx2 < max_jmp * max_jmp) & (dy2 < max_jmp * max_jmp)
+                if np.any(ok_jmp):
+                    gc = gc[ok_jmp]
+                    gl = gl[ok_jmp]
+                    gr = gr[ok_jmp]
+                    gu = gu[ok_jmp]
+                    gd = gd[ok_jmp]
+                    dx = dx[ok_jmp]
+                    dy = dy[ok_jmp]
+                    nrm = np.cross(dx, dy)
+                    nl = np.linalg.norm(nrm, axis=1)
+                    ok_n = nl > 1e-8
+                    if np.any(ok_n):
+                        gc = gc[ok_n]
+                        gl = gl[ok_n]
+                        gr = gr[ok_n]
+                        gu = gu[ok_n]
+                        gd = gd[ok_n]
+                        nrm = nrm[ok_n] / nl[ok_n, None]
+                        dots = np.einsum("ij,ij->i", nrm, gc)
+                        nrm = np.where(dots[:, None] < 0.0, -nrm, nrm)
+                        cx = np.einsum("ij,ij->i", 0.5 * (gl + gr) - gc, nrm)
+                        cy = np.einsum("ij,ij->i", 0.5 * (gu + gd) - gc, nrm)
+                        hx2 = 0.25 * dx2[ok_jmp][ok_n]
+                        hy2 = 0.25 * dy2[ok_jmp][ok_n]
+                        exp_x = hx2 / (2.0 * r)
+                        exp_y = hy2 / (2.0 * r)
+                        min_sag = max(0.0012, 0.12 * min(r, 0.10) * 0.15)
+                        convex = ((cx > np.maximum(0.15 * exp_x, min_sag)) &
+                                  (cy > np.maximum(0.15 * exp_y, min_sag)) &
+                                  (cx < 4.5 * exp_x + 0.01) &
+                                  (cy < 4.5 * exp_y + 0.01))
+                        if np.any(convex):
+                            votes = gc[convex] + nrm[convex] * r
+                            hsize = max(r * 0.45, 0.022)
+                            hv = np.floor(votes / hsize).astype(np.int64)
+                            hv0 = hv.min(axis=0)
+                            hrel = hv - hv0
+                            hkeys = ((hrel[:, 0] << 40) |
+                                     (hrel[:, 1] << 20) | hrel[:, 2])
+                            _, hidx, hcnt = np.unique(
+                                hkeys, return_inverse=True, return_counts=True)
+                            top_k = np.argsort(hcnt)[::-1][:16]
+                            for tk in top_k:
+                                if hcnt[tk] < 2:
+                                    break
+                                _add_cand(votes[hidx == tk].mean(axis=0))
+
+    best = None
+    for c0 in cand_centers:
+        res = _verify_sphere_candidate(
+            p_all, c0, r, min_points, max_points, max_fit_rms,
+            max_extent_factor, min_extent_factor, min_aspect)
+        if res is not None and (best is None or res[0] < best[0]):
+            best = res
+            if res[2] <= 0.0055:
+                break
+
+    if best is not None:
+        return best[1], best[2], best[3]
+
+    # 2. Compact 1D-key connected-components fallback for ultra-sparse far balls.
+    cc_cap = max(int(max_input), 6000)
+    p_cc = (p_all if p_all.shape[0] <= cc_cap
+            else p_all[::int(np.ceil(p_all.shape[0] / float(cc_cap)))])
+    cell = max(0.75 * r, 0.03)
+    iv = np.floor(p_cc / cell).astype(np.int64)
+    iv0 = iv.min(axis=0)
+    irel = iv - iv0
+    ckeys = (irel[:, 0] << 40) | (irel[:, 1] << 20) | irel[:, 2]
+    uk, uinv = np.unique(ckeys, return_inverse=True)
+    m = uk.shape[0]
+    if m <= 1200:
+        ux = uk >> 40
+        uy = (uk >> 20) & 0xFFFFF
+        uz = uk & 0xFFFFF
+        cell_index = {(int(ux[i]), int(uy[i]), int(uz[i])): i
+                      for i in range(m)}
+        parent = list(range(m))
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        for (vx, vy, vz), i in cell_index.items():
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        if dx == 0 and dy == 0 and dz == 0:
+                            continue
+                        j = cell_index.get((vx + dx, vy + dy, vz + dz))
+                        if j is not None and j > i:
+                            ra, rb = find(i), find(j)
+                            if ra != rb:
+                                parent[ra] = rb
+        croot = np.array([find(i) for i in range(m)], dtype=np.int64)
+        proot = croot[uinv]
+        roots, rcnt = np.unique(proot, return_counts=True)
+        for rt, cnt in zip(roots, rcnt):
+            if cnt < 8 or cnt > max_points:
+                continue
+            cl = p_cc[proot == rt]
+            ext = float(np.max(cl.max(axis=0) - cl.min(axis=0)))
+            if ext < min_extent_factor * r or ext > max_extent_factor * r:
+                continue
+            cm = cl.mean(axis=0)
+            cn = float(np.linalg.norm(cm))
+            if cn <= 0.15:
+                continue
+            c0 = cm * (1.0 + 0.5 * r / cn)
+            res = _verify_sphere_candidate(
+                p_all, c0, r, min_points, max_points, max_fit_rms,
+                max_extent_factor, min_extent_factor, min_aspect)
+            if res is not None and (best is None or res[0] < best[0]):
+                best = res
+        if best is not None:
+            return best[1], best[2], best[3]
+    return None, None, 0
 
 
 def solve_rigid(A, B):
@@ -271,8 +569,161 @@ def pair_tracks(track_a, track_b, max_dt=0.02):
     return np.asarray(A, dtype=np.float64), np.asarray(B, dtype=np.float64)
 
 
+def _unpack_rt(entry):
+    """Accept either a `(R, t)` tuple or a `{"R": R, "t": t}` dict."""
+    if isinstance(entry, dict):
+        R, t = entry["R"], entry["t"]
+    else:
+        R, t = entry
+    return (np.asarray(R, dtype=np.float64).reshape(3, 3),
+            np.asarray(t, dtype=np.float64).reshape(3))
+
+
+def anchor_rig_to_prior(rig, prior_rig, ref=None):
+    """Apply ONE global rigid transform to `rig` so an anchor sensor matches
+    its pose in `prior_rig`, preserving every pairwise camera-to-camera
+    transform in `rig` while keeping the prior world frame (e.g., a
+    floor-leveled y = 0 ground plane)."""
+    if not rig or not prior_rig:
+        return rig
+    anchor = None
+    if ref is not None and ref in rig and ref in prior_rig:
+        anchor = ref
+    else:
+        shared = sorted(set(rig) & set(prior_rig))
+        if shared:
+            anchor = shared[0]
+    if anchor is None:
+        return rig
+    R_prev, t_prev = _unpack_rt(prior_rig[anchor])
+    R_cur, t_cur = _unpack_rt(rig[anchor])
+    R_w = R_prev.dot(R_cur.T)
+    t_w = t_prev - R_w.dot(t_cur)
+    out = {}
+    for sid, entry in rig.items():
+        R_i, t_i = _unpack_rt(entry)
+        out[sid] = dict(entry, R=R_w.dot(R_i), t=R_w.dot(t_i) + t_w)
+    return out
+
+
+def center_rig_xz(rig, min_det=0.05, min_ray_depth=0.15, max_ray_depth=8.0):
+    """Translate a multi-camera rig horizontally (X, Z only; Y and R untouched)
+    so the capture area between the cameras sits at `(x = 0, z = 0)`.
+
+    Uses the least-squares intersection of the cameras' horizontal viewing rays
+    (`R @ [0, 0, -1]` projected onto XZ) when well-conditioned and in front of
+    every camera; falls back to the mean camera XZ centroid otherwise. Leaves
+    single-camera rigs unchanged.
+    """
+    if not rig or len(rig) < 2:
+        return rig
+    pts = []
+    fwds = []
+    for entry in rig.values():
+        R_i, t_i = _unpack_rt(entry)
+        pts.append([float(t_i[0]), float(t_i[2])])
+        f = R_i.dot(np.array([0.0, 0.0, -1.0], dtype=np.float64))
+        fn = float(np.hypot(f[0], f[2]))
+        if fn > 1e-6:
+            fwds.append([float(f[0]) / fn, float(f[2]) / fn])
+    pts_arr = np.asarray(pts, dtype=np.float64)
+    centroid = pts_arr.mean(axis=0)
+    center = centroid
+
+    if len(fwds) == len(pts):
+        A = np.zeros((2, 2), dtype=np.float64)
+        b = np.zeros(2, dtype=np.float64)
+        I2 = np.eye(2, dtype=np.float64)
+        for p, f in zip(pts_arr, fwds):
+            fv = np.asarray(f, dtype=np.float64)
+            P = I2 - np.outer(fv, fv)
+            A += P
+            b += P.dot(p)
+        det = float(A[0, 0] * A[1, 1] - A[0, 1] * A[1, 0])
+        if det >= min_det:
+            c_ray = np.linalg.solve(A, b)
+            depths = [float(np.dot(c_ray - p, f)) for p, f in zip(pts_arr, fwds)]
+            spread = float(np.max(np.linalg.norm(pts_arr - centroid, axis=1)))
+            max_offset = max(2.0, 2.0 * spread)
+            if (all(min_ray_depth <= d <= max_ray_depth for d in depths)
+                    and float(np.linalg.norm(c_ray - centroid)) <= max_offset):
+                center = c_ray
+
+    shift = np.array([center[0], 0.0, center[1]], dtype=np.float64)
+    out = {}
+    for sid, entry in rig.items():
+        R_i, t_i = _unpack_rt(entry)
+        out[sid] = dict(entry, R=R_i, t=t_i - shift)
+    return out
+
+
+def _build_locked_world_track(tracks, locked_rig, max_dt=0.02, max_spread=None):
+    """Map observations from all locked sensors into world space and merge
+    co-visible timestamps (within `max_dt`) into a single virtual anchor track
+    `[(t, p_world), ...]`.
+
+    When >=2 locked sensors see the same landmark within `max_dt`, their world
+    positions are averaged (reducing anchor noise); if `max_spread` is given
+    and two locked observations disagree beyond `max_spread`, that noisy
+    cluster is skipped instead of corrupting the anchor.
+    """
+    obs = []
+    for sid, entry in locked_rig.items():
+        tr = tracks.get(sid)
+        if not tr:
+            continue
+        R_s, t_s = _unpack_rt(entry)
+        for t, p in tr:
+            pw = R_s.dot(np.asarray(p, dtype=np.float64).reshape(3)) + t_s
+            obs.append((float(t), pw, int(sid)))
+    if not obs:
+        return []
+    obs.sort(key=lambda item: item[0])
+    out = []
+    i = 0
+    n = len(obs)
+    while i < n:
+        t0 = obs[i][0]
+        j = i + 1
+        while j < n and (obs[j][0] - t0) <= max_dt:
+            j += 1
+        cluster = obs[i:j]
+        i = j
+        pts = np.array([c[1] for c in cluster], dtype=np.float64)
+        if pts.shape[0] == 1:
+            out.append((cluster[0][0], pts[0]))
+            continue
+        if max_spread is not None:
+            med = np.median(pts, axis=0)
+            dists = np.linalg.norm(pts - med, axis=1)
+            inl = dists <= float(max_spread)
+            if not np.any(inl):
+                continue
+            if pts.shape[0] == 2 and float(np.linalg.norm(pts[0] - pts[1])) > float(max_spread):
+                continue
+            pts = pts[inl]
+        t_mean = float(np.mean([c[0] for c in cluster]))
+        out.append((t_mean, pts.mean(axis=0)))
+    return out
+
+
+def _locked_out_entry(sid, entry, locked_meta):
+    R_s, t_s = _unpack_rt(entry)
+    meta = (locked_meta or {}).get(sid)
+    if meta is None and locked_meta is not None:
+        meta = locked_meta.get(str(sid))
+    meta = meta or {}
+    return {
+        "R": R_s.copy(),
+        "t": t_s.copy(),
+        "rms": float(meta.get("rms", 0.0)),
+        "pairs": int(meta.get("pairs", 0)),
+    }
+
+
 def solve_rig(tracks, ref=None, max_dt=0.02, min_pairs=30, gravities=None,
-              ransac_threshold=0.03):
+              ransac_threshold=0.03, floor_rig=None,
+              locked_rig=None, locked_meta=None):
     """Solve every sensor's rigid transform into a reference sensor's frame.
 
     tracks: {sensor_id: [(t_seconds, center (3,)), ...]} — the wand pass.
@@ -282,6 +733,11 @@ def solve_rig(tracks, ref=None, max_dt=0.02, min_pairs=30, gravities=None,
         fine world comes out gravity-aligned (floor ~flat), matching the rough
         tier's frame — so a fine calib refines the rough one instead of snapping
         to a differently-oriented frame. Detect Floor then perfects the level.
+    locked_rig: optional {sensor_id: (R, t)} of cameras whose poses are fixed
+        anchors in world space. Locked cameras keep their EXACT (R, t) unchanged
+        and all unlocked cameras solve directly against the pooled world anchor
+        track of the locked cameras (plus spanning-tree chaining for indirect
+        cameras).
     Returns {sensor_id: {"R": (3,3), "t": (3,), "rms": float, "pairs": int}},
     with the reference mapping to identity (or its leveling). Correspondences are
     solved OUTLIER-ROBUSTLY (solve_rigid_ransac): a few ball/leg mis-locks can't
@@ -299,6 +755,64 @@ def solve_rig(tracks, ref=None, max_dt=0.02, min_pairs=30, gravities=None,
     """
     if not tracks:
         return {}
+    if locked_rig:
+        out = {}
+        M = {}
+        for sid, entry in locked_rig.items():
+            R_s, t_s = _unpack_rt(entry)
+            M[int(sid)] = (R_s.copy(), t_s.copy())
+            out[int(sid)] = _locked_out_entry(int(sid), entry, locked_meta)
+        world_track = _build_locked_world_track(
+            tracks, M, max_dt=max_dt,
+            max_spread=max(0.06, 2.5 * float(ransac_threshold)))
+        unlocked = [int(s) for s in tracks
+                    if int(s) not in M and len(tracks[s]) > 0]
+        if world_track:
+            for u in unlocked:
+                A, B = pair_tracks(tracks[u], world_track, max_dt=max_dt)
+                if A.shape[0] < min_pairs:
+                    continue
+                sol = solve_rigid_ransac(A, B, threshold=ransac_threshold,
+                                         min_inliers=max(4, min_pairs // 2))
+                if sol is None:
+                    continue
+                R_u, t_u, rms, inliers = sol
+                M[u] = (R_u, t_u)
+                out[u] = {"R": R_u, "t": t_u, "rms": rms,
+                          "pairs": int(inliers.shape[0])}
+        # Chain any remaining unlocked sensors through already-placed sensors.
+        remaining = [u for u in unlocked if u not in M]
+        if remaining:
+            all_sensors = [int(s) for s in tracks if len(tracks[s]) > 0]
+            edges = {}
+            for u in remaining:
+                for v in all_sensors:
+                    if v == u:
+                        continue
+                    A, B = pair_tracks(tracks[u], tracks[v], max_dt=max_dt)
+                    if A.shape[0] < min_pairs:
+                        continue
+                    sol = solve_rigid_ransac(A, B, threshold=ransac_threshold,
+                                             min_inliers=max(4, min_pairs // 2))
+                    if sol is None:
+                        continue
+                    R_uv, t_uv, rms, inliers = sol
+                    edges[(u, v)] = (R_uv, t_uv, rms, int(inliers.shape[0]))
+            while True:
+                best = None
+                for (u, v), (R_uv, t_uv, rms, npairs) in edges.items():
+                    if v in M and u not in M:
+                        Rv, tv = M[v]
+                        Ru = Rv.dot(R_uv)
+                        tu = Rv.dot(t_uv) + tv
+                        if best is None or npairs > best[0]:
+                            best = (npairs, u, Ru, tu, rms)
+                if best is None:
+                    break
+                npairs, u, Ru, tu, rms = best
+                M[u] = (Ru, tu)
+                out[u] = {"R": Ru, "t": tu, "rms": rms, "pairs": npairs}
+        return out
     if ref is None:
         ref = min(tracks)
     sensors = [s for s in tracks if len(tracks[s]) > 0]
@@ -340,7 +854,9 @@ def solve_rig(tracks, ref=None, max_dt=0.02, min_pairs=30, gravities=None,
         npairs, u, Ru, tu, rms = best
         M[u] = (Ru, tu)
         out[u] = {"R": Ru, "t": tu, "rms": rms, "pairs": npairs}
-    if gravities is not None:
+    if floor_rig and (set(out) & set(floor_rig)):
+        out = anchor_rig_to_prior(out, floor_rig, ref=ref)
+    elif gravities is not None:
         L = level_rotation(gravities.get(ref, (0.0, -1.0, 0.0)))
         for s in out.values():
             s["R"] = L.dot(np.asarray(s["R"], dtype=np.float64))
@@ -379,6 +895,7 @@ class BallTracker:
         self.tracks = {}            # sensor_id -> [(t_seconds, center (3,))]
         self.rejected = {}          # sensor_id -> {"count": n, "fit": n}
         self.last = {}              # sensor_id -> (center (3,), rms, n) latest ok
+        self._last_t = {}           # sensor_id -> t_seconds of latest ok
 
     def _reject(self, sensor_id, reason):
         r = self.rejected.setdefault(sensor_id, {"count": 0, "fit": 0})
@@ -389,19 +906,27 @@ class BallTracker:
         """Consider one frame. Returns 'ok', 'count' or 'fit'.
 
         The ball is SEGMENTED out of the (background-subtracted) foreground as
-        the best spherical cluster, so the operator's body being in frame no
-        longer kills the frame — see segment_ball()."""
+        the best spherical surface (including stick-mounted balls), so the
+        operator's body being in frame no longer kills the frame."""
         p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         if p.shape[0] < self.min_points:
             return self._reject(sensor_id, "count")
+        hint = None
+        prev_t = self._last_t.get(sensor_id)
+        if prev_t is not None and (float(t_seconds) - prev_t) <= 1.0:
+            prev = self.last.get(sensor_id)
+            if prev is not None:
+                hint = prev[0]
         c, rms, n = segment_ball(p, self.radius, min_points=self.min_points,
                                  max_points=self.max_points,
                                  max_fit_rms=self.max_fit_rms,
-                                 min_aspect=self.min_aspect)
+                                 min_aspect=self.min_aspect,
+                                 hint=hint)
         if c is None:
             return self._reject(sensor_id, "fit")
         self.tracks.setdefault(sensor_id, []).append((float(t_seconds), c))
         self.last[sensor_id] = (c, rms, n)
+        self._last_t[sensor_id] = float(t_seconds)
         return "ok"
 
     def counts(self):
@@ -449,11 +974,14 @@ class StationaryBallSampler:
     # max_still_speed (m/s) — a velocity gate, so it rejects a slow transition
     # between spots regardless of how full the window is, unlike a fixed
     # displacement threshold. still_radius is a secondary jitter cap.
-    def __init__(self, radius, still_window=0.8, min_still_time=0.5,
-                 max_still_speed=0.015, still_radius=0.010, move_dist=0.08,
+    def __init__(self, radius, still_window=0.75, min_still_time=0.50,
+                 max_still_speed=0.012, still_radius=0.012, move_dist=0.08,
                  min_still_sensors=2, min_samples=3, min_points=40,
                  max_points=8000, max_fit_rms=0.012, min_aspect=0.5,
-                 late_join_window=2.5):
+                 late_join_window=6.0, locked_sensors=None,
+                 max_fresh_age=0.22, max_window_rms=0.0085,
+                 prior_rig=None, prior_tol=None, dist_tol=0.032,
+                 settle_grace=None):
         self.radius = float(radius)
         self.still_window = float(still_window)
         self.min_still_time = float(min_still_time)
@@ -462,6 +990,18 @@ class StationaryBallSampler:
         self.move_dist = float(move_dist)
         self.min_still_sensors = int(min_still_sensors)
         self.late_join_window = float(late_join_window)
+        self.locked_sensors = (frozenset(int(s) for s in locked_sensors)
+                               if locked_sensors else None)
+        self.max_fresh_age = float(max_fresh_age)
+        self.max_window_rms = float(max_window_rms)
+        self.prior_rig = ({int(s): _unpack_rt(v) for s, v in prior_rig.items()}
+                          if prior_rig else None)
+        self.prior_tol = float(prior_tol) if prior_tol is not None else None
+        self.dist_tol = float(dist_tol)
+        if settle_grace is None:
+            self.settle_grace = min(0.55, max(0.0, self.late_join_window * 0.25))
+        else:
+            self.settle_grace = max(0.0, float(settle_grace))
         self.min_samples = int(min_samples)
         self.min_points = int(min_points)
         self.max_points = int(max_points)
@@ -469,122 +1009,383 @@ class StationaryBallSampler:
         self.min_aspect = float(min_aspect)
         self._lock = threading.Lock()
         self.tracks = {}            # sid -> [(capture_id, center)]
-        self.buffers = {}           # sid -> deque[(t, center)]
+        self.buffers = {}           # sid -> deque[(t, center, rms, n)]
         self.still = {}             # sid -> bool (latest)
+        self.mismatch = {}          # sid -> bool (spatial/distance consistency reject)
         self.last = {}              # sid -> (center, rms, n) latest detection
+        self._last_t = {}           # sid -> t_seconds of latest ok detection
         self.captured_centers = {}  # sid -> center at the last committed capture
+        self._prev_committed = {}   # sid -> center of previous committed spot
         self.captures = 0
         self.state = "armed"        # "armed" (ready) | "captured" (await move)
         self._capture_time = None   # t_seconds of the last commit (late join)
+        self._grace_since = None    # t_seconds when quorum first waited for settling cams
         self.rejected = {}
 
     def _reject(self, sid, reason):
         r = self.rejected.setdefault(sid, {"count": 0, "fit": 0})
-        r[reason] += 1
+        r[reason] = r.get(reason, 0) + 1
         return reason
 
     def add(self, sensor_id, t_seconds, points):
+        t_now = float(t_seconds)
         p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         if p.shape[0] < self.min_points:
             with self._lock:
                 self.still[sensor_id] = False
+                self.mismatch[sensor_id] = False
             return self._reject(sensor_id, "count")
+        hint = None
+        with self._lock:
+            prev_t = self._last_t.get(sensor_id)
+            if prev_t is not None and (t_now - prev_t) <= 1.0:
+                prev = self.last.get(sensor_id)
+                if prev is not None:
+                    hint = prev[0]
         c, rms, n = segment_ball(p, self.radius, min_points=self.min_points,
                                  max_points=self.max_points,
                                  max_fit_rms=self.max_fit_rms,
-                                 min_aspect=self.min_aspect)
+                                 min_aspect=self.min_aspect,
+                                 hint=hint)
         if c is None:
             with self._lock:
                 self.still[sensor_id] = False
+                self.mismatch[sensor_id] = False
+                buf = self.buffers.get(sensor_id)
+                if buf and (t_now - buf[-1][0]) > self.still_window:
+                    buf.clear()
             return self._reject(sensor_id, "fit")
         with self._lock:
             self.last[sensor_id] = (c, rms, n)
+            self._last_t[sensor_id] = t_now
             buf = self.buffers.setdefault(sensor_id, deque())
-            buf.append((float(t_seconds), c))
-            while buf and t_seconds - buf[0][0] > self.still_window:
+            buf.append((t_now, c, float(rms), int(n)))
+            while buf and t_now - buf[0][0] > self.still_window:
                 buf.popleft()
             self.still[sensor_id] = self._is_still(buf)
-            self._try_capture(float(t_seconds))
+            self._try_capture(t_now)
             return "ok"
 
-    def _is_still(self, buf):
+    def _tail_samples(self, buf):
+        """Return `(pts, ts, rmss)` for the clean trailing sub-window spanning
+        at least `min_still_time` so approach motion at the head of
+        `still_window` does not delay stillness once the stick stops."""
         if len(buf) < self.min_samples:
+            return None, None, None
+        t_end = buf[-1][0]
+        if t_end - buf[0][0] < self.min_still_time:
+            return None, None, None
+        span = max(self.min_still_time * 1.15, self.min_still_time + 0.06)
+        t_cut = t_end - span
+        tail = [entry for entry in buf if entry[0] >= t_cut]
+        if (len(tail) < self.min_samples or
+                (tail[-1][0] - tail[0][0]) < self.min_still_time * 0.90):
+            tail = list(buf)
+        return (np.array([e[1] for e in tail], dtype=np.float64),
+                np.array([e[0] for e in tail], dtype=np.float64),
+                np.array([e[2] for e in tail], dtype=np.float64))
+
+    def _is_still(self, buf):
+        pts, ts, rmss = self._tail_samples(buf)
+        if pts is None:
             return False
-        if buf[-1][0] - buf[0][0] < self.min_still_time:
+        # Fit-quality gate: reject partial/occluded/clipped sphere edges whose
+        # median fit RMS across the hold window exceeds max_window_rms.
+        if float(np.median(rmss)) > self.max_window_rms:
             return False
-        pts = np.array([c for _, c in buf])
-        ts = np.array([t for t, _ in buf])
-        # SPEED gate: compare the mean position (and mean time) of the first half
-        # of the window to the second half, and divide displacement by the time
-        # baseline → a velocity. Averaging each half suppresses per-frame ToF
-        # jitter, so this measures systematic MOTION; dividing by the ACTUAL
-        # baseline makes it duration-independent, so a slow transition between
-        # spots is rejected even on a short/partial window (a fixed-displacement
-        # threshold let it through as the window filled — the "it grabbed while I
-        # was still moving" bug).
+        # SPEED gate: compare the median position (and mean time) of the first
+        # half of the tail window to the second half, divided by actual dt.
+        # Median suppresses single-frame ToF spikes while strictly rejecting
+        # slow continuous drift (e.g. 2 cm/s).
         half = max(1, len(pts) // 2)
         drift = float(np.linalg.norm(
-            pts[:half].mean(axis=0) - pts[half:].mean(axis=0)))
+            np.median(pts[:half], axis=0) - np.median(pts[half:], axis=0)))
         dt = float(ts[half:].mean() - ts[:half].mean())
         if dt <= 1e-6 or drift / dt > self.max_still_speed:
             return False
-        # Secondary jitter cap so a single glitchy frame can't pass as still.
-        spread = float(np.linalg.norm(pts - pts.mean(axis=0), axis=1).max())
-        return spread < self.still_radius
+        # Robust spread gate: 85th-percentile radius from median so a single
+        # noisy ToF frame does not poison the entire hold window, plus a looser
+        # max guard against large jumps.
+        med = np.median(pts, axis=0)
+        dists = np.linalg.norm(pts - med, axis=1)
+        if float(np.percentile(dists, 85)) >= self.still_radius:
+            return False
+        return float(dists.max()) < self.still_radius * 2.4
 
     def _window_center(self, sid):
         buf = self.buffers.get(sid)
         if not buf:
             return None
-        return np.array([c for _, c in buf]).mean(axis=0)
+        pts, _, _ = self._tail_samples(buf)
+        if pts is None:
+            pts = np.array([e[1] for e in buf], dtype=np.float64)
+        med = np.median(pts, axis=0)
+        dists = np.linalg.norm(pts - med, axis=1)
+        inl = dists <= self.still_radius
+        return pts[inl].mean(axis=0) if np.any(inl) else med
+
+    def _has_moved_from_prev(self, sid, ctr):
+        prev = self._prev_committed.get(sid)
+        if prev is None:
+            return True
+        return float(np.linalg.norm(ctr - prev)) >= self.move_dist
+
+    def _validate_candidates(self, cand_centers, existing_centers=None):
+        """Filter out spatially inconsistent or mis-locked cameras before
+        committing a capture.
+
+        Enforces three layered checks:
+          1. Locked-anchor world agreement (<= 50 mm between locked cameras).
+          2. Prior-rig world agreement (<= prior_tol against consensus world
+             position when a prior rough/fine rig is available).
+          3. Calibration-free pairwise rigid-distance invariant across previous
+             captures (| ||c_s - p_s(j)|| - ||c_r - p_r(j)|| | <= dist_tol).
+
+        Returns `(accepted_dict, rejected_set)`.
+        """
+        existing = dict(existing_centers or {})
+        accepted = dict(cand_centers)
+        rejected = set()
+
+        def _all_cur():
+            m = dict(existing)
+            m.update(accepted)
+            return m
+
+        # 1. Locked-anchor world agreement (tight 50 mm check).
+        if self.prior_rig and self.locked_sensors:
+            all_c = _all_cur()
+            locked_w = {}
+            for s in all_c:
+                if s in self.locked_sensors and s in self.prior_rig:
+                    R_s, t_s = self.prior_rig[s]
+                    locked_w[s] = R_s.dot(all_c[s]) + t_s
+            if len(locked_w) == 2:
+                s0, s1 = list(locked_w.keys())
+                if float(np.linalg.norm(locked_w[s0] - locked_w[s1])) > 0.050:
+                    for s in (s0, s1):
+                        if s in accepted:
+                            accepted.pop(s, None)
+                            rejected.add(s)
+            elif len(locked_w) >= 3:
+                wpts = np.array(list(locked_w.values()), dtype=np.float64)
+                med = np.median(wpts, axis=0)
+                for s, pw in locked_w.items():
+                    if float(np.linalg.norm(pw - med)) > 0.050 and s in accepted:
+                        accepted.pop(s, None)
+                        rejected.add(s)
+
+        # 2. Prior-rig world agreement (rejects a camera mis-locked onto body/stick).
+        if self.prior_rig and self.prior_tol is not None:
+            all_c = _all_cur()
+            mapped = {}
+            for s, c in all_c.items():
+                if s in self.prior_rig:
+                    R_s, t_s = self.prior_rig[s]
+                    mapped[s] = R_s.dot(c) + t_s
+            if len(mapped) >= 2:
+                # Prefer locked anchors (if any) as reference; else median.
+                locked_pts = [pw for s, pw in mapped.items()
+                              if self.locked_sensors and s in self.locked_sensors]
+                if locked_pts:
+                    ref_w = np.mean(np.array(locked_pts, dtype=np.float64), axis=0)
+                elif len(mapped) == 2:
+                    s0, s1 = list(mapped.keys())
+                    if float(np.linalg.norm(mapped[s0] - mapped[s1])) > self.prior_tol:
+                        for s in (s0, s1):
+                            if s in accepted:
+                                accepted.pop(s, None)
+                                rejected.add(s)
+                    ref_w = None
+                else:
+                    ref_w = np.median(np.array(list(mapped.values()), dtype=np.float64), axis=0)
+                if ref_w is not None:
+                    for s, pw in mapped.items():
+                        if self.locked_sensors and s in self.locked_sensors:
+                            continue
+                        if float(np.linalg.norm(pw - ref_w)) > self.prior_tol and s in accepted:
+                            accepted.pop(s, None)
+                            rejected.add(s)
+
+        # 3. Calibration-free pairwise rigid-distance invariant across prior captures.
+        all_c = _all_cur()
+        if len(all_c) >= 2:
+            # Build {sid: {cid: center}} lookup for existing committed tracks.
+            hist = {s: {cid: p for cid, p in self.tracks.get(s, [])} for s in all_c}
+            bad_votes = {s: 0 for s in all_c}
+            checked_peers = {s: 0 for s in all_c}
+            sids = sorted(all_c.keys())
+            for ia in range(len(sids)):
+                for ib in range(ia + 1, len(sids)):
+                    sa, sb = sids[ia], sids[ib]
+                    shared = sorted(set(hist[sa]) & set(hist[sb]))
+                    if len(shared) < 2:
+                        continue
+                    errs = []
+                    for cid in shared:
+                        da = float(np.linalg.norm(all_c[sa] - hist[sa][cid]))
+                        db = float(np.linalg.norm(all_c[sb] - hist[sb][cid]))
+                        errs.append(abs(da - db))
+                    ok_cnt = sum(1 for e in errs if e <= self.dist_tol)
+                    checked_peers[sa] += 1
+                    checked_peers[sb] += 1
+                    if ok_cnt < max(1, (len(shared) + 1) // 2):
+                        bad_votes[sa] += 1
+                        bad_votes[sb] += 1
+            for s in list(accepted.keys()):
+                if checked_peers[s] == 0:
+                    continue
+                # If locked anchors exist and s is unlocked, any disagreement
+                # with a locked peer immediately rejects s. Otherwise reject
+                # when s fails against more than half of its checked peers (or
+                # both sensors in a 2-camera capture fail rigid distance).
+                if bad_votes[s] > 0 and bad_votes[s] * 2 >= checked_peers[s]:
+                    if (self.locked_sensors and s in self.locked_sensors and
+                            any(p not in self.locked_sensors and bad_votes[p] > 0
+                                for p in all_c)):
+                        continue
+                    accepted.pop(s, None)
+                    rejected.add(s)
+
+        return accepted, rejected
 
     def _try_capture(self, t_seconds):
         """Global state machine (called under the lock). One capture per hold:
-        commit when a quorum is still, let slower cameras LATE-JOIN the same
-        capture while the ball is still held there, then wait for the ball to
-        move away before arming the next one."""
-        still_sensors = [s for s, v in self.still.items() if v]
+        require fresh live detections (no lagged/stale buffers), wait briefly
+        for other visible cameras to finish settling, verify multi-camera
+        spatial/rigid-distance consistency before committing, allow slower
+        cameras to late-join the same capture, then require moving away before
+        re-arming."""
+        # Freshness gate: only cameras with a live detection within max_fresh_age
+        # are eligible — never pair a live camera with a stale/lagged buffer.
+        still_sensors = [
+            s for s, v in self.still.items()
+            if v and s in self.buffers and self.buffers[s]
+            and (t_seconds - self.buffers[s][-1][0]) <= self.max_fresh_age
+        ]
+        # Clear stale mismatch flags for sensors no longer fresh.
+        for s in list(self.mismatch):
+            if t_seconds - self._last_t.get(s, -1e9) > self.still_window:
+                self.mismatch[s] = False
+
         if self.state == "armed":
-            if len(still_sensors) >= self.min_still_sensors:
-                cid = float(self.captures + 1)
-                self.captured_centers = {}
-                for s in still_sensors:
-                    ctr = self._window_center(s)
-                    if ctr is None:
-                        continue
-                    self.tracks.setdefault(s, []).append((cid, ctr))
-                    self.captured_centers[s] = ctr
-                self.captures += 1
-                self.state = "captured"
-                self._capture_time = t_seconds
-            return
-        # captured: (1) LATE JOIN — a camera that settles shortly after the
-        # commit appends its sample under the SAME capture id (the ball hasn't
-        # moved: a captured sensor spotting >= move_dist motion re-arms below,
-        # which ends the join window). Gate on a FRESH buffer so a camera whose
-        # frames stopped (occlusion sets still=False, but a dead node freezes
-        # its last flag) can't join with a stale window.
-        if (self._capture_time is not None and
-                t_seconds - self._capture_time <= self.late_join_window):
-            cid = float(self.captures)
+            # Enforce per-sensor must-have-moved from previous committed spot
+            # and synchronous freshness across participating cameras.
+            cand = {}
+            cand_t = {}
             for s in still_sensors:
-                if s in self.captured_centers:
-                    continue
-                buf = self.buffers.get(s)
-                if not buf or t_seconds - buf[-1][0] > self.still_window:
-                    continue
                 ctr = self._window_center(s)
                 if ctr is None:
                     continue
+                if not self._has_moved_from_prev(s, ctr):
+                    continue
+                cand[s] = ctr
+                cand_t[s] = self.buffers[s][-1][0]
+
+            # Drop any sensor whose latest frame lags behind the newest candidate
+            # by more than max_fresh_age (prevents cross-spot lag skew).
+            if cand_t:
+                t_newest = max(cand_t.values())
+                for s in list(cand.keys()):
+                    if t_newest - cand_t[s] > self.max_fresh_age:
+                        cand.pop(s, None)
+
+            if len(cand) < self.min_still_sensors:
+                self._grace_since = None
+                return
+
+            # Validate spatial + rigid-distance consistency before committing.
+            valid, bad = self._validate_candidates(cand)
+            for s in valid:
+                self.mismatch[s] = False
+            for s in bad:
+                self.mismatch[s] = True
+                self._reject(s, "mismatch")
+
+            quorum = len(valid) >= self.min_still_sensors
+            if quorum and self.locked_sensors:
+                has_locked = any(s in self.locked_sensors for s in valid)
+                has_unlocked = any(s not in self.locked_sensors for s in valid)
+                quorum = has_locked and has_unlocked
+            if not quorum:
+                self._grace_since = None
+                return
+
+            # Pre-commit grace: if another camera currently sees the ball fresh
+            # and is still settling, wait up to `settle_grace` so all visible
+            # cameras commit together in one synchronized capture.
+            if self.settle_grace > 0.0:
+                settling_other = any(
+                    s not in valid and s not in bad
+                    and (t_seconds - lt) <= self.max_fresh_age
+                    for s, lt in self._last_t.items()
+                )
+                if settling_other:
+                    if self._grace_since is None:
+                        self._grace_since = t_seconds
+                        return
+                    if (t_seconds - self._grace_since) < self.settle_grace:
+                        return
+
+            cid = float(self.captures + 1)
+            self.captured_centers = {}
+            for s, ctr in valid.items():
                 self.tracks.setdefault(s, []).append((cid, ctr))
                 self.captured_centers[s] = ctr
-        # (2) re-arm once the ball moved away from the captured spot.
+            self.captures += 1
+            self.state = "captured"
+            self._capture_time = t_seconds
+            self._grace_since = None
+            return
+
+        # captured: (1) LATE JOIN — a camera that settles while the ball is
+        # still held at this spot appends its sample under the SAME capture id
+        # ONLY after passing freshness, moved-from-prev, and consistency checks.
+        if (self._capture_time is not None and
+                t_seconds - self._capture_time <= self.late_join_window):
+            cid = float(self.captures)
+            late_cand = {}
+            for s in still_sensors:
+                if s in self.captured_centers:
+                    continue
+                ctr = self._window_center(s)
+                if ctr is None or not self._has_moved_from_prev(s, ctr):
+                    continue
+                late_cand[s] = ctr
+            if late_cand:
+                valid_late, bad_late = self._validate_candidates(
+                    late_cand, existing_centers=self.captured_centers)
+                for s in valid_late:
+                    self.mismatch[s] = False
+                    self.tracks.setdefault(s, []).append((cid, valid_late[s]))
+                    self.captured_centers[s] = valid_late[s]
+                for s in bad_late:
+                    self.mismatch[s] = True
+                    self._reject(s, "mismatch")
+
+        # (2) re-arm once the ball genuinely moved away (>=2 recent frames or
+        # sole sample >= move_dist so a 1-frame glitch can't prematurely re-arm).
         for s, cap in self.captured_centers.items():
-            cur = self.last.get(s)
-            if cur is not None and \
-                    np.linalg.norm(cur[0] - cap) >= self.move_dist:
+            buf = self.buffers.get(s)
+            if buf and len(buf) >= 2:
+                moved = (np.linalg.norm(buf[-1][1] - cap) >= self.move_dist and
+                         np.linalg.norm(buf[-2][1] - cap) >= self.move_dist * 0.85)
+            else:
+                cur = self.last.get(s)
+                moved = (cur is not None and
+                         np.linalg.norm(cur[0] - cap) >= self.move_dist)
+            if moved:
+                # Remember each sensor's committed center and clear stale still
+                # flags so no lagged camera can re-commit the old spot!
+                for cs, ccap in self.captured_centers.items():
+                    self._prev_committed[cs] = ccap
+                for ks in list(self.still):
+                    self.still[ks] = False
+                for ks in list(self.mismatch):
+                    self.mismatch[ks] = False
                 self.state = "armed"
                 self.captured_centers = {}
+                self._grace_since = None
                 break
 
     def counts(self):
@@ -648,12 +1449,14 @@ def level_rotation(gravity_view):
     return np.eye(3) + vx + vx.dot(vx) * (1.0 / (1.0 + c))
 
 
-def solve_yaw_translation(A, B):
+def solve_yaw_translation(A, B, lock_y=False):
     """Best yaw (rotation about +Y) + translation mapping A onto B (N,3 each,
     already leveled). Restricting the rotation to yaw is what makes centroid
     tracks usable: the centroid is biased toward each camera by roughly half
     the body depth, and a full 3D Kabsch would convert that bias into a bogus
     tilt — leveling comes from the IMU instead, which measures it directly.
+    When `lock_y=True`, vertical translation is locked to 0 so sensors whose
+    floors are already leveled onto a common y = floor_y stay glued to it.
     Returns (R (3,3), t (3,), rms)."""
     A = np.asarray(A, dtype=np.float64).reshape(-1, 3)
     B = np.asarray(B, dtype=np.float64).reshape(-1, 3)
@@ -668,34 +1471,82 @@ def solve_yaw_translation(A, B):
     c, s = np.cos(phi), np.sin(phi)
     R = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
     t = cb - R.dot(ca)
+    if lock_y:
+        t[1] = 0.0
     res = A.dot(R.T) + t - B
     rms = float(np.sqrt(np.mean(np.sum(res ** 2, axis=1))))
     return R, t, rms
 
 
-def solve_rough(tracks, gravities, ref=None, max_dt=0.05, min_pairs=15):
+def solve_rough(tracks, gravities, ref=None, max_dt=0.05, min_pairs=15,
+                floor_rig=None, locked_rig=None, locked_meta=None):
     """Tier-1 rough rig solve (zero props, ~5-10 cm expected).
 
     tracks: {sensor_id: [(t_seconds, centroid (3,)), ...]} — the operator's
         foreground-centroid track per sensor (walk a small "L").
     gravities: {sensor_id: (gx,gy,gz)} — view-frame gravity per sensor (IMU).
+    floor_rig: optional {sensor_id: (R, t)} of sensors whose floor plane is
+        already leveled onto y = 0. Those sensors keep their floor-fitted
+        roll/pitch/height and solve only yaw + horizontal (X, Z) translation so
+        the floor stays glued to y = 0 instead of dropping below the ground.
+    locked_rig: optional {sensor_id: (R, t)} of cameras kept fixed in world
+        space; unlocked cameras solve directly against their pooled world track.
 
-    Per sensor: level by its own gravity (roll/pitch), then solve yaw + XYZ
-    translation against the reference sensor's leveled track. The world frame
-    is the REFERENCE sensor's LEVELED frame, so the floor comes out flat by
-    construction (the reference maps by its own leveling, not identity).
+    Per sensor: level by its floor pose (if in `floor_rig`) or IMU gravity,
+    then solve yaw + translation against the reference sensor's leveled track.
     Returns the same shape as solve_rig(); sensors with too few matched pairs
     are omitted.
     """
     if not tracks:
         return {}
+    floor_rig = floor_rig or {}
+    if locked_rig:
+        out = {}
+        locked_map = {}
+        for sid, entry in locked_rig.items():
+            R_s, t_s = _unpack_rt(entry)
+            locked_map[int(sid)] = (R_s.copy(), t_s.copy())
+            out[int(sid)] = _locked_out_entry(int(sid), entry, locked_meta)
+        world_track = _build_locked_world_track(
+            tracks, locked_map, max_dt=max_dt, max_spread=0.35)
+        if not world_track:
+            return out
+        for sid, track in tracks.items():
+            sid = int(sid)
+            if sid in locked_map or not track:
+                continue
+            if sid in floor_rig:
+                R0, t0 = _unpack_rt(floor_rig[sid])
+                sid_floored = True
+            else:
+                R0 = level_rotation(gravities.get(sid, (0.0, -1.0, 0.0)))
+                t0 = np.zeros(3)
+                sid_floored = False
+            leveled_u = [(t, R0.dot(c) + t0) for t, c in track]
+            A, B = pair_tracks(leveled_u, world_track, max_dt=max_dt)
+            if A.shape[0] < min_pairs:
+                continue
+            R_yaw, t_delta, rms = solve_yaw_translation(
+                A, B, lock_y=sid_floored)
+            out[sid] = {"R": R_yaw.dot(R0), "t": R_yaw.dot(t0) + t_delta,
+                        "rms": rms, "pairs": int(A.shape[0])}
+        return out
     if ref is None:
-        ref = min(tracks)
-    levels = {sid: level_rotation(gravities.get(sid, (0.0, -1.0, 0.0)))
-              for sid in tracks}
-    leveled = {sid: [(t, levels[sid].dot(c)) for t, c in track]
-               for sid, track in tracks.items()}
-    out = {ref: {"R": levels[ref], "t": np.zeros(3), "rms": 0.0,
+        floored = [s for s in tracks if s in floor_rig]
+        ref = min(floored) if floored else min(tracks)
+    base = {}
+    leveled = {}
+    for sid, track in tracks.items():
+        if sid in floor_rig:
+            R0, t0 = _unpack_rt(floor_rig[sid])
+            base[sid] = (R0, t0, True)
+        else:
+            R0 = level_rotation(gravities.get(sid, (0.0, -1.0, 0.0)))
+            t0 = np.zeros(3)
+            base[sid] = (R0, t0, False)
+        leveled[sid] = [(t, R0.dot(c) + t0) for t, c in track]
+    R_ref, t_ref, ref_floored = base[ref]
+    out = {ref: {"R": R_ref.copy(), "t": t_ref.copy(), "rms": 0.0,
                  "pairs": len(tracks[ref])}}
     for sid, track in leveled.items():
         if sid == ref:
@@ -703,9 +1554,13 @@ def solve_rough(tracks, gravities, ref=None, max_dt=0.05, min_pairs=15):
         A, B = pair_tracks(track, leveled[ref], max_dt=max_dt)
         if A.shape[0] < min_pairs:
             continue
-        R_yaw, t, rms = solve_yaw_translation(A, B)
-        out[sid] = {"R": R_yaw.dot(levels[sid]), "t": t, "rms": rms,
-                    "pairs": int(A.shape[0])}
+        R0, t0, sid_floored = base[sid]
+        R_yaw, t_delta, rms = solve_yaw_translation(
+            A, B, lock_y=(sid_floored and ref_floored))
+        out[sid] = {"R": R_yaw.dot(R0), "t": R_yaw.dot(t0) + t_delta,
+                    "rms": rms, "pairs": int(A.shape[0])}
+    if not ref_floored and floor_rig and (set(out) & set(floor_rig)):
+        out = anchor_rig_to_prior(out, floor_rig, ref=ref)
     return out
 
 
@@ -750,27 +1605,97 @@ class JointTracker:
 
 
 def solve_skeleton(tracks, ref=None, max_dt=0.05, min_pairs=60,
-                   gravities=None):
+                   gravities=None, floor_rig=None,
+                   locked_rig=None, locked_meta=None):
     """Solve every sensor's rigid transform into the reference sensor's frame
     from matched per-joint tracks.
 
     tracks: {sensor_id: {joint_id: [(t, p), ...]}} (JointTracker.tracks).
-    gravities: optional {sensor_id: view-frame gravity (down)}. When given, the
-        whole solution is post-rotated by the REFERENCE sensor's leveling so a
-        tilted or vertically mounted reference camera produces an upright world
-        frame (matching solve_rig and solve_rough).
+    gravities: optional {sensor_id: view-frame gravity (down)}. When given (and
+        `floor_rig` is not active), the whole solution is post-rotated by the
+        REFERENCE sensor's leveling so a tilted or vertically mounted reference
+        camera produces an upright world frame (matching solve_rig and
+        solve_rough).
+    floor_rig: optional {sensor_id: (R, t)} of sensors whose floor plane is
+        already leveled onto y = 0. When `ref` is in `floor_rig`, `ref` keeps
+        its exact floor-leveled pose, every other floor-leveled sensor solves
+        only yaw + horizontal (X, Z) translation (keeping every camera's floor
+        glued to y = 0 and immune to skeleton pitch/roll/height jitter), and
+        any non-floored sensor solves full 6-DoF directly into `ref`'s floor
+        frame.
+    locked_rig: optional {sensor_id: (R, t)} of fixed world-frame anchors;
+        unlocked cameras solve directly against the locked sensors' pooled
+        per-joint world tracks.
     Correspondences are paired per joint by nearest timestamp, then stacked
-    across all joints into one closed-form solve_rigid per sensor. Returns the
+    across all joints into one closed-form solve per sensor. Returns the
     solve_rig()-shaped dict; sensors with < min_pairs total matched joint
     samples are omitted.
     """
     if not tracks:
         return {}
+    floor_rig = floor_rig or {}
+    if locked_rig:
+        out = {}
+        locked_map = {}
+        for sid, entry in locked_rig.items():
+            R_s, t_s = _unpack_rt(entry)
+            locked_map[int(sid)] = (R_s.copy(), t_s.copy())
+            out[int(sid)] = _locked_out_entry(int(sid), entry, locked_meta)
+        # Build pooled world track per joint across all locked cameras.
+        joint_ids = set()
+        for sid in locked_map:
+            joint_ids.update((tracks.get(sid) or {}).keys())
+        world_by_joint = {}
+        for jid in joint_ids:
+            per_cam = {sid: (tracks.get(sid) or {}).get(jid, [])
+                       for sid in locked_map}
+            wt = _build_locked_world_track(
+                per_cam, locked_map, max_dt=max_dt, max_spread=0.25)
+            if wt:
+                world_by_joint[jid] = wt
+        for sid, per in tracks.items():
+            sid = int(sid)
+            if sid in locked_map:
+                continue
+            A_all, B_all = [], []
+            for jid, track in per.items():
+                wt = world_by_joint.get(jid)
+                if not wt:
+                    continue
+                A, B = pair_tracks(track, wt, max_dt=max_dt)
+                if A.shape[0]:
+                    A_all.append(A)
+                    B_all.append(B)
+            if not A_all:
+                continue
+            A = np.vstack(A_all)
+            B = np.vstack(B_all)
+            if A.shape[0] < min_pairs:
+                continue
+            if sid in floor_rig:
+                R0, t0 = _unpack_rt(floor_rig[sid])
+                A_floor = A.dot(R0.T) + t0
+                R_yaw, t_delta, rms = solve_yaw_translation(
+                    A_floor, B, lock_y=True)
+                out[sid] = {"R": R_yaw.dot(R0), "t": R_yaw.dot(t0) + t_delta,
+                            "rms": rms, "pairs": int(A.shape[0])}
+            else:
+                R, t, rms = solve_rigid(A, B)
+                out[sid] = {"R": R, "t": t, "rms": rms,
+                            "pairs": int(A.shape[0])}
+        return out
     if ref is None:
-        ref = min(tracks)
+        floored = [s for s in tracks if s in floor_rig]
+        ref = min(floored) if floored else min(tracks)
     ref_joints = tracks[ref]
-    out = {ref: {"R": np.eye(3), "t": np.zeros(3), "rms": 0.0,
-                 "pairs": sum(len(tr) for tr in ref_joints.values())}}
+    ref_floored = ref in floor_rig
+    if ref_floored:
+        R_ref, t_ref = _unpack_rt(floor_rig[ref])
+        out = {ref: {"R": R_ref.copy(), "t": t_ref.copy(), "rms": 0.0,
+                     "pairs": sum(len(tr) for tr in ref_joints.values())}}
+    else:
+        out = {ref: {"R": np.eye(3), "t": np.zeros(3), "rms": 0.0,
+                     "pairs": sum(len(tr) for tr in ref_joints.values())}}
     for sid, per in tracks.items():
         if sid == ref:
             continue
@@ -789,13 +1714,29 @@ def solve_skeleton(tracks, ref=None, max_dt=0.05, min_pairs=60,
         B = np.vstack(B_all)
         if A.shape[0] < min_pairs:
             continue
-        R, t, rms = solve_rigid(A, B)
-        out[sid] = {"R": R, "t": t, "rms": rms, "pairs": int(A.shape[0])}
-    if gravities is not None:
-        L = level_rotation(gravities.get(ref, (0.0, -1.0, 0.0)))
-        for s in out.values():
-            s["R"] = L.dot(np.asarray(s["R"], dtype=np.float64))
-            s["t"] = L.dot(np.asarray(s["t"], dtype=np.float64))
+        if ref_floored:
+            B_w = B.dot(R_ref.T) + t_ref
+            if sid in floor_rig:
+                R0, t0 = _unpack_rt(floor_rig[sid])
+                A_floor = A.dot(R0.T) + t0
+                R_yaw, t_delta, rms = solve_yaw_translation(
+                    A_floor, B_w, lock_y=True)
+                out[sid] = {"R": R_yaw.dot(R0), "t": R_yaw.dot(t0) + t_delta,
+                            "rms": rms, "pairs": int(A.shape[0])}
+            else:
+                R, t, rms = solve_rigid(A, B_w)
+                out[sid] = {"R": R, "t": t, "rms": rms, "pairs": int(A.shape[0])}
+        else:
+            R, t, rms = solve_rigid(A, B)
+            out[sid] = {"R": R, "t": t, "rms": rms, "pairs": int(A.shape[0])}
+    if not ref_floored:
+        if floor_rig and (set(out) & set(floor_rig)):
+            out = anchor_rig_to_prior(out, floor_rig, ref=ref)
+        elif gravities is not None:
+            L = level_rotation(gravities.get(ref, (0.0, -1.0, 0.0)))
+            for s in out.values():
+                s["R"] = L.dot(np.asarray(s["R"], dtype=np.float64))
+                s["t"] = L.dot(np.asarray(s["t"], dtype=np.float64))
     return out
 
 
@@ -1171,7 +2112,8 @@ def solve_floor_level(samples, up_hints, rig=None, ref=None, seeds=None,
 # tier ("fine" | "rough"), reference sensor id and the ball radius used.
 # --------------------------------------------------------------------------
 
-def rig_to_dict(solution, tier, ref, ball_radius=None):
+def rig_to_dict(solution, tier, ref, ball_radius=None,
+                floor_y=None, floor_sensors=None):
     sensors = {}
     for sid, s in solution.items():
         sensors[str(int(sid))] = {
@@ -1183,23 +2125,37 @@ def rig_to_dict(solution, tier, ref, ball_radius=None):
     out = {"version": 1, "tier": tier, "ref": int(ref), "sensors": sensors}
     if ball_radius is not None:
         out["ball_radius"] = float(ball_radius)
+    if floor_y is not None:
+        out["floor_y"] = float(floor_y)
+    if floor_sensors is not None:
+        out["floor_sensors"] = sorted(int(s) for s in floor_sensors)
     return out
 
 
-def save_rig_calib(path, solution, tier, ref, ball_radius=None):
+def save_rig_calib(path, solution, tier, ref, ball_radius=None,
+                   floor_y=None, floor_sensors=None):
     with open(path, "w") as f:
-        json.dump(rig_to_dict(solution, tier, ref, ball_radius), f, indent=2)
+        json.dump(rig_to_dict(solution, tier, ref, ball_radius,
+                              floor_y=floor_y, floor_sensors=floor_sensors),
+                  f, indent=2)
         f.write("\n")
 
 
 def load_rig_calib(path):
     """Load rig_calib.json -> ({sensor_id: (R (3,3) f32, t (3,) f32)}, meta).
-    meta echoes tier/ref/ball_radius plus per-sensor rms/pairs for display."""
+    meta echoes tier/ref/ball_radius/floor_y/floor_sensors plus per-sensor
+    rms/pairs for display."""
     with open(path) as f:
         data = json.load(f)
     transforms = {}
+    raw_floor_sensors = data.get("floor_sensors")
     meta = {"tier": data.get("tier"), "ref": data.get("ref"),
-            "ball_radius": data.get("ball_radius"), "sensors": {}}
+            "ball_radius": data.get("ball_radius"),
+            "floor_y": data.get("floor_y"),
+            "floor_sensors": ([int(s) for s in raw_floor_sensors]
+                              if isinstance(raw_floor_sensors, list)
+                              else None),
+            "sensors": {}}
     for sid_str, s in data.get("sensors", {}).items():
         sid = int(sid_str)
         R = np.asarray(s["R"], dtype=np.float32).reshape(3, 3)
@@ -1207,4 +2163,8 @@ def load_rig_calib(path):
         transforms[sid] = (R, t)
         meta["sensors"][sid] = {"rms": float(s.get("rms", 0.0)),
                                 "pairs": int(s.get("pairs", 0))}
+    if meta["floor_sensors"] is None and meta["tier"] == "floor":
+        meta["floor_sensors"] = sorted(transforms)
+        if meta["floor_y"] is None:
+            meta["floor_y"] = 0.0
     return transforms, meta

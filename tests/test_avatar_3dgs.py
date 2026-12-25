@@ -690,7 +690,7 @@ def test_pca_fitter_360_humanoid_lods_and_store():
         calibs["0"] = cal
 
     fitter = a3.CanonicalAvatar3DGSFitter(
-        backend="auto", high_voxel_m=0.014, standalone_voxel_m=0.026)
+        backend="pca", high_voxel_m=0.014, standalone_voxel_m=0.026)
     res = fitter.fit_avatar(frames, calibs, avatar_id="unit-human",
                             name="Unit Human", source_take="unit-take")
     assert res["ok"], res

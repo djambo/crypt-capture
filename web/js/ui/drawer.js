@@ -12,7 +12,7 @@ export const TAB_IDS = ['scene', 'rig', 'align', 'takes', 'view'];
 export const SLIDER_DEBOUNCE_MS = 100;
 export const BALL_RADIUS_DEFAULT_CM = 10;
 export const ROUGH_ALIGN_SECONDS = 10;
-export const FINE_ALIGN_SECONDS = 30;
+export const FINE_ALIGN_SECONDS = 60;
 
 const CONFIRM_TIMEOUT_MS = 5000;
 const MOBILE_QUERY = '(max-width: 760px)';
@@ -48,6 +48,8 @@ const STATE_SLIDERS = [
   { id: 'sliderFusionEps', valId: 'valFusionEps', key: 'fusionEps', fmt: (v) => `${Math.round(v * 1000)} mm` },
   { id: 'sliderFusionFeather', valId: 'valFusionFeather', key: 'fusionFeather', fmt: (v) => `${Math.round(v)} ${Math.round(v) === 1 ? 'ring' : 'rings'}`, int: true },
   { id: 'sliderFusionAnglePow', valId: 'valFusionAnglePow', key: 'fusionAnglePow', fmt: (v) => v.toFixed(1) },
+  { id: 'sliderLiveGapRadius', valId: 'valLiveGapRadius', key: 'liveGapRadiusPx', fmt: (v) => `${Math.round(v)} px`, int: true },
+  { id: 'sliderLiveHoleFill', valId: 'valLiveHoleFill', key: 'liveHoleFillRadius', fmt: (v) => `${Math.round(v)} px`, int: true },
   { id: 'sliderSplatEps', valId: 'valSplatEps', key: 'splatEps', fmt: (v) => `${Math.round(v * 1000)} mm` },
   { id: 'sliderSplatSharp', valId: 'valSplatSharp', key: 'splatSharp', fmt: (v) => v.toFixed(1) },
   { id: 'sliderSplatCore', valId: 'valSplatCore', key: 'splatCore', fmt: (v) => v.toFixed(2) },
@@ -310,6 +312,10 @@ export function createDrawer(callbacks = {}) {
   const fieldMeshTexture = $('fieldMeshTexture');
   const fieldSplatScale = $('fieldSplatScale');
   const fieldVoxelSize = $('fieldVoxelSize');
+  const sectionLivePolish = $('sectionLivePolish');
+  const btnPhotorealLive = $('btnPhotorealLive');
+  const btnReset4dMemory = $('btnReset4dMemory');
+  const liveGapSliders = $('liveGapSliders');
   const btnToggleFloorCloud = $('btnToggleFloorCloud');
   const envRenderRow = $('envRenderRow');
   const envRenderNote = $('envRenderNote');
@@ -358,6 +364,8 @@ export function createDrawer(callbacks = {}) {
   const sliderAvatarBias = $('sliderAvatarBias');
   const valAvatarBias = $('valAvatarBias');
   const avatarFitGroup = $('avatarFitGroup');
+  const btnAvatarGuidedCapture = $('btnAvatarGuidedCapture');
+  const avatarGuideNote = $('avatarGuideNote');
   const selectAvatarTake = $('selectAvatarTake');
   const btnAvatarFit = $('btnAvatarFit');
   const avatarFitNote = $('avatarFitNote');
@@ -442,6 +450,9 @@ export function createDrawer(callbacks = {}) {
   const btnPickFloor = $('btnPickFloor');
   const btnResetAlign = $('btnResetAlign');
   const inputBallRadius = $('inputBallRadius');
+  const calibLockSection = $('calibLockSection');
+  const calibLockSummary = $('calibLockSummary');
+  const calibLockGrid = $('calibLockGrid');
   const btnResetFloorSnap = $('btnResetFloorSnap');
   const calibStatusText = $('calibStatusText');
   const floorStatusText = $('floorStatusText');
@@ -670,6 +681,28 @@ export function createDrawer(callbacks = {}) {
   for (const btn of renderButtons) {
     btn.addEventListener('click', () => emitState({ renderMode: btn.dataset.renderMode }));
   }
+  if (btnPhotorealLive) {
+    btnPhotorealLive.addEventListener('click', () => {
+      emitState({
+        renderMode: 'mesh',
+        colorMode: 'rgb',
+        meshTextureEnabled: true,
+        fusionEnabled: true,
+        liveGapFill: true,
+        liveGapRadiusPx: (lastState && lastState.liveGapRadiusPx > 0) ? lastState.liveGapRadiusPx : 16,
+        liveHoleFillRadius: (lastState && lastState.liveHoleFillRadius > 0) ? lastState.liveHoleFillRadius : 5,
+        liveExposureMatch: true,
+        liveTemporalMemory: true,
+        avatarMode: 'off',
+        shaded: false,
+      });
+    });
+  }
+  if (btnReset4dMemory) {
+    btnReset4dMemory.addEventListener('click', () => {
+      if (typeof callbacks.onReset4dMemory === 'function') callbacks.onReset4dMemory();
+    });
+  }
   for (const btn of colorButtons) {
     btn.addEventListener('click', () => emitState({ colorMode: btn.dataset.colorMode }));
   }
@@ -752,6 +785,11 @@ export function createDrawer(callbacks = {}) {
     if (!takeId || avatarUi.fitting) return;
     if (callbacks.onFitAvatar) callbacks.onFitAvatar(takeId);
   });
+  if (btnAvatarGuidedCapture) {
+    btnAvatarGuidedCapture.addEventListener('click', () => {
+      if (callbacks.onToggleAvatarGuide) callbacks.onToggleAvatarGuide();
+    });
+  }
   btnAvatarExportPly.addEventListener('click', () => {
     const avatarId = selectAvatar.value || avatarUi.selectedId;
     if (!avatarId) return;
@@ -1414,6 +1452,20 @@ export function createDrawer(callbacks = {}) {
     setSliderUi(sliderDepthMax, valDepthMax, Number(state.depthMaxM), (v) => `${v.toFixed(2)} m`);
 
     // Source-specific sections
+    sectionLivePolish.hidden = !isLive;
+    liveGapSliders.hidden = !state.liveGapFill;
+    if (btnPhotorealLive) {
+      const photorealOn = Boolean(
+        state.renderMode === 'mesh' &&
+        state.colorMode === 'rgb' &&
+        state.meshTextureEnabled !== false &&
+        state.fusionEnabled &&
+        state.liveGapFill &&
+        state.liveExposureMatch !== false &&
+        (state.avatarMode || 'off') === 'off'
+      );
+      btnPhotorealLive.setAttribute('aria-pressed', String(photorealOn));
+    }
     btnToggleFloorCloud.hidden = isLive;
     rigDemoNote.hidden = isLive;
     sectionBackground.hidden = !isLive;
@@ -2048,8 +2100,109 @@ export function createDrawer(callbacks = {}) {
     btnPickFloor.setAttribute('aria-pressed', String(Boolean(active)));
   }
 
+  function setAvatarGuideState({ active = false, text = '', tone = '' } = {}) {
+    if (btnAvatarGuidedCapture) {
+      btnAvatarGuidedCapture.setAttribute('aria-pressed', String(Boolean(active)));
+      btnAvatarGuidedCapture.textContent = active ? 'Cancel Guided Capture' : 'Guided Capture';
+    }
+    if (avatarGuideNote) {
+      const msg = String(text || '');
+      avatarGuideNote.textContent = msg;
+      avatarGuideNote.hidden = !msg;
+      avatarGuideNote.dataset.tone = tone || '';
+    }
+  }
+
   function setFloorStatus(text, tone = '') {
     setNoteEl(floorStatusText, text, tone);
+  }
+
+  function setCalibLocks({
+    isLive = false,
+    sensors = [],
+    lockedIds = [],
+    calibratedIds = [],
+    disabled = false,
+  } = {}) {
+    if (!calibLockSection || !calibLockGrid || !calibLockSummary) return;
+    const list = Array.isArray(sensors) ? sensors : [];
+    const lockedSet = new Set((lockedIds || []).map(Number).filter(Number.isFinite));
+    const calibSet = new Set((calibratedIds || []).map(Number).filter(Number.isFinite));
+
+    if (!isLive || list.length < 2 || calibSet.size === 0) {
+      calibLockSection.hidden = true;
+      calibLockGrid.textContent = '';
+      btnRoughAlign.textContent = 'Rough Align';
+      btnFineAlign.textContent = 'Fine Align';
+      return;
+    }
+
+    const activeLocked = [];
+    const unlocked = [];
+    const frag = document.createDocumentFragment();
+    for (const item of list) {
+      const sid = Number(item.sensorId);
+      if (!Number.isFinite(sid)) continue;
+      const isCalib = calibSet.has(sid);
+      const isLocked = isCalib && lockedSet.has(sid);
+      const label = item.label || `K${sid}`;
+      if (isLocked) activeLocked.push(label);
+      else unlocked.push(label);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'calib-lock-btn';
+      btn.dataset.sensorId = String(sid);
+      btn.setAttribute('aria-pressed', String(isLocked));
+      btn.disabled = disabled || !isCalib;
+      btn.title = !isCalib
+        ? `${label} is not calibrated yet (align it first before locking).`
+        : isLocked
+          ? `${label} is locked as a fixed anchor. Click to unlock.`
+          : `Lock ${label} in place so alignment only moves unlocked cameras.`;
+
+      const dot = document.createElement('span');
+      dot.className = 'sensor-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      dot.style.setProperty('--sensor-color', item.hex || getSensorStyle(sid).hex);
+
+      const lbl = document.createElement('span');
+      lbl.textContent = label;
+
+      const tag = document.createElement('span');
+      tag.className = 'calib-lock-btn__tag';
+      tag.textContent = isLocked ? 'Locked' : (isCalib ? 'Free' : 'Raw');
+
+      btn.append(dot, lbl, tag);
+      btn.addEventListener('click', () => {
+        if (!btn.disabled && callbacks.onToggleCalibLock) {
+          callbacks.onToggleCalibLock(sid);
+        }
+      });
+      frag.appendChild(btn);
+    }
+
+    calibLockGrid.textContent = '';
+    calibLockGrid.appendChild(frag);
+    calibLockSection.hidden = false;
+
+    if (activeLocked.length > 0 && unlocked.length > 0) {
+      calibLockSummary.textContent = `Align ${unlocked.join(', ')} -> ${activeLocked.join(', ')}`;
+      calibLockSummary.classList.add('is-active');
+      const targetSuffix = unlocked.length <= 2 ? ` (${unlocked.join(', ')})` : '';
+      btnRoughAlign.textContent = `Rough Align${targetSuffix}`;
+      btnFineAlign.textContent = `Fine Align${targetSuffix}`;
+    } else if (activeLocked.length > 0 && unlocked.length === 0) {
+      calibLockSummary.textContent = 'Unlock at least 1 camera';
+      calibLockSummary.classList.add('is-active');
+      btnRoughAlign.textContent = 'Rough Align';
+      btnFineAlign.textContent = 'Fine Align';
+    } else {
+      calibLockSummary.textContent = 'All cameras free';
+      calibLockSummary.classList.remove('is-active');
+      btnRoughAlign.textContent = 'Rough Align';
+      btnFineAlign.textContent = 'Fine Align';
+    }
   }
 
   function setCalibDisplay({
@@ -2559,7 +2712,9 @@ export function createDrawer(callbacks = {}) {
     getBallRadiusMeters,
     setHasFloorSnap,
     setPickFloorActive,
+    setAvatarGuideState,
     setFloorStatus,
+    setCalibLocks,
     setCalibDisplay,
     formatTierLabel,
     setIntrinsicsEntries,

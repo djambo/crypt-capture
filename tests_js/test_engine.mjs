@@ -68,7 +68,7 @@ test('DEFAULT_STATE has all required contract keys and safe defaults', () => {
   assert.equal(DEFAULT_STATE.avatarMode, 'off');
   assert.equal(DEFAULT_STATE.avatarTier, 'auto');
   assert.equal(DEFAULT_STATE.avatarOpacity, 1.0);
-  assert.equal(DEFAULT_STATE.avatarDepthBiasM, 0.018);
+  assert.equal(DEFAULT_STATE.avatarDepthBiasM, 0.04);
   assert.equal(DEFAULT_STATE.avatarId, '');
   assert.equal('surfacePolish' in DEFAULT_STATE, false);
   assert.equal(Object.isFrozen(DEFAULT_STATE), true);

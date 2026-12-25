@@ -242,6 +242,44 @@
           </div>
         </section>
 
+        <section id="sectionLivePolish" class="ctrl-section ctrl-stack" hidden>
+          <div id="lblLivePolish" class="ctrl-label">Live Polish</div>
+          <button type="button" id="btnPhotorealLive" class="opt-btn action-btn toggle-btn--full" aria-pressed="false" title="Enable real-time 3D volumetric visual-hull + TSDF stitching with 1536P multi-view projective texturing and live exposure matching (100% live motion, no frozen avatar).">Photoreal Live (1536P 3D Stitch)</button>
+          <div class="opt-grid opt-grid--2" role="group" aria-labelledby="lblLivePolish">
+            <button type="button" class="opt-btn toggle-btn" data-toggle="liveGapFill" aria-pressed="true" title="Fuse all live cameras in 3D via real-time visual-hull + TSDF volumetric stitching to close head, neck, shoulder, profile, and under-arm gaps.">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>3D Gap Stitch</span>
+            </button>
+            <button type="button" class="opt-btn toggle-btn" data-toggle="liveExposureMatch" aria-pressed="true" title="Harmonize live brightness and 3x3 skin/cloth color matrices across cameras in real time.">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>Exposure Match</span>
+            </button>
+          </div>
+          <div class="opt-grid opt-grid--2" role="group" aria-label="4D volumetric memory">
+            <button type="button" class="opt-btn toggle-btn" data-toggle="liveTemporalMemory" aria-pressed="true" title="Fusion4D skeleton-warped canonical 4D memory: keeps live cameras 100% live on visible surfaces while patching occluded blind spots with previously seen real geometry and texture.">
+              <span class="toggle-pip" aria-hidden="true"></span>
+              <span>4D Memory</span>
+            </button>
+            <button type="button" id="btnReset4dMemory" class="opt-btn action-btn" title="Clear accumulated canonical 4D geometry and color memory (use if changing outfits or subject).">Reset 4D</button>
+          </div>
+          <div id="liveGapSliders" class="ctrl-stack">
+            <div class="slider-field" title="Controls 3D blind-spot bridge depth and surface smoothness across missing camera profiles (0 turns stitching off).">
+              <div class="slider-head">
+                <label for="sliderLiveGapRadius" class="slider-label">Stitch Reach</label>
+                <span id="valLiveGapRadius" class="slider-val">16 px</span>
+              </div>
+              <input type="range" id="sliderLiveGapRadius" class="range-input" min="0" max="32" step="1" value="16">
+            </div>
+            <div class="slider-field" title="Per-camera ToF depth hole infill radius for glasses lenses, dark hair, and thin specular dropouts.">
+              <div class="slider-head">
+                <label for="sliderLiveHoleFill" class="slider-label">ToF Hole Infill</label>
+                <span id="valLiveHoleFill" class="slider-val">5 px</span>
+              </div>
+              <input type="range" id="sliderLiveHoleFill" class="range-input" min="0" max="6" step="1" value="5">
+            </div>
+          </div>
+        </section>
+
         <section class="ctrl-section ctrl-stack">
           <div class="ctrl-group">
             <div id="lblBeamStyle" class="ctrl-label">Beams</div>
@@ -358,12 +396,14 @@
             <div id="avatarBiasRow" class="slider-field" hidden title="Push the 3DGS avatar slightly behind observed depth so live Kinect surfaces win without z-fighting.">
               <div class="slider-head">
                 <label for="sliderAvatarBias" class="slider-label">Hybrid Bias</label>
-                <span id="valAvatarBias" class="slider-val">18 mm</span>
+                <span id="valAvatarBias" class="slider-val">40 mm</span>
               </div>
-              <input type="range" id="sliderAvatarBias" class="range-input" min="0" max="60" step="1" value="18">
+              <input type="range" id="sliderAvatarBias" class="range-input" min="0" max="100" step="1" value="40">
             </div>
 
             <div id="avatarFitGroup" class="ctrl-group" hidden>
+              <button type="button" id="btnAvatarGuidedCapture" class="opt-btn action-btn toggle-btn--full" aria-pressed="false" title="Show a 3D A-pose guide at the scene center; auto-records once you match the pose, guides a slow turn, and auto-fits a 3DGS avatar.">Guided Capture</button>
+              <p id="avatarGuideNote" class="status-note" aria-live="polite" hidden></p>
               <label for="selectAvatarTake" class="ctrl-label">Fit from Take</label>
               <div class="input-row">
                 <div class="select-wrap select-wrap--full">
@@ -1037,6 +1077,14 @@
           <div class="field-row">
             <label for="inputBallRadius" class="field-label">Ball Radius (cm)</label>
             <input type="number" id="inputBallRadius" class="text-input text-input--num" min="1" max="50" step="0.5" value="10" title="Measured physical radius of the calibration sphere in centimeters.">
+          </div>
+
+          <div id="calibLockSection" class="calib-lock-section" hidden>
+            <div class="calib-lock-head">
+              <span class="field-label">Lock Anchors</span>
+              <span id="calibLockSummary" class="calib-lock-summary">All cameras free</span>
+            </div>
+            <div id="calibLockGrid" class="calib-lock-grid" role="group" aria-label="Lock calibrated cameras as fixed anchors"></div>
           </div>
 
           <button type="button" id="btnResetFloorSnap" class="opt-btn toggle-btn--full" hidden>Reset Floor Snap</button>

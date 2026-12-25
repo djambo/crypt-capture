@@ -1220,14 +1220,20 @@ def _fit_pca_gaussians_from_voxels(vox, voxel_m, rest_bones, tier="high",
     s_minor = np.sqrt(evals[:, 1])
     s_norm = np.sqrt(evals[:, 0])
 
-    if tier == "standalone":
-        s_lo_base = 0.76 * v
-        s_hi = 1.18 * v
-        sz_lo, sz_hi = 0.14 * v, 0.24 * v
+    v_per = vox.get("v_local")
+    if v_per is not None and v_per.shape[0] == m:
+        v_arr = v_per.astype(np.float64)
     else:
-        s_lo_base = 0.70 * v
-        s_hi = 1.20 * v
-        sz_lo, sz_hi = 0.14 * v, 0.26 * v
+        v_arr = np.full(m, v, dtype=np.float64)
+
+    if tier == "standalone":
+        s_lo_base = 0.76 * v_arr
+        s_hi = 1.18 * v_arr
+        sz_lo, sz_hi = 0.16 * v_arr, 0.28 * v_arr
+    else:
+        s_lo_base = 0.52 * v_arr
+        s_hi = 0.92 * v_arr
+        sz_lo, sz_hi = 0.18 * v_arr, 0.30 * v_arr
 
     # Only widen s_lo from local spacing on well-supported surface patches so
     # sparse/single-frame edge voxels never inflate into oversized puffs.
@@ -1235,22 +1241,22 @@ def _fit_pca_gaussians_from_voxels(vox, voxel_m, rest_bones, tier="high",
     can_widen = (n_ok >= 6) & ((n_total_frames < 8) | (nf_arr >= 2))
     s_lo = np.where(
         can_widen,
-        np.clip(0.60 * d_nn, s_lo_base, s_hi * 0.88),
+        np.clip(0.58 * d_nn, s_lo_base, s_hi * 0.88),
         s_lo_base,
     )
-    sx = np.clip(0.98 * s_major, s_lo, s_hi)
-    sy = np.clip(0.98 * s_minor, s_lo, s_hi)
+    sx = np.clip(0.96 * s_major, s_lo, s_hi)
+    sy = np.clip(0.96 * s_minor, s_lo, s_hi)
     # Keep low-support or sparse-neighbor voxels compact (never puffy blobs).
     if np.any(~can_widen):
-        cap_sparse = 0.82 * v
+        cap_sparse = 0.80 * v_arr[~can_widen]
         sx[~can_widen] = np.minimum(sx[~can_widen], cap_sparse)
         sy[~can_widen] = np.minimum(sy[~can_widen], cap_sparse)
     if np.any(n_ok < 4):
-        sx[n_ok < 4] = 0.68 * v
-        sy[n_ok < 4] = 0.68 * v
+        sx[n_ok < 4] = 0.66 * v_arr[n_ok < 4]
+        sy[n_ok < 4] = 0.66 * v_arr[n_ok < 4]
     # Cap tangent anisotropy so no skinny needle splats appear.
     sy = np.maximum(sy, sx / 2.0)
-    sz = np.clip(0.55 * s_norm, sz_lo, sz_hi)
+    sz = np.clip(0.60 * s_norm, sz_lo, sz_hi)
     scales = np.stack((sx, sy, sz), axis=-1).astype(np.float32)
 
     # Confidence from multi-frame support, normal coherence, and neighbor count.
@@ -1286,33 +1292,201 @@ def _fit_pca_gaussians_from_voxels(vox, voxel_m, rest_bones, tier="high",
     }
 
 
+def _harmonize_camera_colors(pts_c, nrm_c, rgb_c, sid_c, vox_m=0.015):
+    """Solve smooth per-camera scalar exposure gain `g` from overlapping
+    same-normal canonical voxels so auto-exposure differences between Kinects
+    never leave dark back seams -- while preserving each camera's natural neutral
+    white balance (no per-channel purple/green color cast from grazing overlap).
+
+    Returns `{sid: np.ndarray(3, float32)}` anchored to the brightest
+    well-observed reference sensor (identity `[1, 1, 1]` if < 2 sensors or
+    insufficient overlap).
+    """
+    uniq_s = sorted(int(s) for s in np.unique(sid_c))
+    gains = {s: np.ones(3, dtype=np.float32) for s in uniq_s}
+    if len(uniq_s) < 2 or pts_c.shape[0] < 500:
+        return gains
+
+    vox_by_s = {}
+    med_lum = {}
+    inv_v = 1.0 / max(float(vox_m), 1e-3)
+    for s in uniq_s:
+        m = (sid_c == s)
+        if int(np.count_nonzero(m)) < 200:
+            continue
+        p = pts_c[m]
+        c = rgb_c[m]
+        n = nrm_c[m]
+        k = np.floor(p * inv_v).astype(np.int64)
+        key1d = ((k[:, 0] + 50000) * 10000000000
+                 + (k[:, 1] + 50000) * 100000
+                 + (k[:, 2] + 50000))
+        uk, inv = np.unique(key1d, return_inverse=True)
+        cnt = np.bincount(inv).astype(np.float64)
+        cm = np.column_stack([
+            np.bincount(inv, weights=c[:, j].astype(np.float64)) / cnt
+            for j in range(3)
+        ])
+        nm = np.column_stack([
+            np.bincount(inv, weights=n[:, j].astype(np.float64)) / cnt
+            for j in range(3)
+        ])
+        nm /= np.maximum(np.linalg.norm(nm, axis=1, keepdims=True), 1e-6)
+        lum = 0.2126 * cm[:, 0] + 0.7152 * cm[:, 1] + 0.0722 * cm[:, 2]
+        vox_by_s[s] = (uk, lum, nm)
+        med_lum[s] = float(np.median(lum)) if lum.size > 0 else 0.0
+
+    active = sorted(vox_by_s.keys())
+    if len(active) < 2:
+        return gains
+
+    # Anchor to the brightest well-observed camera (typically front-lit).
+    ref_s = max(active, key=lambda s: med_lum.get(s, 0.0))
+    idx_map = {s: i for i, s in enumerate(active)}
+    ns = len(active)
+
+    pairs = []
+    for i_a in range(ns):
+        for i_b in range(i_a + 1, ns):
+            sa, sb = active[i_a], active[i_b]
+            uka, luma, nma = vox_by_s[sa]
+            ukb, lumb, nmb = vox_by_s[sb]
+            common, ia, ib = np.intersect1d(uka, ukb, assume_unique=True,
+                                            return_indices=True)
+            if common.size < 25:
+                continue
+            nd = np.sum(nma[ia] * nmb[ib], axis=1)
+            la = luma[ia]
+            lb = lumb[ib]
+            ok = (nd > 0.55) & (la > 0.025) & (lb > 0.025) & (la < 0.80) & (lb < 0.80)
+            n_ok = int(np.count_nonzero(ok))
+            if n_ok < 25:
+                continue
+            log_ratio = float(np.median(np.log(lb[ok] / la[ok])))
+            w_pair = math.sqrt(float(n_ok))
+            pairs.append((i_a, i_b, w_pair, log_ratio))
+
+    if not pairs:
+        return gains
+
+    ref_i = idx_map[ref_s]
+    A = np.zeros((ns, ns), dtype=np.float64)
+    rhs = np.zeros(ns, dtype=np.float64)
+    for i in range(ns):
+        A[i, i] += 1.0
+    for i_a, i_b, w_p, lr in pairs:
+        A[i_a, i_a] += w_p
+        A[i_b, i_b] += w_p
+        A[i_a, i_b] -= w_p
+        A[i_b, i_a] -= w_p
+        rhs[i_a] += w_p * lr
+        rhs[i_b] -= w_p * lr
+    A[ref_i, ref_i] += 1e6
+    try:
+        sol = np.linalg.solve(A, rhs)
+    except np.linalg.LinAlgError:
+        sol = np.zeros(ns, dtype=np.float64)
+
+    for i, s in enumerate(active):
+        g_val = float(np.clip(math.exp(float(sol[i])), 0.85, 1.32))
+        gains[s] = np.full(3, g_val, dtype=np.float32)
+    return gains
+
+
+def _compute_detail_point_mask(pts, rest_bones):
+    """Identify high-detail facial/head and hand points in canonical space for
+    adaptive super-resolution voxelization."""
+    if pts.shape[0] == 0 or not rest_bones or len(rest_bones) < avatar_rig.NUM_BONES:
+        return np.zeros(pts.shape[0], dtype=bool)
+    sdfs = avatar_rig.compute_bone_sdfs(pts, rest_bones)
+    winner = np.argmin(sdfs, axis=1)
+    is_det = (winner == avatar_rig.BONE_HEAD)
+    for b_idx in (avatar_rig.BONE_L_FOREARM, avatar_rig.BONE_R_FOREARM):
+        wrist = np.asarray(rest_bones[b_idx]["end"], dtype=np.float32)
+        d2 = np.sum((pts - wrist[None, :]) ** 2, axis=1)
+        is_det |= (d2 <= np.float32(0.16 * 0.16))
+    return is_det
+
+
+def _concat_voxel_dicts(v1, v2):
+    if v1 is None:
+        return v2
+    if v2 is None:
+        return v1
+    out = {}
+    for k in v1:
+        if k in v2:
+            out[k] = np.concatenate((v1[k], v2[k]), axis=0)
+    return out
+
+
 def _fit_tier_with_budget(pts, nrm, rgb_lin, w_pos, w_col, frame_ids,
                           n_total_frames, rest_bones, tier, init_voxel_m,
                           max_gaussians, do_mls=True):
     """Aggregate, prune ghosts, optionally MLS-smooth, and fit PCA Gaussians,
-    adaptively coarsening `voxel_m` only if the count exceeds `max_gaussians`."""
+    adaptively coarsening `voxel_m` only if the count exceeds `max_gaussians`.
+
+    For the `high` tier with a generous Gaussian budget, applies adaptive
+    super-resolution (~0.58x finer voxels) on the head/face and hands so eyes,
+    glasses, facial features, and fingers stay crisp alongside watertight body
+    coverage.
+    """
     v = float(init_voxel_m)
     vox = None
-    for _attempt in range(4):
-        raw_vox = _voxel_aggregate(
-            pts, nrm, rgb_lin, w_pos, w_col, frame_ids, v, n_total_frames)
+    raw_vox = None
+    use_adaptive = (
+        tier == "high"
+        and max_gaussians >= 60000
+        and pts.shape[0] >= 40000
+        and rest_bones is not None
+    )
+    det_mask = _compute_detail_point_mask(pts, rest_bones) if use_adaptive else None
+    if det_mask is not None and (int(np.count_nonzero(det_mask)) < 500
+                                 or int(np.count_nonzero(~det_mask)) < 500):
+        use_adaptive = False
+        det_mask = None
+    det_scale = 0.58
+
+    for _attempt in range(5):
+        if use_adaptive:
+            v_det = max(0.0020, round(v * det_scale, 5))
+            vd = _voxel_aggregate(
+                pts[det_mask], nrm[det_mask], rgb_lin[det_mask],
+                w_pos[det_mask], w_col[det_mask], frame_ids[det_mask],
+                v_det, n_total_frames,
+            )
+            vb = _voxel_aggregate(
+                pts[~det_mask], nrm[~det_mask], rgb_lin[~det_mask],
+                w_pos[~det_mask], w_col[~det_mask], frame_ids[~det_mask],
+                v, n_total_frames,
+            )
+            if vd is not None:
+                vd["v_local"] = np.full(vd["mu"].shape[0], v_det, dtype=np.float32)
+            if vb is not None:
+                vb["v_local"] = np.full(vb["mu"].shape[0], v, dtype=np.float32)
+            raw_vox = _concat_voxel_dicts(vd, vb)
+            v_eff_filt = 0.85 * v
+        else:
+            raw_vox = _voxel_aggregate(
+                pts, nrm, rgb_lin, w_pos, w_col, frame_ids, v, n_total_frames)
+            v_eff_filt = v
         if raw_vox is None:
             return None, v, 0
-        vox = _filter_ghost_voxels(raw_vox, v, n_total_frames)
+        vox = _filter_ghost_voxels(raw_vox, v_eff_filt, n_total_frames)
         cnt = int(vox["mu"].shape[0])
         if max_gaussians <= 0 or cnt <= max_gaussians:
             break
         # Surface voxel count scales ~ 1 / v^2; aim slightly below cap.
-        target = 0.88 * float(max_gaussians)
+        target = 0.90 * float(max_gaussians)
         scale = math.sqrt(float(cnt) / max(target, 1.0))
-        v = round(v * max(1.08, min(1.8, scale)), 5)
+        v = round(v * max(1.06, min(1.8, scale)), 5)
 
     raw_cnt = int(raw_vox["mu"].shape[0]) if raw_vox is not None else 0
     if do_mls and vox["mu"].shape[0] >= 12:
         vox = _mls_smooth_voxels(
-            vox, v,
-            max_shift_frac=0.50 if tier == "high" else 0.35,
-            sigma_frac=1.35 if tier == "high" else 1.15,
+            vox, v * (0.85 if use_adaptive else 1.0),
+            max_shift_frac=0.45 if tier == "high" else 0.35,
+            sigma_frac=1.25 if tier == "high" else 1.15,
         )
     avatar = _fit_pca_gaussians_from_voxels(
         vox, v, rest_bones, tier=tier, n_total_frames=n_total_frames)
@@ -1397,9 +1571,9 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
 
     name = "canonical-pca"
 
-    def __init__(self, backend="auto", high_voxel_m=0.009,
-                 standalone_voxel_m=0.015, high_max_gaussians=65000,
-                 standalone_max_gaussians=20000, max_points_per_frame=35000,
+    def __init__(self, backend="auto", high_voxel_m=0.0040,
+                 standalone_voxel_m=0.013, high_max_gaussians=145000,
+                 standalone_max_gaussians=20000, max_points_per_frame=150000,
                  max_total_points=1800000, max_residual_m=0.038,
                  max_sdf_m=0.22, min_cos_theta=0.18, disc_mm=45.0,
                  min_conf=avatar_rig.DEFAULT_MIN_CONF, refiner_kwargs=None):
@@ -1496,6 +1670,42 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
                 t_start, len(frame_list),
             )
 
+        # If the take is a stationary pose (e.g. multi-camera A-pose hold with
+        # low yaw & hip spread), lock all frames to the per-joint median
+        # skeleton so MoveNet jitter never smears multi-view fusion.
+        if len(valid_frames) >= 4:
+            hips, yaws = [], []
+            for fr in valid_frames:
+                jm = avatar_rig.normalize_joints(fr["skeleton_joints"], self.min_conf)
+                if 5 in jm and 6 in jm and 11 in jm and 12 in jm:
+                    hips.append(0.5 * (jm[11][0] + jm[12][0]))
+                    d = jm[5][0] - jm[6][0]
+                    if float(np.hypot(d[0], d[2])) > 0.08:
+                        yaws.append(float(np.arctan2(-d[2], d[0])))
+            if len(hips) >= 4 and len(yaws) >= 4:
+                hips_arr = np.asarray(hips, dtype=np.float64)
+                med_hip = np.median(hips_arr, axis=0)
+                hip_rad = float(np.percentile(
+                    np.linalg.norm(hips_arr[:, [0, 2]] - med_hip[[0, 2]], axis=1), 90))
+                y0 = yaws[0]
+                dy = np.array([((y - y0 + np.pi) % (2.0 * np.pi)) - np.pi for y in yaws])
+                yaw_span = float(np.percentile(dy, 90) - np.percentile(dy, 10))
+                if hip_rad < 0.12 and yaw_span < np.radians(18.0):
+                    by_jid = {}
+                    for fr in valid_frames:
+                        for k, v in (fr["skeleton_joints"] or {}).items():
+                            if isinstance(v, (list, tuple)) and len(v) >= 3:
+                                by_jid.setdefault(str(k), []).append(
+                                    [float(v[0]), float(v[1]), float(v[2]),
+                                     float(v[3]) if len(v) >= 4 else 1.0])
+                    med_skel = {
+                        k: np.median(np.asarray(vs, dtype=np.float64), axis=0).tolist()
+                        for k, vs in by_jid.items() if len(vs) >= 2
+                    }
+                    if med_skel:
+                        valid_frames = [dict(fr, skeleton_joints=med_skel)
+                                        for fr in valid_frames]
+
         _prog(0.08, "Selecting canonical rest pose (%d frames)" % len(valid_frames))
         if rest_joints is not None:
             canon_joints, _T = avatar_rig.canonicalize_rest_pose(
@@ -1523,6 +1733,7 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
         wp_all = []
         wc_all = []
         fid_all = []
+        sid_all = []
         torch_views = []
         raw_pts_total = 0
         kept_pts_total = 0
@@ -1563,6 +1774,7 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
                 pw, nw, rlin, wp, wc = res
                 if resolved_backend in ("torch", "gsplat") and rgb is not None:
                     torch_views.append({
+                        "sensor_id": sid,
                         "depth_u16": d_arr,
                         "rgb_u8": np.asarray(rgb, dtype=np.uint8),
                         "fx": fx / su, "fy": fy / sv,
@@ -1618,6 +1830,7 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
             wp_all.append(wp[ok])
             wc_all.append(wc[ok])
             fid_all.append(np.full(nk, used_frames, dtype=np.int32))
+            sid_all.append(np.full(nk, sid, dtype=np.int32))
             kept_pts_total += nk
             used_frames += 1
 
@@ -1638,6 +1851,24 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
         wp_c = np.concatenate(wp_all, axis=0)
         wc_c = np.concatenate(wc_all, axis=0)
         fid_c = np.concatenate(fid_all, axis=0)
+        sid_c = np.concatenate(sid_all, axis=0)
+
+        # Harmonize per-camera exposure & white balance on overlapping voxels
+        # so multi-Kinect auto-exposure jumps never create blotchy seams.
+        cam_gains = _harmonize_camera_colors(pts_c, nrm_c, rgb_c, sid_c)
+        if any(not np.allclose(g, 1.0, atol=1e-3) for g in cam_gains.values()):
+            for s_k, g_k in cam_gains.items():
+                ms = (sid_c == s_k)
+                if np.any(ms):
+                    rgb_c[ms] = np.clip(rgb_c[ms] * g_k[None, :], 0.0, 1.0)
+            for tv in torch_views:
+                g_k = cam_gains.get(int(tv.get("sensor_id", -1)))
+                if g_k is not None and not np.allclose(g_k, 1.0, atol=1e-3):
+                    lin_v = srgb_to_linear(
+                        tv["rgb_u8"].astype(np.float32) / np.float32(255.0))
+                    lin_v = np.clip(lin_v * g_k[None, None, :], 0.0, 1.0)
+                    tv["rgb_u8"] = np.clip(
+                        np.rint(linear_to_srgb(lin_v) * 255.0), 0, 255).astype(np.uint8)
 
         _prog(0.60, "Fitting high LOD 3D Gaussians (%dk pts)"
               % max(1, kept_pts_total // 1000))
@@ -1706,7 +1937,7 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
             rem_s = (max(1.0, float(timeout_s) - (time.perf_counter() - t_start))
                      if timeout_s else None)
             ref_kw = dict(self.refiner_kwargs)
-            ref_kw.setdefault("max_gaussians", self.high_max_gaussians)
+            ref_kw.setdefault("max_gaussians", int(self.high_max_gaussians * 1.12))
             refiner = avatar_3dgs_torch.TorchAvatar3DGSRefiner(
                 backend=resolved_backend, **ref_kw)
             high_av = refiner.refine(
@@ -1768,7 +1999,7 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
 
     def fit_from_recording(self, cpr_path, max_frames=72, max_skel_dt=0.25,
                            avatar_id=None, name=None, backend=None,
-                           timeout_s=60.0, progress_cb=None,
+                           timeout_s=90.0, progress_cb=None,
                            output_path=None, store=None, overwrite=True):
         """Fit a canonical rigged 3DGS avatar directly from a `CPR1`/`CPR2`
         recording (with companion `.skel.json` track).
@@ -1806,7 +2037,25 @@ class CanonicalAvatar3DGSFitter(Avatar3DGSBackend):
                 time.perf_counter(), 0,
             )
 
-        chosen = _select_uniform_per_sensor(candidates, max_frames)
+        # On a >=3-camera calibrated rig, a tight synchronized burst around the
+        # cleanest A-pose frame already spans 360 deg with zero multi-second
+        # body sway or MoveNet yaw drift.
+        unique_sensors = sorted({sid for _, _, sid in candidates})
+        rig_tier = (ctx.get("rig_poses") or {}).get("tier")
+        if (len(unique_sensors) >= 3 and skeletons
+                and rig_tier in ("fine", "skeleton", "rough", "floor")
+                and len(candidates) > len(unique_sensors) * 3):
+            best_si, _cj, _rb = select_rest_pose(
+                [s["joints"] for s in skeletons], min_conf=self.min_conf)
+            anchor_t = float(skeletons[best_si]["t"]) if best_si >= 0 else float(candidates[0][1])
+            burst = []
+            for sid in unique_sensors:
+                s_cands = [(abs(t - anchor_t), idx) for idx, t, s in candidates if s == sid]
+                s_cands.sort(key=lambda x: x[0])
+                burst.extend(idx for _, idx in s_cands[:2])
+            chosen = sorted(burst)
+        else:
+            chosen = _select_uniform_per_sensor(candidates, max_frames)
         if progress_cb is not None:
             progress_cb(0.05, "Decoding %d/%d frames" % (len(chosen), len(candidates)))
         frames = list(recording.iter_take_frames(

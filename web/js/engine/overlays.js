@@ -23,6 +23,7 @@ import {
   v3Sub,
 } from './math3d.js';
 import { getSensorStyle, srgbToLin3 } from './palette.js';
+import { buildTargetAPoseJoints } from './avatar_capture_guide.js';
 import {
   createDynamicBuffer,
   createProgram,
@@ -40,8 +41,8 @@ import {
 export const FUSED_ACTIVE_MS = 1500;
 export const SKELETON_STALE_MS = 1500;
 export const SKELETON_FADE_START_MS = 700;
-export const CALIB_BALL_STALE_MS = 2500;
-export const CALIB_BALL_FADE_START_MS = 1400;
+export const CALIB_BALL_STALE_MS = 1000;
+export const CALIB_BALL_FADE_START_MS = 500;
 export const REMOTE_XR_TIMEOUT_MS = 5000;
 export const REMOTE_XR_FADE_START_MS = 4000;
 
@@ -661,6 +662,7 @@ export class Overlays {
     this._localXr = null;
     this._remoteXr = new Map();     // sid -> { sid, head, ctl, rect, t }
     this._gravity = [];             // Array<{ origin, down, color }>
+    this._avatarGuide = null;       // { active, stage, yaw, scale, progress, matched, recording }
   }
 
   /** Set (or clear with null) the K4AS demo skeleton in world space. */
@@ -731,6 +733,7 @@ export class Overlays {
         rms: b.rms ?? null,
         n: b.n ?? 0,
         still: Boolean(b.still),
+        mismatch: Boolean(b.mismatch),
         cap: Boolean(b.cap),
         t,
       });
@@ -762,6 +765,65 @@ export class Overlays {
   /** Set world-space gravity-down arrows (`color` is sRGB [0..1]). */
   setGravityVectors(entries) {
     this._gravity = Array.isArray(entries) ? entries : [];
+  }
+
+  /** Set or clear the 3D ghost A-pose & floor ring for guided avatar capture. */
+  setAvatarGuide(guide) {
+    this._avatarGuide = guide && guide.active ? { ...guide } : null;
+  }
+
+  _emitAvatarGuide(ctx) {
+    const g = this._avatarGuide;
+    if (!g || !g.active) return;
+    const eye = ctx.eye || [0, 1.5, 4];
+    const projScale = ctx.projScale || 600;
+    const dpr = ctx.dpr || 1;
+    const yaw = Number.isFinite(g.yaw) ? g.yaw : 0;
+    const scale = Number.isFinite(g.scale) ? g.scale : 1.0;
+    const progress = clamp(Number.isFinite(g.progress) ? g.progress : 0, 0, 1);
+
+    const base = g.recording
+      ? (g.stage === 'recording_turn' ? LIN_CAP : LIN_STILL)
+      : (g.matched ? LIN_STILL : LIN_XR_IDLE);
+    const boost = g.recording ? 1.75 : (g.matched ? 1.55 : 1.25);
+    const boneCol = [base[0] * boost, base[1] * boost, base[2] * boost];
+    const jointCol = [base[0] * 1.4, base[1] * 1.4, base[2] * 1.4];
+    const alpha = g.recording ? 0.90 : (g.matched ? 0.82 : 0.62);
+
+    // 1. 3D ghost A-pose skeleton centered at (0, 0, 0).
+    const joints = buildTargetAPoseJoints(yaw, scale);
+    this._emitCocoSkeleton(joints, null, boneCol, jointCol, alpha, eye, projScale, dpr, 1.15);
+
+    // 2. Floor guide ring (r = 0.55 m at y = 0.015 m) + forward chevron.
+    const ringY = 0.015;
+    const ringR = 0.55;
+    const axX = [1, 0, 0];
+    const axZ = [0, 0, 1];
+    pushCircle(this._depthLines, [0, ringY, 0], axX, axZ, ringR, 48, boneCol, 0.45);
+
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+    const tip = [fx * (ringR + 0.16), ringY, fz * (ringR + 0.16)];
+    const wingL = [fx * (ringR + 0.03) + rx * 0.10, ringY, fz * (ringR + 0.03) + rz * 0.10];
+    const wingR = [fx * (ringR + 0.03) - rx * 0.10, ringY, fz * (ringR + 0.03) - rz * 0.10];
+    pushLine(this._depthLines, wingL, tip, boneCol, 0.92);
+    pushLine(this._depthLines, wingR, tip, boneCol, 0.92);
+
+    // 3. Bright floor progress arc (fills 0 -> 360 deg as hold or turn progresses).
+    if (progress > 0.01) {
+      const arcR = ringR + 0.045;
+      const segs = Math.max(4, Math.round(progress * 48));
+      const arcCol = g.recording ? [LIN_STILL[0] * 2.0, LIN_STILL[1] * 2.0, LIN_STILL[2] * 2.0] : boneCol;
+      let prev = null;
+      for (let i = 0; i <= segs; i++) {
+        const a = yaw + (i / segs) * progress * TWO_PI;
+        const pt = [Math.sin(a) * arcR, ringY + 0.004, Math.cos(a) * arcR];
+        if (prev) pushLine(this._depthLines, prev, pt, arcCol, 0.95);
+        prev = pt;
+      }
+    }
   }
 
   _emitHeadset(pose, col, alpha) {
@@ -938,6 +1000,12 @@ export class Overlays {
         fillA = 0.34;
         rimA = 0.92;
         ringA = 0.96;
+      } else if (b.mismatch) {
+        base = LIN_XR_REJECT;
+        boost = 1.65;
+        fillA = 0.28;
+        rimA = 0.90;
+        ringA = 0.94;
       } else if (b.still) {
         base = LIN_STILL;
         boost = 1.55;
@@ -1170,6 +1238,7 @@ export class Overlays {
     }
 
     this._emitCalibBalls(ctx, nowMs);
+    this._emitAvatarGuide(ctx);
     if (showGravity && this._gravity.length > 0) {
       this._emitGravity();
     }

@@ -4,6 +4,7 @@
 // and the modular UI shell (hud, drawer, feeds, transport).
 
 import { CryptEngine, DEFAULT_STATE, resolveAvatarTier } from './engine/engine.js';
+import { AvatarCaptureGuide } from './engine/avatar_capture_guide.js';
 import { parseRotationMode } from './engine/math3d.js';
 import { getSensorStyle } from './engine/palette.js';
 import { SUBJECT_PARTICLE_DEFAULTS, ENV_PARTICLE_DEFAULTS } from './engine/particles.js';
@@ -258,6 +259,7 @@ let lastRigPoses = null;
 let rigCalibrated = false;
 let rigTier = null;
 let calibCollecting = false;
+const lockedCalibSensors = new Set();
 let awaitingFloorSnapFrame = false;
 let floorSnapMinMs = 0;
 let floorSnapMaxMs = 0;
@@ -490,6 +492,10 @@ const drawer = createDrawer({
   onParticlePulse: () => {
     if (engine) engine.hitParticles(1.6, 1.6);
   },
+  onReset4dMemory: () => {
+    if (engine) engine.resetLiveVolumeMemory();
+    hud.showToast('4D volumetric memory reset', 1800);
+  },
   onRelayConnectToggle: (url) => handleRelayConnectToggle(url),
   onRelayConnect: (url) => connectRelay(url, { switchToLive: true }),
   onToggleSensor: (sid) => toggleSensor(sid),
@@ -513,6 +519,7 @@ const drawer = createDrawer({
   onIrGammaChange: (g) => handleUserIrGamma(g),
   onRoughAlign: () => startRoughAlign(),
   onFineAlign: (radiusM) => startFineAlign(radiusM),
+  onToggleCalibLock: (sid) => toggleCalibLock(sid),
   onDetectFloor: () => detectFloorAndAlign(),
   onTogglePickFloor: () => togglePickFloor(),
   onResetAlign: () => resetAlignment(),
@@ -570,6 +577,7 @@ const drawer = createDrawer({
   },
   onSelectAvatar: (avatarId) => handleSelectAvatar(avatarId),
   onFitAvatar: (takeId) => handleFitAvatar(takeId),
+  onToggleAvatarGuide: () => toggleAvatarGuide(),
   onExportAvatarPly: (avatarId) => handleExportAvatarPly(avatarId),
   onAddEcho: () => {
     void triggerAddEcho();
@@ -856,6 +864,7 @@ function syncCamerasUi() {
       offline: false,
     }));
     drawer.setCameras(items, { isLive: false, connected: false });
+    syncCalibLocksUi();
     return;
   }
 
@@ -909,6 +918,7 @@ function syncCamerasUi() {
   });
 
   drawer.setCameras(items, { isLive: true, connected: connState === 'connected' });
+  syncCalibLocksUi();
 }
 
 function syncIntrinsics() {
@@ -1117,7 +1127,11 @@ function setState(partial, { fromUser = false, skipTextureSync = false } = {}) {
     prev.renderMode !== state.renderMode ||
     prev.colorMode !== state.colorMode ||
     prev.irMode !== state.irMode ||
-    prev.meshTextureEnabled !== state.meshTextureEnabled;
+    prev.meshTextureEnabled !== state.meshTextureEnabled ||
+    prev.liveGapFill !== state.liveGapFill ||
+    prev.liveGapRadiusPx !== state.liveGapRadiusPx ||
+    prev.cloudAsParticles !== state.cloudAsParticles ||
+    prev.shellSeparation !== state.shellSeparation;
   if (!skipTextureSync && texInputsChanged) {
     syncTexture();
   }
@@ -1501,8 +1515,15 @@ function handleRelayConnectToggle(inputUrl) {
 
 function syncTexture({ force = false } = {}) {
   if (state.source !== 'live' || relay.getState() !== 'connected') return;
+  const liveVolActive = Boolean(
+    state.liveGapFill &&
+    (state.liveGapRadiusPx ?? 16) > 0 &&
+    (state.shellSeparation ?? 0) <= 0.001 &&
+    (state.renderMode === 'mesh' || state.renderMode === 'splats' ||
+      (state.renderMode === 'points' && !state.cloudAsParticles))
+  );
   const want =
-    state.renderMode === 'mesh' &&
+    (state.renderMode === 'mesh' || liveVolActive) &&
     state.colorMode === 'rgb' &&
     !state.irMode &&
     Boolean(state.meshTextureEnabled);
@@ -1846,16 +1867,96 @@ function finalizeEnvironmentCapture(timedOut = false) {
 }
 
 // --- Calibration & floor detection -----------------------------------------
+function getCalibratedSensorIds() {
+  const sensors = lastRigPoses && lastRigPoses.sensors;
+  if (!sensors || typeof sensors !== 'object') return [];
+  return Object.keys(sensors)
+    .map(Number)
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+}
+
+function getEffectiveLockedSensors() {
+  const calibSet = new Set(getCalibratedSensorIds());
+  return Array.from(lockedCalibSensors)
+    .filter((sid) => calibSet.has(sid))
+    .sort((a, b) => a - b);
+}
+
+function syncCalibLocksUi() {
+  const isLive = state.source === 'live';
+  const calibIds = getCalibratedSensorIds();
+  const calibSet = new Set(calibIds);
+  for (const sid of Array.from(lockedCalibSensors)) {
+    if (!calibSet.has(sid)) lockedCalibSensors.delete(sid);
+  }
+  const idSet = new Set(getKnownLiveSensorIds());
+  for (const sid of calibIds) idSet.add(sid);
+  const sortedIds = Array.from(idSet)
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const sensors = sortedIds.map((sid) => ({
+    sensorId: sid,
+    label: getSensorLabel(sid),
+    hex: getSensorHex(sid),
+  }));
+  drawer.setCalibLocks({
+    isLive,
+    sensors,
+    lockedIds: getEffectiveLockedSensors(),
+    calibratedIds: calibIds,
+    disabled: !isLive || connState !== 'connected' || calibCollecting,
+  });
+}
+
+function toggleCalibLock(sid) {
+  const id = Number(sid);
+  if (!Number.isFinite(id) || calibCollecting) return;
+  const calibIds = getCalibratedSensorIds();
+  if (!calibIds.includes(id)) return;
+  if (lockedCalibSensors.has(id)) {
+    lockedCalibSensors.delete(id);
+  } else {
+    const idSet = new Set(getKnownLiveSensorIds());
+    for (const cId of calibIds) idSet.add(cId);
+    const nextLockedCount = getEffectiveLockedSensors().length + 1;
+    if (nextLockedCount >= idSet.size) {
+      drawer.setCalibDisplay({
+        text: 'Keep at least 1 camera unlocked so alignment has a target to solve.',
+        tone: 'warn',
+        rows: rigCalibrated && lastRigPoses
+          ? buildResidualRows(lastRigPoses.sensors, lastRigPoses.ref ?? null, [], [], getEffectiveLockedSensors())
+          : [],
+      });
+      return;
+    }
+    lockedCalibSensors.add(id);
+  }
+  syncCalibLocksUi();
+  renderRigPosesDisplay();
+}
+
 function startRoughAlign() {
   if (relay.getState() !== 'connected') {
     drawer.setCalibDisplay({ text: 'Not connected to relay.', tone: 'warn' });
     return;
   }
-  relay.calibrateRough(ROUGH_ALIGN_SECONDS);
-  drawer.setCalibDisplay({
-    text: `Rough align started (${ROUGH_ALIGN_SECONDS}s): have one person walk a slow L visible to every camera.`,
-    rows: [],
-  });
+  const lockedIds = getEffectiveLockedSensors();
+  const knownIds = getKnownLiveSensorIds();
+  const unlockedIds = knownIds.filter((sid) => !lockedIds.includes(sid));
+  if (lockedIds.length > 0 && unlockedIds.length === 0) {
+    drawer.setCalibDisplay({
+      text: 'Unlock at least 1 camera to run Rough Align.',
+      tone: 'warn',
+    });
+    return;
+  }
+  const extra = lockedIds.length > 0 ? { locked_sensors: lockedIds } : {};
+  relay.calibrateRough(ROUGH_ALIGN_SECONDS, extra);
+  const note = lockedIds.length > 0
+    ? `Rough align (${unlockedIds.map((s) => `K${s}`).join(', ')} -> locked ${lockedIds.map((s) => `K${s}`).join(', ')}, ${ROUGH_ALIGN_SECONDS}s): walk where an unlocked camera and a locked camera both see you.`
+    : `Rough align started (${ROUGH_ALIGN_SECONDS}s): have one person walk a slow L visible to every camera.`;
+  drawer.setCalibDisplay({ text: note, rows: [] });
 }
 
 function startFineAlign(radiusM) {
@@ -1870,12 +1971,26 @@ function startFineAlign(radiusM) {
     });
     return;
   }
+  const lockedIds = getEffectiveLockedSensors();
+  const knownIds = getKnownLiveSensorIds();
+  const unlockedIds = knownIds.filter((sid) => !lockedIds.includes(sid));
+  if (lockedIds.length > 0 && unlockedIds.length === 0) {
+    drawer.setCalibDisplay({
+      text: 'Unlock at least 1 camera to run Fine Align.',
+      tone: 'warn',
+    });
+    return;
+  }
   const r = Number.isFinite(radiusM) && radiusM > 0 ? radiusM : 0.1;
-  relay.calibrateFine(FINE_ALIGN_SECONDS, r, { mode: 'stationary' });
-  const count = getKnownLiveSensorIds().length;
+  const extra = { mode: 'stationary' };
+  if (lockedIds.length > 0) extra.locked_sensors = lockedIds;
+  relay.calibrateFine(FINE_ALIGN_SECONDS, r, extra);
+  const count = knownIds.length;
   const note = count < 2
     ? `Fine align started (r=${(r * 100).toFixed(1)} cm). Only ${count} camera active; 2 or more are needed to solve.`
-    : `Fine align started (${FINE_ALIGN_SECONDS}s, r=${(r * 100).toFixed(1)} cm): hold the ball still at each spot until visible cameras show Captured.`;
+    : lockedIds.length > 0
+      ? `Fine align (${unlockedIds.map((s) => `K${s}`).join(', ')} -> locked ${lockedIds.map((s) => `K${s}`).join(', ')}, ${FINE_ALIGN_SECONDS}s): hold the ball still where ${unlockedIds.map((s) => `K${s}`).join('/')} and at least one locked camera see it.`
+      : `Fine align started (${FINE_ALIGN_SECONDS}s, r=${(r * 100).toFixed(1)} cm): hold the ball still at each spot until visible cameras show Captured.`;
   drawer.setCalibDisplay({ text: note, tone: count < 2 ? 'warn' : '', rows: [] });
 }
 
@@ -1886,6 +2001,7 @@ function resetAlignment() {
   }
   relay.clearRigCalib();
   calibCollecting = false;
+  lockedCalibSensors.clear();
   awaitingFloorSnapFrame = false;
   cancelPickFloor({ quiet: true });
   if (engine) {
@@ -1896,6 +2012,7 @@ function resetAlignment() {
   hasFloorSnap = false;
   drawer.setHasFloorSnap(false, state.source === 'live');
   drawer.setFloorStatus('');
+  syncCalibLocksUi();
   drawer.setCalibDisplay({
     text: 'Clearing rig calibration...',
     rows: [],
@@ -2126,15 +2243,17 @@ function handlePickFloorPoint(sid, pt) {
   }
 }
 
-function buildResidualRows(sensorsObj, refId = null, kept = [], unsolved = []) {
+function buildResidualRows(sensorsObj, refId = null, kept = [], unsolved = [], locked = []) {
   const keptSet = new Set((kept || []).map(Number));
   const unsolvedSet = new Set((unsolved || []).map(Number));
+  const lockedSet = new Set((locked || []).map(Number));
   const ids = new Set();
   if (sensorsObj && typeof sensorsObj === 'object') {
     for (const k of Object.keys(sensorsObj)) ids.add(Number(k));
   }
   for (const id of keptSet) ids.add(id);
   for (const id of unsolvedSet) ids.add(id);
+  for (const id of lockedSet) ids.add(id);
 
   return Array.from(ids)
     .filter(Number.isFinite)
@@ -2146,6 +2265,10 @@ function buildResidualRows(sensorsObj, refId = null, kept = [], unsolved = []) {
       if (unsolvedSet.has(sid)) {
         text = 'Unsolved';
         kind = 'warn';
+      } else if (lockedSet.has(sid)) {
+        const mm = v && Number.isFinite(v.rms) && v.rms > 0 ? ` (${(v.rms * 1000).toFixed(1)} mm)` : '';
+        text = `Locked anchor${mm}`;
+        kind = 'captured';
       } else if (keptSet.has(sid)) {
         text = 'Kept prior';
         kind = 'warn';
@@ -2170,6 +2293,7 @@ function buildResidualRows(sensorsObj, refId = null, kept = [], unsolved = []) {
 
 function renderRigPosesDisplay() {
   if (state.source !== 'live' || calibCollecting) return;
+  syncCalibLocksUi();
   if (!rigCalibrated || !lastRigPoses) {
     drawer.setCalibDisplay({
       text: 'No rig calibration active (raw camera frames).',
@@ -2179,7 +2303,13 @@ function renderRigPosesDisplay() {
     return;
   }
   const tierLabel = drawer.formatTierLabel(rigTier);
-  const rows = buildResidualRows(lastRigPoses.sensors, lastRigPoses.ref ?? null);
+  const rows = buildResidualRows(
+    lastRigPoses.sensors,
+    lastRigPoses.ref ?? null,
+    [],
+    [],
+    getEffectiveLockedSensors()
+  );
   drawer.setCalibDisplay({
     text: `Active: ${tierLabel} (${rows.length} ${rows.length === 1 ? 'camera' : 'cameras'}).`,
     tone: 'ok',
@@ -2354,15 +2484,18 @@ function handleCalibStatus(msg) {
     }
 
     calibCollecting = true;
+    syncCalibLocksUi();
     const stationary = msg.mode === 'stationary' || msg.captures !== undefined;
     const balls = msg.balls || {};
     const centers = msg.centers || {};
     const joints = msg.joints || {};
+    const lockedSet = new Set((Array.isArray(msg.locked) ? msg.locked : []).map(Number));
 
     const idSet = new Set(getKnownLiveSensorIds());
     for (const k of Object.keys(centers)) idSet.add(Number(k));
     for (const k of Object.keys(balls)) idSet.add(Number(k));
     for (const k of Object.keys(joints)) idSet.add(Number(k));
+    for (const sid of lockedSet) idSet.add(sid);
 
     const rows = Array.from(idSet)
       .filter(Number.isFinite)
@@ -2372,22 +2505,33 @@ function handleCalibStatus(msg) {
         const b = balls[key];
         const cnt = centers[key];
         const jCnt = joints[key];
+        const roleTag = lockedSet.has(sid) ? ' (anchor)' : '';
         if (msg.tier === 'fine' || b) {
           if (b && b.cap) {
             return {
               sensorId: sid,
-              label: getSensorLabel(sid),
+              label: `${getSensorLabel(sid)}${roleTag}`,
               hex: getSensorHex(sid),
               text: 'Captured',
               kind: 'captured',
               dotState: 'captured',
             };
           }
+          if (b && b.mismatch) {
+            return {
+              sensorId: sid,
+              label: `${getSensorLabel(sid)}${roleTag}`,
+              hex: getSensorHex(sid),
+              text: 'Mismatch (adjust)',
+              kind: 'warn',
+              dotState: 'error',
+            };
+          }
           if (b && b.still) {
             const rms = Number.isFinite(b.rms) ? ` ${(b.rms * 1000).toFixed(1)} mm` : '';
             return {
               sensorId: sid,
-              label: getSensorLabel(sid),
+              label: `${getSensorLabel(sid)}${roleTag}`,
               hex: getSensorHex(sid),
               text: `Still${rms}`,
               kind: 'still',
@@ -2398,7 +2542,7 @@ function handleCalibStatus(msg) {
             const rms = Number.isFinite(b.rms) ? ` ${(b.rms * 1000).toFixed(1)} mm` : '';
             return {
               sensorId: sid,
-              label: getSensorLabel(sid),
+              label: `${getSensorLabel(sid)}${roleTag}`,
               hex: getSensorHex(sid),
               text: `Locked${rms}`,
               kind: 'locked',
@@ -2407,7 +2551,7 @@ function handleCalibStatus(msg) {
           }
           return {
             sensorId: sid,
-            label: getSensorLabel(sid),
+            label: `${getSensorLabel(sid)}${roleTag}`,
             hex: getSensorHex(sid),
             text: 'Searching',
             kind: '',
@@ -2418,7 +2562,7 @@ function handleCalibStatus(msg) {
         if (Number.isFinite(jCnt) && jCnt > 0) parts.push(`${jCnt} joints`);
         return {
           sensorId: sid,
-          label: getSensorLabel(sid),
+          label: `${getSensorLabel(sid)}${roleTag}`,
           hex: getSensorHex(sid),
           text: parts.join(' \u00b7 '),
           kind: '',
@@ -2431,7 +2575,31 @@ function handleCalibStatus(msg) {
       const target = msg.target_captures ? `/${msg.target_captures}` : '';
       headline = `${tierLabel}: ${cap}${target} captured`;
       if (secs) headline += ` \u00b7 ${secs}`;
-      if (msg.capturing) headline += '. Move to a new spot.';
+      if (msg.capturing) {
+        if (lockedSet.size > 0) {
+          const unlockedWaiting = rows.filter((r) => !lockedSet.has(r.sensorId) && r.kind !== 'captured');
+          if (unlockedWaiting.length === 0) {
+            headline += '. Target captured - move to a new spot.';
+          } else {
+            headline += `. Hold still for ${unlockedWaiting.map((r) => getSensorLabel(r.sensorId)).join(', ')}, or move.`;
+          }
+        } else {
+          const capCount = rows.filter((r) => r.kind === 'captured').length;
+          const waiting = rows.filter((r) => r.kind !== 'captured').map((r) => r.label);
+          if (waiting.length === 0 && rows.length >= 2) {
+            headline += '. All cameras captured - move to a new spot.';
+          } else if (waiting.length > 0 && capCount >= 2) {
+            headline += `. ${capCount}/${rows.length} captured (hold still for ${waiting.join(', ')}, or move).`;
+          } else {
+            headline += '. Move to a new spot.';
+          }
+        }
+      } else {
+        const mismatched = rows.filter((r) => r.kind === 'warn').map((r) => getSensorLabel(r.sensorId));
+        if (mismatched.length > 0) {
+          headline += `. ${mismatched.join(', ')} mismatch - hold ball clear & steady.`;
+        }
+      }
     } else if (secs) {
       headline += ` \u00b7 ${secs}`;
     }
@@ -2466,10 +2634,22 @@ function handleCalibStatus(msg) {
       return;
     }
     calibCollecting = false;
+    syncCalibLocksUi();
+    if (Number.isFinite(msg.floor_y)) {
+      awaitingFloorSnapFrame = false;
+      floorSnapSeenSensors.clear();
+      if (engine) engine.resetFloorSnap();
+      hasFloorSnap = false;
+      drawer.setHasFloorSnap(false, state.source === 'live');
+    }
     const kept = Array.isArray(msg.kept) ? msg.kept : [];
+    const locked = Array.isArray(msg.locked) ? msg.locked : [];
     const unsolved = Array.isArray(msg.unsolved) ? msg.unsolved : [];
-    const rows = buildResidualRows(msg.sensors || {}, msg.ref ?? null, kept, unsolved);
+    const rows = buildResidualRows(msg.sensors || {}, msg.ref ?? null, kept, unsolved, locked);
     const notes = [];
+    if (locked.length > 0) {
+      notes.push(`Kept locked: ${locked.map((s) => `K${s}`).join(', ')}.`);
+    }
     if (kept.length > 0) {
       notes.push(`Kept prior alignment for ${kept.map((s) => `K${s}`).join(', ')}.`);
     }
@@ -2494,6 +2674,7 @@ function handleCalibStatus(msg) {
       if (!drawer.isOpen()) hud.showToast(text, 4000);
     } else {
       calibCollecting = false;
+      syncCalibLocksUi();
       drawer.setCalibDisplay({ text, tone: 'error', rows: [] });
     }
     return;
@@ -2502,6 +2683,7 @@ function handleCalibStatus(msg) {
   if (msg.state === 'cancelled') {
     if (engine) engine.setCalibBalls(null, radiusM, nowMs);
     calibCollecting = false;
+    syncCalibLocksUi();
     awaitingFloorSnapFrame = false;
     if (msg.tier === 'floor') {
       drawer.setFloorStatus('Floor leveling cancelled.');
@@ -2538,6 +2720,9 @@ function handleSkeleton(msg) {
       engine.setAvatarPose(joints);
       hasAppliedLiveAvatarPose = true;
     }
+    if (state.source === 'live' && avatarGuide.isActive()) {
+      avatarGuide.update(joints, now);
+    }
   }
 }
 
@@ -2555,7 +2740,12 @@ function handleRecordStatus(msg) {
     recordNote = `Saved ${name} (${dur} \u00b7 ${formatBytesMb(rec.bytes || 0)}).`;
     recordNoteTone = 'ok';
     drawer.clearTakeName();
-    if (!drawer.isOpen()) hud.showToast(`Saved ${name}`);
+    if (avatarGuide.isWaitingForSavedTake() && rec.id) {
+      avatarGuide.markFitting();
+      handleFitAvatar(String(rec.id));
+    } else if (!drawer.isOpen()) {
+      hud.showToast(`Saved ${name}`);
+    }
   } else {
     recordStatus = { state: 'idle' };
     if (recordNote === 'Starting recording...' || recordNote === 'Stopping recording...') {
@@ -3742,7 +3932,12 @@ function handleAvatarStatus(msg) {
     }
     const label = av ? (av.name || av.id) : 'avatar';
     avatarFitState = { fitting: false, note: detail || `Fitted ${label}.`, tone: 'ok' };
-    if (!drawer.isOpen()) hud.showToast(`Fitted ${label}`);
+    const fromGuide = avatarGuide.isActive();
+    if (fromGuide) avatarGuide.finish();
+    if (fromGuide && state.source === 'live' && state.avatarMode === 'off') {
+      setState({ avatarMode: 'hybrid' }, { fromUser: true });
+    }
+    if (!drawer.isOpen() || fromGuide) hud.showToast(`Fitted ${label}`);
     if (state.source === 'live' && state.avatarMode !== 'off') {
       void ensureActiveAvatarLoaded({ force: true });
     } else {
@@ -3752,9 +3947,64 @@ function handleAvatarStatus(msg) {
   }
 
   if (st === 'error') {
+    if (avatarGuide.isActive()) avatarGuide.finish();
     avatarFitState = { fitting: false, note: detail || 'Avatar fit failed.', tone: 'error' };
     syncAvatarUi();
   }
+}
+
+let lastGuideToastStage = '';
+let lastGuideToastMs = 0;
+
+const avatarGuide = new AvatarCaptureGuide({
+  onStartRecord: (takeName) => {
+    if (relay.getState() === 'connected') {
+      relay.recordStart(takeName);
+    }
+  },
+  onStopRecord: () => {
+    if (relay.getState() === 'connected') {
+      relay.recordStop();
+    }
+  },
+  onStateChange: ({ stage, hint, matched, overlay }) => {
+    if (engine) engine.setAvatarGuide(overlay);
+    const tone = stage === 'recording_hold' || stage === 'recording_turn' || matched ? 'ok' : '';
+    drawer.setAvatarGuideState({ active: stage !== 'idle', text: hint, tone });
+    const now = performance.now();
+    if (hint && (stage !== lastGuideToastStage || now - lastGuideToastMs > 2200)) {
+      lastGuideToastStage = stage;
+      lastGuideToastMs = now;
+      hud.showToast(hint, 2400);
+    }
+    if (stage === 'idle') {
+      lastGuideToastStage = '';
+    }
+  },
+});
+
+function toggleAvatarGuide() {
+  if (avatarGuide.isActive()) {
+    avatarGuide.cancel();
+    hud.showToast('Guided avatar capture cancelled.');
+    return;
+  }
+  if (state.source !== 'live' || relay.getState() !== 'connected') {
+    drawer.setAvatarGuideState({ active: false, text: 'Connect to the relay in Live mode first.', tone: 'warn' });
+    return;
+  }
+  if (!isBgSubtracted()) {
+    const msg = 'Capture Background (empty room) first so only your body is recorded.';
+    drawer.setAvatarGuideState({ active: false, text: msg, tone: 'warn' });
+    hud.showToast(msg, 3500);
+    return;
+  }
+  if (recordStatus.state === 'recording' || avatarFitState.fitting) {
+    drawer.setAvatarGuideState({ active: false, text: 'Finish current recording or fit first.', tone: 'warn' });
+    return;
+  }
+  const sensorCount = Math.max(activeSensors.length, seenLiveSensors.size, 1);
+  avatarGuide.start({ sensorCount });
 }
 
 function handleSelectAvatar(avatarId) {

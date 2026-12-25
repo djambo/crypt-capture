@@ -41,6 +41,122 @@ async function decompressZlibBuffer(buf) {
   throw new Error('DecompressionStream(deflate) is not supported in this environment');
 }
 
+const SRGB_TO_LIN = (() => {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    lut[i] = c <= 0.04045 ? (c / 12.92) : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  return lut;
+})();
+
+const LUMA_SAMPLE_SIZE = 32;
+const LUMA_INTERVAL_MS = 220;
+let _lumaCanvas = null;
+let _lumaCtx = null;
+const _lumaScratch = new Float32Array(LUMA_SAMPLE_SIZE * LUMA_SAMPLE_SIZE);
+const _rScratch = new Float32Array(LUMA_SAMPLE_SIZE * LUMA_SAMPLE_SIZE);
+const _gScratch = new Float32Array(LUMA_SAMPLE_SIZE * LUMA_SAMPLE_SIZE);
+const _bScratch = new Float32Array(LUMA_SAMPLE_SIZE * LUMA_SAMPLE_SIZE);
+const _lumaLastMs = new Map();
+
+function estimateFgColorStatsLocal(frame) {
+  if (!frame || frame.colorIrGray) return null;
+  const sid = frame.sensorId ?? 0;
+  const now = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+    ? performance.now()
+    : Date.now();
+  const prev = _lumaLastMs.get(sid) || 0;
+  if (prev > 0 && (now - prev) < LUMA_INTERVAL_MS) return null;
+
+  let n = 0;
+  if (frame.colorBitmap && typeof OffscreenCanvas === 'function') {
+    try {
+      if (!_lumaCanvas) {
+        _lumaCanvas = new OffscreenCanvas(LUMA_SAMPLE_SIZE, LUMA_SAMPLE_SIZE);
+        _lumaCtx = _lumaCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (_lumaCtx) {
+        _lumaCtx.clearRect(0, 0, LUMA_SAMPLE_SIZE, LUMA_SAMPLE_SIZE);
+        _lumaCtx.drawImage(frame.colorBitmap, 0, 0, LUMA_SAMPLE_SIZE, LUMA_SAMPLE_SIZE);
+        const data = _lumaCtx.getImageData(0, 0, LUMA_SAMPLE_SIZE, LUMA_SAMPLE_SIZE).data;
+        const S = LUMA_SAMPLE_SIZE;
+        const cIdx = [0, (S - 1) * 4, (S - 1) * S * 4, (S * S - 1) * 4];
+        let hasPadBg = false;
+        let bgR = 0, bgG = 0, bgB = 0;
+        for (let a = 0; a < 4 && !hasPadBg; a++) {
+          const ia = cIdx[a];
+          const ar = data[ia], ag = data[ia + 1], ab = data[ia + 2];
+          let matches = 0;
+          for (let b = 0; b < 4; b++) {
+            const ib = cIdx[b];
+            if (Math.abs(data[ib] - ar) + Math.abs(data[ib + 1] - ag) + Math.abs(data[ib + 2] - ab) <= 18) {
+              matches++;
+            }
+          }
+          if (matches >= 2) {
+            hasPadBg = true;
+            bgR = ar; bgG = ag; bgB = ab;
+          }
+        }
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          if (r <= 14 && g <= 14 && b <= 14) continue;
+          if (hasPadBg && Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) <= 24) continue;
+          const lr = SRGB_TO_LIN[r];
+          const lg = SRGB_TO_LIN[g];
+          const lb = SRGB_TO_LIN[b];
+          const y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+          if (y > 0.004 && y < 0.92) {
+            _lumaScratch[n] = y;
+            _rScratch[n] = lr;
+            _gScratch[n] = lg;
+            _bScratch[n] = lb;
+            n++;
+          }
+        }
+      }
+    } catch {
+      n = 0;
+    }
+  } else if (frame.rgb && frame.rgb.length >= 60) {
+    const count = Math.floor(frame.rgb.length / 3);
+    const step = Math.max(1, Math.floor(count / 512));
+    for (let i = 0; i < count && n < _lumaScratch.length; i += step) {
+      const i3 = i * 3;
+      const r = frame.rgb[i3];
+      const g = frame.rgb[i3 + 1];
+      const b = frame.rgb[i3 + 2];
+      if (r <= 14 && g <= 14 && b <= 14) continue;
+      const lr = SRGB_TO_LIN[r];
+      const lg = SRGB_TO_LIN[g];
+      const lb = SRGB_TO_LIN[b];
+      const y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+      if (y > 0.004 && y < 0.92) {
+        _lumaScratch[n] = y;
+        _rScratch[n] = lr;
+        _gScratch[n] = lg;
+        _bScratch[n] = lb;
+        n++;
+      }
+    }
+  }
+
+  _lumaLastMs.set(sid, now);
+  if (n < 20) return null;
+  const idx = Math.min(n - 1, Math.floor(n * 0.75));
+  const ys = _lumaScratch.subarray(0, n); ys.sort();
+  const rs = _rScratch.subarray(0, n); rs.sort();
+  const gs = _gScratch.subarray(0, n); gs.sort();
+  const bs = _bScratch.subarray(0, n); bs.sort();
+  return {
+    luma: ys[idx],
+    rgb: [rs[idx], gs[idx], bs[idx]],
+  };
+}
+
 async function decodeCpv4FrameLocal(arrayBuffer, byteOffset = 0, byteLength = undefined) {
   const frame = parseFrame(arrayBuffer, byteOffset, byteLength, { copy: true, decodeDepth: true });
   if (!frame || frame.magic !== 'CPV4') return null;
@@ -70,6 +186,11 @@ async function decodeCpv4FrameLocal(arrayBuffer, byteOffset = 0, byteLength = un
   frame.colorBitmap = colorBitmap;
   if (frame.texture && texBitmap) {
     frame.texture.bitmap = texBitmap;
+  }
+  const colorStats = estimateFgColorStatsLocal(frame);
+  if (colorStats && colorStats.luma > 0) {
+    frame.fgLuma = colorStats.luma;
+    frame.fgRgb = colorStats.rgb;
   }
   // Drop raw compressed depth bytes after decode to avoid extra transfer/memory.
   frame.depthBytes = null;
