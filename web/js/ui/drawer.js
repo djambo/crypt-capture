@@ -414,6 +414,10 @@ export function createDrawer(callbacks = {}) {
   const rigDemoNote = $('rigDemoNote');
   const camerasEmpty = $('camerasEmpty');
   const camerasList = $('camerasList');
+  const rigSyncActions = $('rigSyncActions');
+  const btnSyncRestartRig = $('btnSyncRestartRig');
+  const btnSyncRebootRig = $('btnSyncRebootRig');
+  const syncRestartNote = $('syncRestartNote');
   const sectionBackground = $('sectionBackground');
   const btnCaptureBg = $('btnCaptureBg');
   const btnClearBg = $('btnClearBg');
@@ -998,6 +1002,25 @@ export function createDrawer(callbacks = {}) {
       }
     }
   });
+
+  let disarmSyncReboot = () => {};
+  if (btnSyncRestartRig) {
+    btnSyncRestartRig.addEventListener('click', () => {
+      if (!btnSyncRestartRig.disabled && callbacks.onSyncRestartRig) {
+        callbacks.onSyncRestartRig('restart');
+      }
+    });
+  }
+  if (btnSyncRebootRig) {
+    disarmSyncReboot = attachTwoStepConfirm(
+      btnSyncRebootRig,
+      'Sync Reboot',
+      'Confirm Reboot?',
+      () => {
+        if (callbacks.onSyncRestartRig) callbacks.onSyncRestartRig('reboot');
+      }
+    );
+  }
 
   btnCaptureBg.addEventListener('click', () => {
     if (callbacks.onCaptureBg) callbacks.onCaptureBg();
@@ -2001,8 +2024,9 @@ export function createDrawer(callbacks = {}) {
       }
       if (!isLive && Number.isFinite(item.syncDelayUsec)) {
         resParts.push(formatSyncOffset(item.syncDelayUsec));
-      } else if (isLive && item.magic) {
-        resParts.push(item.magic);
+      } else if (isLive) {
+        if (item.syncRoleLabel) resParts.push(item.syncRoleLabel);
+        if (item.magic) resParts.push(item.magic);
       }
       const resText = resParts.length > 0 ? resParts.join(' \u00b7 ') : '--';
       if (row.resEl.textContent !== resText) row.resEl.textContent = resText;
@@ -2050,6 +2074,30 @@ export function createDrawer(callbacks = {}) {
 
     camerasEmpty.hidden = camRows.size > 0;
     camerasEmpty.textContent = isLive ? 'Waiting for sensors...' : 'No demo sensors loaded.';
+  }
+
+  function setSyncRestartState({
+    visible = false,
+    connected = false,
+    busy = false,
+    text = '',
+    tone = '',
+  } = {}) {
+    if (rigSyncActions) {
+      rigSyncActions.hidden = !visible;
+    }
+    const disabled = !connected || busy;
+    if (btnSyncRestartRig) {
+      btnSyncRestartRig.disabled = disabled;
+      btnSyncRestartRig.textContent = busy ? 'Syncing Rig...' : 'Sync Restart Rig';
+    }
+    if (btnSyncRebootRig) {
+      btnSyncRebootRig.disabled = disabled;
+      if (disabled) disarmSyncReboot();
+    }
+    if (syncRestartNote) {
+      setNoteEl(syncRestartNote, visible ? (text || '') : '', tone);
+    }
   }
 
   function setDemoAccuracy({
@@ -2708,6 +2756,7 @@ export function createDrawer(callbacks = {}) {
     setLiveSettings,
     setBackgroundStatus,
     setCameras,
+    setSyncRestartState,
     setDemoAccuracy,
     getBallRadiusMeters,
     setHasFloorSnap,

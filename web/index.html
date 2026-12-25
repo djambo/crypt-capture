@@ -874,6 +874,11 @@
           <div id="lblCameras" class="ctrl-label">Cameras</div>
           <p id="camerasEmpty" class="hint-text" hidden>Waiting for sensors...</p>
           <div id="camerasList" class="entity-list" aria-labelledby="lblCameras"></div>
+          <div id="rigSyncActions" class="btn-row" hidden>
+            <button type="button" id="btnSyncRestartRig" class="opt-btn action-btn btn-row__grow" title="Smart hardware-sync restart: restarts Subordinate cameras first so they arm on SYNC IN, then restarts Master last to lock all cameras at 30 fps.">Sync Restart Rig</button>
+            <button type="button" id="btnSyncRebootRig" class="opt-btn opt-btn--danger" title="Smart hardware-sync reboot: reboots Subordinate Jetsons first, then Master last.">Sync Reboot</button>
+          </div>
+          <p id="syncRestartNote" class="status-note" hidden></p>
         </section>
 
         <section id="sectionBackground" class="ctrl-section ctrl-stack" hidden>

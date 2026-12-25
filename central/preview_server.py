@@ -117,7 +117,7 @@ _RELAY_COMMANDS = (
     "delete_recording",
     "set_enhance", "spawn_branch", "clear_branches",
     "list_avatars", "fit_avatar", "select_avatar", "delete_avatar",
-    "set_client_tier",
+    "set_client_tier", "sync_restart_rig",
 )
 
 RIG_CALIB_POLL_S = 1.0        # how often rig_calib.json mtime is checked
@@ -145,6 +145,9 @@ _STATUS_EVENT_NAMES = {
     1: "bg_captured",
     2: "restarting",
     3: "rebooting",
+    4: "sync_standalone",
+    5: "sync_master",
+    6: "sync_sub",
 }
 
 
@@ -237,6 +240,10 @@ class PreviewServer:
         # Durable per-sensor node status (only bg_captured); transient events
         # (connected/disconnected/restarting/rebooting) are never stored here.
         self._node_status = {}
+        # Active per-sensor wired-sync role reported by nodes ("master", "sub",
+        # "standalone"); cleared on disconnect.
+        self._node_sync_role = {}
+        self._sync_restart_active = False
         self.frames_relayed = 0
 
         # Rig extrinsics (docs/rig_calibration.md).
@@ -434,11 +441,15 @@ class PreviewServer:
             for conn_sids in self._node_sensors.values():
                 sids.update(conn_sids)
             settings = copy.deepcopy(self._latched_settings)
+            sync_roles = {str(k): v for k, v in sorted(self._node_sync_role.items())}
+            sync_restart_active = bool(self._sync_restart_active)
         return {
             "type": "relay_state",
             "wire": self.wire_format,
             "sensors": sorted(sids),
             "settings": settings,
+            "sync_roles": sync_roles,
+            "sync_restart_active": sync_restart_active,
         }
 
     def _latch_command(self, cmd):
@@ -607,6 +618,8 @@ class PreviewServer:
                 self._on_delete_avatar(cmd)
             elif name == "set_client_tier":
                 self._on_set_client_tier(cmd, conn)
+            elif name == "sync_restart_rig":
+                self._on_sync_restart_rig(cmd, conn)
             else:
                 self._start_calibration(cmd)
             return
@@ -1312,6 +1325,7 @@ class PreviewServer:
                     still.update(s)
                 disconnected = sorted(gone - still)
         for sid in disconnected:
+            self._node_sync_role.pop(sid, None)
             self._skeleton_fuser.drop_sensor(sid)
             self._broadcast_text({"type": "node_status", "sensor": sid,
                                   "event": "disconnected"})
@@ -1548,9 +1562,18 @@ class PreviewServer:
             # Only durable bg_captured is cached for replay to new viewers.
             if event == "bg_captured":
                 self._node_status[sid] = event
+            sync_role_changed = False
+            if event in ("sync_standalone", "sync_master", "sync_sub"):
+                role = event[5:]
+                with self._lock:
+                    if self._node_sync_role.get(sid) != role:
+                        self._node_sync_role[sid] = role
+                        sync_role_changed = True
             print("[preview] sensor %d status: %s" % (sid, event))
             self._broadcast_text({"type": "node_status", "sensor": sid,
                                   "event": event})
+            if sync_role_changed:
+                self._broadcast_text(self._relay_state_message())
 
     def _take_texture(self, sensor_id, frame_id):
         """Pick the buffered JPEG whose capture frame_id is nearest `frame_id`,
@@ -1569,6 +1592,200 @@ class PreviewServer:
         return best_tex
 
     _auto_exposure_wakeup_delay = 0.35
+    _sync_restart_disconnect_timeout = 6.0
+    _sync_restart_arm_delay = 9.0
+    _sync_restart_reboot_arm_delay = 55.0
+    _sync_restart_reconnect_timeout = 35.0
+    _sync_restart_reboot_reconnect_timeout = 120.0
+
+    def _pick_sync_restart_plan(self, sids, explicit_master=None):
+        """Partition connected `sids` into `(sub_sids, master_sid)` so
+        subordinates always restart and arm on SYNC IN before the master."""
+        ordered = sorted(set(int(s) for s in sids))
+        if not ordered:
+            return [], None
+        master_sid = None
+        if explicit_master is not None:
+            try:
+                cand = int(explicit_master)
+                if cand in ordered:
+                    master_sid = cand
+            except (TypeError, ValueError):
+                pass
+        if master_sid is None:
+            with self._lock:
+                roles = dict(self._node_sync_role)
+            for sid in ordered:
+                if roles.get(sid) == "master":
+                    master_sid = sid
+                    break
+        if master_sid is None:
+            master_sid = ordered[0]
+        subs = [sid for sid in ordered if sid != master_sid]
+        return subs, master_sid
+
+    def _on_sync_restart_rig(self, cmd, conn=None):
+        """Smart hardware-sync restart/reboot orchestrator:
+          1. Restart/reboot all Subordinate nodes first so they pull latest code
+             and arm in SUBORDINATE mode waiting on SYNC IN.
+          2. Wait for subordinates to disconnect + arm.
+          3. Restart/reboot the Master node last so its initial hardware trigger
+             pulse locks all subordinates simultaneously at 30 fps.
+        """
+        action = str(cmd.get("action") or "restart").lower()
+        if action not in ("restart", "reboot"):
+            action = "restart"
+        sids = self._connected_sensors()
+        if not sids:
+            self._broadcast_text({
+                "type": "sync_restart_status",
+                "state": "error",
+                "action": action,
+                "message": "No connected sensors to restart.",
+            })
+            return
+        with self._lock:
+            if self._sync_restart_active:
+                self._broadcast_text({
+                    "type": "sync_restart_status",
+                    "state": "busy",
+                    "action": action,
+                    "message": "Sync restart already in progress...",
+                })
+                return
+            self._sync_restart_active = True
+        sub_sids, master_sid = self._pick_sync_restart_plan(
+            sids, explicit_master=cmd.get("master"))
+        self._broadcast_text(self._relay_state_message())
+        threading.Thread(
+            target=self._sync_restart_worker,
+            args=(action, sub_sids, master_sid),
+            daemon=True,
+        ).start()
+
+    def _sync_restart_worker(self, action, sub_sids, master_sid):
+        verb = "Rebooting" if action == "reboot" else "Restarting"
+        verb_l = "reboot" if action == "reboot" else "restart"
+        try:
+            if sub_sids:
+                sub_lbl = ", ".join("K%d" % s for s in sub_sids)
+                msg = ("%s subordinates (%s) first so they arm on SYNC IN..."
+                       % (verb, sub_lbl))
+                print("[preview] sync_%s: %s" % (verb_l, msg))
+                self._broadcast_text({
+                    "type": "sync_restart_status",
+                    "state": "restarting_subs",
+                    "action": action,
+                    "master": master_sid,
+                    "subs": list(sub_sids),
+                    "message": msg,
+                })
+                for sid in sub_sids:
+                    self.send_to_nodes({
+                        "cmd": "node_admin",
+                        "action": action,
+                        "sensor": int(sid),
+                    })
+                # Wait for subordinates to actually disconnect before counting
+                # their arming window.
+                disc_to = (20.0 if action == "reboot"
+                           else float(self._sync_restart_disconnect_timeout))
+                t_disc = time.monotonic() + max(0.0, disc_to)
+                while time.monotonic() < t_disc:
+                    cur = set(self._connected_sensors())
+                    if all(s not in cur for s in sub_sids):
+                        break
+                    time.sleep(0.05)
+                arm_s = float(self._sync_restart_reboot_arm_delay
+                              if action == "reboot"
+                              else self._sync_restart_arm_delay)
+                if arm_s > 0.0:
+                    arm_msg = ("Waiting %.0fs for subordinates (%s) to arm "
+                               "before triggering K%d master..."
+                               % (arm_s, sub_lbl, master_sid))
+                    print("[preview] sync_%s: %s" % (verb_l, arm_msg))
+                    self._broadcast_text({
+                        "type": "sync_restart_status",
+                        "state": "arming_subs",
+                        "action": action,
+                        "master": master_sid,
+                        "subs": list(sub_sids),
+                        "message": arm_msg,
+                    })
+                    time.sleep(arm_s)
+
+            if master_sid is not None:
+                m_msg = ("%s master K%d last to lock hardware sync..."
+                         % (verb, master_sid))
+                print("[preview] sync_%s: %s" % (verb_l, m_msg))
+                self._broadcast_text({
+                    "type": "sync_restart_status",
+                    "state": "restarting_master",
+                    "action": action,
+                    "master": master_sid,
+                    "subs": list(sub_sids),
+                    "message": m_msg,
+                })
+                self.send_to_nodes({
+                    "cmd": "node_admin",
+                    "action": action,
+                    "sensor": int(master_sid),
+                })
+
+            # Wait briefly for master to drop and then all sensors to rejoin.
+            target = sorted(set(sub_sids + ([master_sid] if master_sid is not None else [])))
+            reconn_to = float(self._sync_restart_reboot_reconnect_timeout
+                              if action == "reboot"
+                              else self._sync_restart_reconnect_timeout)
+            # First give master up to 5 s to disconnect so we don't declare done
+            # before master even exited.
+            if master_sid is not None and reconn_to > 0.0:
+                t_md = time.monotonic() + min(5.0, reconn_to * 0.25)
+                while time.monotonic() < t_md:
+                    if master_sid not in self._connected_sensors():
+                        break
+                    time.sleep(0.05)
+            t_end = time.monotonic() + max(0.0, reconn_to)
+            while time.monotonic() < t_end:
+                cur = set(self._connected_sensors())
+                with self._lock:
+                    roles = dict(self._node_sync_role)
+                if all(s in cur for s in target) and (
+                        len(target) <= 1 or all(s in roles for s in target)):
+                    break
+                time.sleep(0.1)
+
+            with self._lock:
+                roles = dict(self._node_sync_role)
+            cur = set(self._connected_sensors())
+            locked = (len(target) > 1
+                      and all(s in cur for s in target)
+                      and any(roles.get(s) == "master" for s in target)
+                      and sum(1 for s in target if roles.get(s) == "sub") >= len(target) - 1)
+            role_summary = ", ".join(
+                "K%d %s" % (s, roles.get(s, "online" if s in cur else "offline"))
+                for s in target)
+            if locked:
+                done_msg = "Hardware sync locked (%s)." % role_summary
+            elif all(s in cur for s in target):
+                done_msg = "All sensors back online (%s)." % role_summary
+            else:
+                done_msg = "Sync %s finished (%s)." % (verb_l, role_summary)
+            print("[preview] sync_%s: %s" % (verb_l, done_msg))
+            self._broadcast_text({
+                "type": "sync_restart_status",
+                "state": "done",
+                "locked": bool(locked),
+                "action": action,
+                "master": master_sid,
+                "subs": list(sub_sids),
+                "roles": {str(k): v for k, v in sorted(roles.items())},
+                "message": done_msg,
+            })
+        finally:
+            with self._lock:
+                self._sync_restart_active = False
+            self._broadcast_text(self._relay_state_message())
 
     def _wakeup_node_exposure(self, conn, addr):
         """Work around the Azure Kinect Linux/UVC dark-on-connect ISP quirk by

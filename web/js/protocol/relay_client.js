@@ -164,6 +164,7 @@ export class RelayClient {
     this._onAvatars = cfg.onAvatars || null;
     this._onAvatarStatus = cfg.onAvatarStatus || null;
     this._onNodeStatus = cfg.onNodeStatus || null;
+    this._onSyncRestartStatus = cfg.onSyncRestartStatus || null;
     this._onRelayState = cfg.onRelayState || null;
     this._onXrPose = cfg.onXrPose || null;
     this._onMotionBranch = cfg.onMotionBranch || null;
@@ -792,6 +793,9 @@ export class RelayClient {
       case 'node_status':
         if (this._onNodeStatus) this._onNodeStatus(msg);
         break;
+      case 'sync_restart_status':
+        if (this._onSyncRestartStatus) this._onSyncRestartStatus(msg);
+        break;
       case 'relay_state':
         if (this._onRelayState) this._onRelayState(msg);
         break;
@@ -979,6 +983,13 @@ export class RelayClient {
     const cmd = { cmd: 'node_admin', action };
     if (sensor !== undefined && sensor !== null) cmd.sensor = sensor;
     return this.send(cmd, opts);
+  }
+
+  syncRestartRig(action = 'restart', opts) {
+    return this.send(
+      { cmd: 'sync_restart_rig', action: action === 'reboot' ? 'reboot' : 'restart' },
+      opts
+    );
   }
 
   calibrateRough(seconds = 10, extra = {}, opts = {}) {

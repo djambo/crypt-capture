@@ -60,7 +60,9 @@ from protocol import control, discovery, rvl
 from protocol.frame import (Frame, encode_calib, encode_imu, encode_extrinsic,
                             encode_pose, encode_color_calib, encode_texture,
                             encode_status, STATUS_BG_CAPTURED,
-                            STATUS_ADMIN_RESTARTING, STATUS_ADMIN_REBOOTING)
+                            STATUS_ADMIN_RESTARTING, STATUS_ADMIN_REBOOTING,
+                            STATUS_SYNC_STANDALONE, STATUS_SYNC_MASTER,
+                            STATUS_SYNC_SUB)
 from node import camera_modes
 
 
@@ -406,7 +408,8 @@ def _is_timeout_exc(exc):
     return ("timeout" in cname) or ("timeout" in msg) or ("timed out" in msg)
 
 
-def _start_camera(cfg, sync_state, sensor_id, sync_timeout):
+def _start_camera(cfg, sync_state, sensor_id, sync_timeout,
+                  master_start_delay=0.0):
     """Open + start the Kinect, auto-detecting wired sync when `mode == "auto"`
     and falling back to STANDALONE if a wired-sync mode can't start (missing
     3.5 mm sync cable jack) or can't produce frames within `sync_timeout`.
@@ -417,7 +420,9 @@ def _start_camera(cfg, sync_state, sensor_id, sync_timeout):
     IS plugged in without the master running yet, `get_capture()` blocks until
     the master starts emitting pulses. Probing in responsive 2 s chunks up to
     `sync_timeout` lets subordinates survive out-of-order boots cleanly while
-    still falling back to STANDALONE on a lone bench-test camera.
+    still falling back to STANDALONE on a lone bench-test camera. When running
+    as `master`, `master_start_delay` (seconds) lets simultaneously booting
+    subordinates arm on SYNC IN before the master emits its first trigger pulse.
 
     `sync_state` = {"mode": <standalone|master|sub|auto>, "delay": sub_delay_us}.
     Mutated in place with the resolved/latched mode and delay so live restarts
@@ -441,6 +446,13 @@ def _start_camera(cfg, sync_state, sensor_id, sync_timeout):
         k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
         k4a.start()
         return k4a
+
+    if mode == "master" and master_start_delay and float(master_start_delay) > 0.0:
+        wait_s = float(master_start_delay)
+        print("sensor %d: wired sync 'master' -- waiting %.1fs for "
+              "subordinates to arm before sending sync pulses..."
+              % (sensor_id, wait_s))
+        time.sleep(wait_s)
 
     k4a = None
     timeout_s = max(0.1, float(sync_timeout))
@@ -1186,7 +1198,7 @@ def run(host, port, sensor_id, frames,
         pose_gate=0.35, pose_smooth=True, pose_joints="minimal",
         pose_trt=False, exposure=None, powerline=None, setup_fps=0.0,
         color_jpeg_quality=80, sync_timeout=45.0, texture_max_dim=960,
-        rotation="auto"):
+        rotation="auto", master_start_delay=8.0):
     # --host auto: find the central relay by broadcasting for its rig id, so a
     # changing DHCP IP on the central laptop doesn't need reconfiguring here. On
     # failure we exit (nonzero) and let systemd relaunch us to try again.
@@ -1247,7 +1259,8 @@ def run(host, port, sensor_id, frames,
     # synced camera has to fall back to STANDALONE (so live restarts below stay
     # standalone instead of hanging on the missing master again).
     sync_state = {"mode": sync, "delay": sub_delay_us}
-    k4a = _start_camera(cfg, sync_state, sensor_id, sync_timeout)
+    k4a = _start_camera(cfg, sync_state, sensor_id, sync_timeout,
+                        master_start_delay=master_start_delay)
     _apply_color_controls(k4a, exposure, powerline, sensor_id, wakeup_auto=True)
     sock = socket.create_connection((host, port))
     _configure_tcp_socket(sock)
@@ -1678,7 +1691,8 @@ def run(host, port, sensor_id, frames,
             if do_reconfig:
                 if do_restart:
                     k4a.stop()
-                    k4a = _start_camera(cur, sync_state, sensor_id, sync_timeout)
+                    k4a = _start_camera(cur, sync_state, sensor_id, sync_timeout,
+                                        master_start_delay=min(2.5, float(master_start_delay)))
                     # A restart resets the colour controls and HW timestamp.
                     _apply_color_controls(
                         k4a, cur_cc["exposure"], cur_cc["powerline"], sensor_id,
@@ -1762,6 +1776,13 @@ def run(host, port, sensor_id, frames,
                 # frame as color_to_depth (no tilt/shift when switching align).
                 R, t = _grid_to_depth_extrinsic(k4a, align)
                 send_q.put_ctrl(encode_extrinsic(sensor_id, R, t))
+                # Report active wired-sync role (master / sub / standalone) so
+                # the relay & viewer know whether hardware sync actually locked.
+                _sync_ev = {
+                    "master": STATUS_SYNC_MASTER,
+                    "sub": STATUS_SYNC_SUB,
+                }.get(sync_state["mode"], STATUS_SYNC_STANDALONE)
+                send_q.put_ctrl(encode_status(sensor_id, _sync_ev))
                 # Initial orientation: a gravity (down) vector from the IMU, sent
                 # once per (re)connect/reconfig alongside the intrinsics so the
                 # relay/viewer can level the cloud to the floor. The raw accel is
@@ -1967,6 +1988,10 @@ def main():
                          "lets you power on just one camera for a bench test "
                          "and still get a stream. Generous by default so a "
                          "slow-booting master isn't dropped on a real rig")
+    ap.add_argument("--master-start-delay", type=float, default=8.0,
+                    help="seconds a wired-sync MASTER waits before starting "
+                         "cameras on boot so simultaneously booting "
+                         "subordinates finish arming on SYNC IN first")
     ap.add_argument("--preview-stride", type=int, default=1,
                     help="downsample the streamed cloud by this factor on the node "
                          "(2 = quarter the points; recommended for live preview)")
@@ -2096,7 +2121,8 @@ def main():
         color_jpeg_quality=args.color_jpeg_quality,
         sync_timeout=args.sync_timeout,
         texture_max_dim=args.texture_max_dim,
-        rotation=args.rotation)
+        rotation=args.rotation,
+        master_start_delay=args.master_start_delay)
 
 
 if __name__ == "__main__":

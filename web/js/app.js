@@ -226,6 +226,10 @@ const relayConnectedSensors = new Set(); // sids from relay_state / node_status
 const seenLiveSensors = new Set(); // sids that delivered live frames
 const bgAcked = new Set(); // sids that acked node_status bg_captured
 const adminState = new Map(); // sid -> { phase, label, detail, tone, expand, timer }
+const sensorSyncRoles = new Map(); // sid -> 'master' | 'sub' | 'standalone'
+let syncRestartBusy = false;
+let syncRestartText = '';
+let syncRestartTone = '';
 
 let liveSettings = {
   bgMargin: 60,
@@ -500,6 +504,7 @@ const drawer = createDrawer({
   onRelayConnect: (url) => connectRelay(url, { switchToLive: true }),
   onToggleSensor: (sid) => toggleSensor(sid),
   onNodeAdmin: (sid, action) => sendNodeAdmin(sid, action),
+  onSyncRestartRig: (action) => sendSyncRestartRig(action),
   onCaptureBg: () => handleCaptureBgClick(),
   onClearBg: () => clearBackground(),
   onBgMarginChange: (mm) => {
@@ -659,6 +664,7 @@ const relay = new RelayClient(
     onAvatars: handleAvatars,
     onAvatarStatus: handleAvatarStatus,
     onNodeStatus: handleNodeStatus,
+    onSyncRestartStatus: handleSyncRestartStatus,
     onRelayState: handleRelayStateMsg,
     onXrPose: handleXrPose,
     onMotionBranch: handleMotionBranch,
@@ -864,6 +870,7 @@ function syncCamerasUi() {
       offline: false,
     }));
     drawer.setCameras(items, { isLive: false, connected: false });
+    drawer.setSyncRestartState({ visible: false, connected: false, busy: false });
     syncCalibLocksUi();
     return;
   }
@@ -898,6 +905,15 @@ function syncCamerasUi() {
     const expandAdmin = Boolean(adm && adm.expand);
     if (adm && adm.expand) adm.expand = false;
 
+    const syncRole = sensorSyncRoles.get(sid) || '';
+    const syncRoleLabel = syncRole === 'master'
+      ? 'Master'
+      : syncRole === 'sub'
+        ? 'Sync Sub'
+        : syncRole === 'standalone'
+          ? 'Standalone'
+          : '';
+
     return {
       sensorId: sid,
       slotIndex: s ? s.slotIndex : sid,
@@ -906,6 +922,7 @@ function syncCamerasUi() {
       visible: s ? s.visible !== false : true,
       width: (s && s.width) || (calib && calib.depth.w) || 0,
       height: (s && s.height) || (calib && calib.depth.h) || 0,
+      syncRoleLabel,
       magic: rStat ? rStat.lastMagic : '',
       fps: rStat ? rStat.fps : 0,
       statusText,
@@ -918,6 +935,13 @@ function syncCamerasUi() {
   });
 
   drawer.setCameras(items, { isLive: true, connected: connState === 'connected' });
+  drawer.setSyncRestartState({
+    visible: isLive && (sortedIds.length > 0 || syncRestartBusy),
+    connected: connState === 'connected',
+    busy: syncRestartBusy,
+    text: syncRestartText,
+    tone: syncRestartTone,
+  });
   syncCalibLocksUi();
 }
 
@@ -1635,6 +1659,45 @@ function sendNodeAdmin(sid, action) {
     tone: 'warn',
     expand: true,
   });
+  syncCamerasUi();
+}
+
+function sendSyncRestartRig(action = 'restart') {
+  if (relay.getState() !== 'connected' || syncRestartBusy) return;
+  const sent = relay.syncRestartRig(action);
+  if (!sent) return;
+  syncRestartBusy = true;
+  syncRestartText = action === 'reboot'
+    ? 'Starting smart sync reboot (subordinates first, master last)...'
+    : 'Starting smart sync restart (subordinates first, master last)...';
+  syncRestartTone = 'warn';
+  syncCamerasUi();
+}
+
+function handleSyncRestartStatus(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const st = String(msg.state || '');
+  if (msg.roles && typeof msg.roles === 'object') {
+    for (const [k, v] of Object.entries(msg.roles)) {
+      const sid = Number(k);
+      if (Number.isFinite(sid) && typeof v === 'string' && v) {
+        sensorSyncRoles.set(sid, v);
+      }
+    }
+  }
+  if (st === 'restarting_subs' || st === 'arming_subs' || st === 'restarting_master' || st === 'busy') {
+    syncRestartBusy = true;
+    syncRestartText = msg.message || 'Sync restart in progress...';
+    syncRestartTone = 'warn';
+  } else if (st === 'done') {
+    syncRestartBusy = false;
+    syncRestartText = msg.message || 'Sync restart complete.';
+    syncRestartTone = msg.locked ? 'ok' : 'warn';
+  } else if (st === 'error') {
+    syncRestartBusy = false;
+    syncRestartText = msg.message || 'Sync restart failed.';
+    syncRestartTone = 'warn';
+  }
   syncCamerasUi();
 }
 
@@ -2792,6 +2855,9 @@ function handleNodeStatus(msg) {
       expand: true,
     });
     syncCamerasUi();
+  } else if (msg.event === 'sync_master' || msg.event === 'sync_sub' || msg.event === 'sync_standalone') {
+    sensorSyncRoles.set(sid, msg.event.slice(5));
+    syncCamerasUi();
   } else if (msg.event === 'connected') {
     relayConnectedSensors.add(sid);
     syncCamerasUi();
@@ -2799,6 +2865,7 @@ function handleNodeStatus(msg) {
   } else if (msg.event === 'disconnected') {
     relayConnectedSensors.delete(sid);
     seenLiveSensors.delete(sid);
+    sensorSyncRoles.delete(sid);
     const adm = adminState.get(sid);
     if (adm && adm.phase === 'sent') {
       adm.phase = 'down';
@@ -2826,6 +2893,18 @@ function handleRelayStateMsg(msg) {
       const sid = Number(s);
       if (Number.isFinite(sid)) relayConnectedSensors.add(sid);
     }
+  }
+  if (msg.sync_roles && typeof msg.sync_roles === 'object') {
+    sensorSyncRoles.clear();
+    for (const [k, v] of Object.entries(msg.sync_roles)) {
+      const sid = Number(k);
+      if (Number.isFinite(sid) && typeof v === 'string' && v) {
+        sensorSyncRoles.set(sid, v);
+      }
+    }
+  }
+  if (typeof msg.sync_restart_active === 'boolean') {
+    syncRestartBusy = msg.sync_restart_active;
   }
 
   const settings = msg.settings && typeof msg.settings === 'object' ? msg.settings : {};

@@ -707,6 +707,60 @@ def test_color_controls_auto_wakeup_node_and_server():
     print("Manual->Auto exposure wake-up (node + server): OK")
 
 
+def test_sync_restart_rig_ordering_and_role_reporting():
+    """Verify PreviewServer smart sync_restart_rig always restarts Subordinates
+    first, waits for disconnect + arming, and restarts Master last, and tracks
+    STATUS_SYNC_* role reports cleanly."""
+    from central.preview_server import PreviewServer
+    from protocol import frame as PF
+
+    srv = PreviewServer(rig_calib=None, scene_sync=False)
+    srv._sync_restart_disconnect_timeout = 0.05
+    srv._sync_restart_arm_delay = 0.05
+    srv._sync_restart_reconnect_timeout = 0.15
+
+    # Register 3 fake node connections with sensor 2 reported as master!
+    conns = {0: object(), 1: object(), 2: object()}
+    with srv._lock:
+        for sid, c in conns.items():
+            srv._nodes.append(c)
+            srv._node_sensors[c] = {sid}
+    srv._handle_node_control("status", {"sensor_id": 0, "event": PF.STATUS_SYNC_SUB})
+    srv._handle_node_control("status", {"sensor_id": 1, "event": PF.STATUS_SYNC_SUB})
+    srv._handle_node_control("status", {"sensor_id": 2, "event": PF.STATUS_SYNC_MASTER})
+
+    rs = srv._relay_state_message()
+    assert rs["sync_roles"] == {"0": "sub", "1": "sub", "2": "master"}, rs
+
+    sent_cmds = []
+    broadcasts = []
+
+    def fake_send_to_nodes(cmd):
+        sent_cmds.append(dict(cmd))
+        # Simulate targeted node disconnecting on restart.
+        sid = cmd.get("sensor")
+        if sid in conns:
+            with srv._lock:
+                srv._node_sensors[conns[sid]] = set()
+        return 1
+
+    srv.send_to_nodes = fake_send_to_nodes
+    srv._broadcast_text = lambda obj: broadcasts.append(dict(obj))
+
+    subs, master = srv._pick_sync_restart_plan([0, 1, 2])
+    assert master == 2 and subs == [0, 1], (subs, master)
+
+    # Run synchronously via worker to assert deterministic ordering.
+    srv._sync_restart_active = True
+    srv._sync_restart_worker("restart", subs, master)
+    order = [c["sensor"] for c in sent_cmds if c.get("cmd") == "node_admin"]
+    assert order == [0, 1, 2], "subordinates must restart before master: %r" % (order,)
+    states = [m.get("state") for m in broadcasts if m.get("type") == "sync_restart_status"]
+    assert states == ["restarting_subs", "arming_subs", "restarting_master", "done"], states
+    assert srv._sync_restart_active is False
+    print("Smart sync_restart_rig ordering & sync role reporting: OK")
+
+
 def test_python36_ast_safety():
     """Every file in node/*.py and protocol/*.py must parse cleanly as
     Python 3.6 AST (1st-gen Jetson Nano JetPack 4 compatibility)."""
@@ -741,5 +795,6 @@ if __name__ == "__main__":
     test_apply_color_controls_and_relay_latch()
     test_resolve_auto_sync_and_start_camera_auto()
     test_color_controls_auto_wakeup_node_and_server()
+    test_sync_restart_rig_ordering_and_role_reporting()
     test_python36_ast_safety()
     print("\nALL PHASE 1 NODE & PROTOCOL TESTS PASSED")
