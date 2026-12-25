@@ -750,13 +750,16 @@ def test_sync_restart_rig_ordering_and_role_reporting():
     subs, master = srv._pick_sync_restart_plan([0, 1, 2])
     assert master == 2 and subs == [0, 1], (subs, master)
 
-    # Run synchronously via worker to assert deterministic ordering.
+    # Run synchronously via worker to assert deterministic ordering:
+    # Master stops first (entering its 8 s boot delay), then Subordinates
+    # restart immediately so they arm during Master's silence and Master is
+    # never killed out from under already-locked Subordinates!
     srv._sync_restart_active = True
     srv._sync_restart_worker("restart", subs, master)
     order = [c["sensor"] for c in sent_cmds if c.get("cmd") == "node_admin"]
-    assert order == [0, 1, 2], "subordinates must restart before master: %r" % (order,)
+    assert order == [2, 0, 1], "master must stop before subs arm: %r" % (order,)
     states = [m.get("state") for m in broadcasts if m.get("type") == "sync_restart_status"]
-    assert states == ["restarting_subs", "arming_subs", "restarting_master", "done"], states
+    assert states == ["restarting_master", "restarting_subs", "arming_subs", "done"], states
     assert srv._sync_restart_active is False
     print("Smart sync_restart_rig ordering & sync role reporting: OK")
 
