@@ -45,6 +45,7 @@ from central import (
     calib_session,
     calibration,
     depth_enhance,
+    local_usb as local_usb_mod,
     motion_branch,
     recording,
     skeleton_fusion,
@@ -166,6 +167,119 @@ def _extract_passthrough_color(frame):
     return frame.color, False, (0, 0, 0, 0), len(frame.color) // 3
 
 
+class SensorClockAligner(object):
+    """Per-sensor wall-clock offset estimator for cross-host capture sync.
+
+    Each node maps its crystal-locked Kinect hardware timestamp onto its own
+    OS wall clock (`frame.timestamp_ns`). Across heterogeneous hosts (e.g.
+    Linux Jetsons on NTP vs a Windows PC whose OS clock drifted 200-500 ms),
+    trusting raw `timestamp_ns` across hosts shifts one camera's frames by
+    hundreds of milliseconds in both live `SceneBundler` and saved `CPR2`
+    takes.
+
+    Because `arrival_ns - timestamp_ns = encode_and_net_latency - host_clock_bias`
+    and transport/CPU queuing jitter is strictly one-sided (>= 0), tracking the
+    low-percentile of `arrival_ns - timestamp_ns` per sensor cancels each
+    host's OS clock bias completely while preserving the sensor's crystal-locked
+    inter-frame cadence (~33.33 ms, zero network jitter).
+    """
+
+    MIN_REAL_NS = 1_000_000_000_000_000_000  # ~2001-09-09; ignore synthetic ts
+    WINDOW = 60
+    WARMUP_FRAMES = 20
+    STEP_SNAP_NS = 250_000_000               # 250 ms sustained step -> snap
+    STEP_CONFIRM = 5
+    SLEW_MAX_NS = 500_000                    # <= 0.5 ms/frame steady-state slew
+    MIN_REALTIME_DT_NS = 5_000_000           # freeze offset in fast unit-test loops
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sensors = {}  # sid -> state dict
+
+    def align(self, sensor_id, timestamp_ns, arrival_ns=None):
+        """Return `(aligned_ts_ns, cross_host_skew_ns)` where `aligned_ts_ns`
+        is mapped onto the relay's unified wall clock and `cross_host_skew_ns`
+        is the current max spread between active sensors' host clock offsets."""
+        if timestamp_ns is None:
+            return timestamp_ns, 0
+        ts = int(timestamp_ns)
+        if ts < self.MIN_REAL_NS:
+            return ts, 0
+        now_ns = time.time_ns() if arrival_ns is None else int(arrival_ns)
+        obs_ns = now_ns - ts
+        sid = int(sensor_id)
+        log_msg = None
+        with self._lock:
+            st = self._sensors.get(sid)
+            if st is None:
+                st = {
+                    "samples": collections.deque([obs_ns], maxlen=self.WINDOW),
+                    "offset_ns": float(obs_ns),
+                    "last_arr_ns": now_ns,
+                    "n": 1,
+                    "step_run": 0,
+                    "logged": False,
+                }
+                self._sensors[sid] = st
+            else:
+                dt_arr = now_ns - st["last_arr_ns"]
+                st["last_arr_ns"] = now_ns
+                if dt_arr >= self.MIN_REALTIME_DT_NS:
+                    st["n"] += 1
+                    if abs(obs_ns - st["offset_ns"]) > self.STEP_SNAP_NS:
+                        st["step_run"] += 1
+                        if st["step_run"] >= self.STEP_CONFIRM:
+                            st["offset_ns"] = float(obs_ns)
+                            st["samples"].clear()
+                            st["samples"].append(obs_ns)
+                            st["step_run"] = 0
+                    else:
+                        st["step_run"] = 0
+                        st["samples"].append(obs_ns)
+                        s_sorted = sorted(st["samples"])
+                        if st["n"] < self.WARMUP_FRAMES:
+                            target = float(s_sorted[0])
+                        else:
+                            target = float(s_sorted[min(2, len(s_sorted) - 1)])
+                        err = target - st["offset_ns"]
+                        if st["n"] < self.WARMUP_FRAMES:
+                            if err < 0.0:
+                                st["offset_ns"] = target
+                            else:
+                                st["offset_ns"] += min(err, 1_000_000.0)
+                        else:
+                            if err > self.SLEW_MAX_NS:
+                                err = float(self.SLEW_MAX_NS)
+                            elif err < -self.SLEW_MAX_NS:
+                                err = float(-self.SLEW_MAX_NS)
+                            st["offset_ns"] += err
+                    if (not st["logged"]) and st["n"] == self.WARMUP_FRAMES:
+                        st["logged"] = True
+                        if abs(st["offset_ns"]) >= 25_000_000.0:
+                            log_msg = (
+                                "[preview] sensor %d host clock offset calibrated: "
+                                "%+.1f ms vs relay"
+                                % (sid, -st["offset_ns"] / 1e6)
+                            )
+            aligned = int(round(ts + st["offset_ns"]))
+            offs = [s["offset_ns"] for s in self._sensors.values()]
+            spread = int(round(max(offs) - min(offs))) if len(offs) >= 2 else 0
+        if log_msg is not None:
+            print(log_msg)
+        return aligned, spread
+
+    def drop_sensor(self, sensor_id):
+        with self._lock:
+            self._sensors.pop(int(sensor_id), None)
+
+    def offsets_ms(self):
+        with self._lock:
+            return {
+                sid: round(-st["offset_ns"] / 1e6, 1)
+                for sid, st in sorted(self._sensors.items())
+            }
+
+
 class PreviewServer:
     _HTTP_CORS = HTTP_CORS
 
@@ -179,7 +293,9 @@ class PreviewServer:
                  enhance=False, enhance_hole_fill_px=2,
                  enhance_smooth_sigma=25.0, depth_enhancer=None,
                  motion_branch_engine=None, avatars_dir="avatars",
-                 avatar_fitter=None):
+                 avatar_fitter=None,
+                 local_usb=False, usb_sensor_id=None, usb_sync="auto",
+                 usb_sub_delay_us=0, usb_pose_model="models/movenet.onnx"):
         self.calib = calib
         self.stride = stride
         self.max_points = max_points
@@ -225,6 +341,14 @@ class PreviewServer:
         self._xr_sid_next = 0
         self._nodes = []                    # connected node TCP sockets
         self._node_sensors = {}             # conn -> set[sensor_id]
+        self._conn_transport = {}           # conn -> "usb" | "lan"
+        self._node_transport = {}           # sensor_id -> "usb" | "lan"
+        self._local_usb = bool(local_usb)
+        self._usb_sensor_id = usb_sensor_id
+        self._usb_sync = usb_sync or "auto"
+        self._usb_sub_delay_us = int(usb_sub_delay_us or 0)
+        self._usb_pose_model = usb_pose_model
+        self._usb_supervisor = None
         self._latched_settings = {}         # observed forwarded settings only
         self._sender_dropped_seen = 0
 
@@ -293,7 +417,8 @@ class PreviewServer:
             else motion_branch.MotionBranchEngine()
         )
 
-        # Scene-coherent broadcast (SceneBundler).
+        # Scene-coherent broadcast (SceneBundler) + cross-host clock alignment.
+        self._clock_aligner = SensorClockAligner()
         self._bundler = (SceneBundler(self._flush_bundle,
                                       timeout=scene_sync_timeout)
                          if scene_sync else None)
@@ -390,10 +515,13 @@ class PreviewServer:
         self._ws_reader(conn)
 
     def _health_payload(self):
+        with self._lock:
+            transports = {str(k): v for k, v in sorted(self._node_transport.items())}
         return {
             "ok": True,
             "wire": self.wire_format,
             "sensors": self._connected_sensors(),
+            "node_transports": transports,
             "has_demo": has_demo_data(self.demo_dir),
         }
 
@@ -442,6 +570,9 @@ class PreviewServer:
                 sids.update(conn_sids)
             settings = copy.deepcopy(self._latched_settings)
             sync_roles = {str(k): v for k, v in sorted(self._node_sync_role.items())}
+            node_transports = {
+                str(k): v for k, v in sorted(self._node_transport.items())
+            }
             sync_restart_active = bool(self._sync_restart_active)
         return {
             "type": "relay_state",
@@ -449,6 +580,7 @@ class PreviewServer:
             "sensors": sorted(sids),
             "settings": settings,
             "sync_roles": sync_roles,
+            "node_transports": node_transports,
             "sync_restart_active": sync_restart_active,
         }
 
@@ -1305,6 +1437,7 @@ class PreviewServer:
                 return
             was_present = any(sid in s for s in self._node_sensors.values())
             conn_sids.add(sid)
+            self._node_transport[sid] = self._conn_transport.get(conn, "lan")
             newly_connected = not was_present
         if newly_connected:
             self._broadcast_text({"type": "node_status", "sensor": sid,
@@ -1319,13 +1452,17 @@ class PreviewServer:
             if conn in self._nodes:
                 self._nodes.remove(conn)
             gone = self._node_sensors.pop(conn, set())
+            self._conn_transport.pop(conn, None)
             if gone:
                 still = set()
                 for s in self._node_sensors.values():
                     still.update(s)
                 disconnected = sorted(gone - still)
+                for sid in disconnected:
+                    self._node_sync_role.pop(sid, None)
+                    self._node_transport.pop(sid, None)
         for sid in disconnected:
-            self._node_sync_role.pop(sid, None)
+            self._clock_aligner.drop_sensor(sid)
             self._skeleton_fuser.drop_sensor(sid)
             self._broadcast_text({"type": "node_status", "sensor": sid,
                                   "event": "disconnected"})
@@ -1460,12 +1597,20 @@ class PreviewServer:
     def _emit(self, frame, out, npts, win):
         """Broadcast one finished frame, tee it to any active recording, and
         update/print the per-sensor throughput window."""
+        aligned_ts_ns, clock_spread_ns = self._clock_aligner.align(
+            frame.sensor_id, frame.timestamp_ns)
         if self._bundler is not None:
-            self._bundler.add(frame.sensor_id, out, frame.timestamp_ns,
-                              frame_id=frame.frame_id)
+            # When active hosts' OS clocks differ by > 15 ms (e.g. Windows PC
+            # vs NTP Jetsons), node-local `frame_id` values also differ by
+            # N frames; pass `frame_id=None` so SceneBundler locks directly on
+            # the unified `aligned_ts_ns` in `cap` mode instead of mis-pairing.
+            bundle_fid = (None if clock_spread_ns > 15_000_000
+                          else frame.frame_id)
+            self._bundler.add(frame.sensor_id, out, aligned_ts_ns,
+                              frame_id=bundle_fid)
         else:
             self._broadcast(frame.sensor_id, out)
-        self._recorder.add_frame(out, timestamp_ns=frame.timestamp_ns)
+        self._recorder.add_frame(out, timestamp_ns=aligned_ts_ns)
         self.frames_relayed += 1
         win["n"] += 1
         win["pts"] += npts
@@ -1589,6 +1734,10 @@ class PreviewServer:
             return None
         while buf and buf[0][0] < best_fid:
             buf.popleft()
+        is_exact = (best_fid == frame_id)
+        if bool(best_tex.get("synced")) != is_exact:
+            best_tex = dict(best_tex)
+            best_tex["synced"] = is_exact
         return best_tex
 
     _auto_exposure_wakeup_delay = 0.35
@@ -1832,10 +1981,13 @@ class PreviewServer:
             return
 
     def _serve_node(self, conn, addr):
-        print("[preview] node connected %s" % (addr[0],))
+        peer = str(addr[0]) if addr else ""
+        transport = "usb" if peer in ("127.0.0.1", "::1", "localhost") else "lan"
+        print("[preview] node connected %s (%s)" % (peer, transport))
         with self._lock:
             self._nodes.append(conn)
             self._node_sensors[conn] = set()
+            self._conn_transport[conn] = transport
             latched_cc = copy.deepcopy(
                 self._latched_settings.get("color_controls"))
             latched_tex = copy.deepcopy(
@@ -2243,12 +2395,38 @@ class PreviewServer:
                                   "joints": fj,
                                   "n": self._skeleton_fuser.last_sensors})
 
+    def _start_local_usb(self, bound_port):
+        if not self._local_usb or self._usb_supervisor is not None:
+            return
+        sup = local_usb_mod.LocalUsbSupervisor(
+            node_port=bound_port,
+            rig_calib_path=self.rig_calib_path,
+            explicit_sensor_id=self._usb_sensor_id,
+            sync_mode=self._usb_sync,
+            sub_delay_us=self._usb_sub_delay_us,
+            pose_model=self._usb_pose_model,
+            reserved_sensors_fn=self._connected_sensors,
+        )
+        if sup.start():
+            self._usb_supervisor = sup
+            print("[preview] local USB supervisor ON (auto-detecting USB Azure Kinects)")
+        else:
+            print("[preview] local USB supervisor skipped (Azure Kinect SDK DLL not found)")
+
+    def stop_local_usb(self):
+        sup = self._usb_supervisor
+        self._usb_supervisor = None
+        if sup is not None:
+            sup.stop()
+
     def _node_accept_loop(self, host, port):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((host, port))
         srv.listen(8)
-        print("[preview] node ingest on %s:%d" % (host, port))
+        bound_port = srv.getsockname()[1]
+        print("[preview] node ingest on %s:%d" % (host, bound_port))
+        self._start_local_usb(bound_port)
         while True:
             conn, addr = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -2262,7 +2440,10 @@ class PreviewServer:
                          daemon=True).start()
         if self.rig_calib_path:
             threading.Thread(target=self._rig_watch_loop, daemon=True).start()
-        self._node_accept_loop(node_host, node_port)
+        try:
+            self._node_accept_loop(node_host, node_port)
+        finally:
+            self.stop_local_usb()
 
 
 def _resolve_workers(val, wire="cpv1"):
@@ -2386,6 +2567,22 @@ def _build_arg_parser():
                          "https://); pair with --tls-key")
     ap.add_argument("--tls-key",
                     help="PEM private key for --tls-cert")
+    ap.add_argument("--local-usb", default="auto",
+                    choices=("auto", "on", "off"),
+                    help="auto-discover and supervise locally attached USB "
+                         "Azure Kinects alongside Ethernet nodes (default: auto)")
+    ap.add_argument("--no-local-usb", action="store_true",
+                    help="disable local USB Azure Kinect auto-discovery")
+    ap.add_argument("--usb-sensor-id", type=int, default=None,
+                    help="explicit sensor ID for the first locally attached "
+                         "USB Kinect (default: persistent auto-assigned K<n>)")
+    ap.add_argument("--usb-sync", default="auto",
+                    choices=("auto", "standalone", "master", "sub"),
+                    help="hardware sync mode for locally attached USB Kinects "
+                         "(default: auto jack sensing)")
+    ap.add_argument("--usb-sub-delay-us", type=int, default=0,
+                    help="explicit subordinate depth delay in microseconds for "
+                         "local USB Kinects (0 = auto 160 us * sensor_id)")
     return ap
 
 
@@ -2422,6 +2619,7 @@ def main(argv=None):
         print("[preview] spatial denoise ON (radius=%d sigma_depth=%.1fmm; "
               "EXPERIMENTAL)" % (args.spatial_radius, args.spatial_sigma_depth))
 
+    local_usb_on = (args.local_usb != "off") and (not args.no_local_usb)
     server = PreviewServer(
         calib=args.calib, stride=args.stride, max_points=args.max_points,
         rig_calib=args.rig_calib, pose_model=args.pose_model,
@@ -2437,6 +2635,10 @@ def main(argv=None):
         enhance=args.enhance,
         enhance_hole_fill_px=args.enhance_hole_fill,
         enhance_smooth_sigma=args.enhance_smooth_sigma,
+        local_usb=local_usb_on,
+        usb_sensor_id=args.usb_sensor_id,
+        usb_sync=args.usb_sync,
+        usb_sub_delay_us=args.usb_sub_delay_us,
     )
     if args.enhance:
         print("[preview] depth enhance ON (hole_fill_px=%d smooth_sigma=%.1fmm)"

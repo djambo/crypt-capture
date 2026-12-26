@@ -154,7 +154,10 @@ void main() {
     if (conf < 0.001 || d > uSnap || isnan(d) || isinf(d)) {
       pos = home.xyz;
     } else {
-      float k = 1.0 - exp(-max(uEase, 0.0) * uDt);
+      // Smooth ToF jitter deadband (2.5..9 mm) damps static sensor speckle and
+      // multi-shell Z-fighting while keeping real motion 100% responsive.
+      float moveGate = smoothstep(0.0025, 0.009, d);
+      float k = (1.0 - exp(-max(uEase, 0.0) * uDt)) * mix(0.12, 1.0, moveGate);
       pos = mix(pos, home.xyz, k);
     }
     conf = min(1.0, conf + max(uAcquire, 0.0) * uDt);

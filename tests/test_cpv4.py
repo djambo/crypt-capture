@@ -315,9 +315,90 @@ def test_cpv4_cli_defaults():
     print("cpv4 CLI defaults: OK")
 
 
+def test_cpv4_worker_pool_ctex_and_synced_flag():
+    import sys
+    import types
+    if "pyk4a" not in sys.modules:
+        _stub = types.ModuleType("pyk4a")
+        _stub.PyK4A = type("PyK4A", (), {})
+        _stub.Config = type("Config", (), {})
+        _stub.DepthMode = types.SimpleNamespace(
+            NFOV_UNBINNED=1, NFOV_2X2BINNED=2, WFOV_2X2BINNED=3, WFOV_UNBINNED=4)
+        _stub.ColorResolution = types.SimpleNamespace(
+            RES_720P=1, RES_1080P=2, RES_1440P=3, RES_1536P=4, RES_2160P=5, RES_3072P=6)
+        _stub.FPS = types.SimpleNamespace(FPS_5=1, FPS_15=2, FPS_30=3)
+        _stub.ImageFormat = types.SimpleNamespace(COLOR_BGRA32=1)
+        _stub.WiredSyncMode = types.SimpleNamespace(STANDALONE=1, MASTER=2, SUBORDINATE=3)
+        _stub.CalibrationType = types.SimpleNamespace(ACCEL=1, DEPTH=2, COLOR=3)
+        sys.modules["pyk4a"] = _stub
+
+    from node.kinect_node import _process_frame_with_ctex
+    from protocol.frame import encode_color_calib, encode_texture
+
+    w, h = 64, 48
+    depth = np.zeros((h, w), dtype=np.uint16)
+    depth[10:38, 14:50] = 1650
+    csrc = np.full((h, w, 4), 120, dtype=np.uint8)
+    tex_bgra = np.full((120, 160, 4), 180, dtype=np.uint8)
+    tex_bgra[20:90, 40:120, :3] = (40, 140, 220)
+
+    res = _process_frame_with_ctex(
+        depth, csrc, None, 50, 0, 1,
+        color_jpeg_quality=80,
+        tex_color=tex_bgra, tex_crop=(0.1, 0.2, 0.8, 0.9),
+        tex_max_dim=128, tex_quality=80,
+    )
+    assert len(res) == 11
+    comp, color, aligned, rw, rh, pts, _, _, _, color_jpeg, ctex_info = res
+    assert ctex_info is not None
+    tjpeg, tw, th, tcrop = ctex_info
+    assert tjpeg[:2] == b"\xff\xd8"
+    assert max(tw, th) <= 128
+    assert tcrop == (0.1, 0.2, 0.8, 0.9)
+
+    got = []
+    srv = ps.PreviewServer(rig_calib="", wire="cpv4", stride=1, max_points=0, scene_sync=False)
+    srv._emit = lambda frame, out, chint, win: (got.append((frame.frame_id, out)), win)[1]
+
+    s_srv, s_cli = socket.socketpair()
+    s_cli.sendall(encode_calib(0, w, h, 50.0, 50.0, w / 2.0, h / 2.0))
+    s_cli.sendall(encode_color_calib(
+        0, 160, 120, 100.0, 100.0, 80.0, 60.0,
+        (0.0,) * 8, (1, 0, 0, 0, 1, 0, 0, 0, 1), (0, 0, 0)))
+
+    # Frame 10: CTEX(10) immediately precedes Frame(10) -> synced=True
+    s_cli.sendall(encode_texture(0, 10, tjpeg, tw, th, crop=tcrop))
+    s_cli.sendall(Frame(
+        sensor_id=0, frame_id=10, timestamp_ns=1_700_000_000_000_000_000,
+        width=w, height=h, depth=comp, color=color,
+        depth_rvl=True, color_aligned=aligned, color_jpeg=color_jpeg, stride=1,
+    ).encode())
+
+    # Frame 12: only lagged CTEX(10) present -> HAS_TEXTURE=1, SYNCED=0
+    s_cli.sendall(Frame(
+        sensor_id=0, frame_id=12, timestamp_ns=1_700_000_000_066_000_000,
+        width=w, height=h, depth=comp, color=color,
+        depth_rvl=True, color_aligned=aligned, color_jpeg=color_jpeg, stride=1,
+    ).encode())
+    s_cli.shutdown(socket.SHUT_WR)
+    srv._serve_node(s_srv, ("test", 0))
+    s_cli.close()
+
+    assert len(got) == 2
+    p10 = parse_cpv4(got[0][1])
+    p12 = parse_cpv4(got[1][1])
+    assert p10["frame_id"] == 10 and p12["frame_id"] == 12
+    assert (p10["flags"] & wp.CPV4_FLAG_HAS_TEXTURE) != 0
+    assert (p10["flags"] & wp.CPV4_FLAG_TEXTURE_SYNCED) != 0
+    assert (p12["flags"] & wp.CPV4_FLAG_HAS_TEXTURE) != 0
+    assert (p12["flags"] & wp.CPV4_FLAG_TEXTURE_SYNCED) == 0
+    print("cpv4 worker-pool CTEX & CPV4_FLAG_TEXTURE_SYNCED exact/lagged gating: OK")
+
+
 if __name__ == "__main__":
     test_cpv4_binary_layout_and_pad4_alignment()
     test_cpv4_true_zero_copy_passthrough_no_decode()
     test_cpv4_on_demand_denoise_stride_and_calib_fallback()
     test_cpv4_cli_defaults()
+    test_cpv4_worker_pool_ctex_and_synced_flag()
     print("all cpv4 tests passed")

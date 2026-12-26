@@ -42,6 +42,7 @@ CPV4_FLAG_COLOR_JPEG = 0x04
 CPV4_FLAG_HAS_TEXTURE = 0x08
 CPV4_FLAG_IR_GRAY = 0x10
 CPV4_FLAG_DEPTH_RVL = 0x20
+CPV4_FLAG_TEXTURE_SYNCED = 0x40               # CTEX frame_id == depth frame_id (0 ms lag)
 
 _PAD4 = (b"", b"\x00", b"\x00\x00", b"\x00\x00\x00")
 
@@ -262,6 +263,7 @@ def build_message_v4(sensor_id, frame_id, depth_bytes, grid_w, grid_h,
     clen = len(color_bytes)
     has_rgb = clen > 0
     has_tex = texture is not None and bool(texture.get("data"))
+    tex_synced = bool(has_tex and texture.get("synced"))
 
     flags = (
         (CPV4_FLAG_HAS_RGB if has_rgb else 0)
@@ -270,6 +272,7 @@ def build_message_v4(sensor_id, frame_id, depth_bytes, grid_w, grid_h,
         | (CPV4_FLAG_HAS_TEXTURE if has_tex else 0)
         | (CPV4_FLAG_IR_GRAY if (has_rgb and ir_gray) else 0)
         | (CPV4_FLAG_DEPTH_RVL if depth_rvl else 0)
+        | (CPV4_FLAG_TEXTURE_SYNCED if tex_synced else 0)
     )
 
     cx0, cy0, cbw, cbh = color_rect if (has_rgb and color_jpeg) else (0, 0, 0, 0)

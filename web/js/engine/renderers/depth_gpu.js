@@ -1261,6 +1261,7 @@ export class DepthGpuState {
     this._ctexNormCrop = [0, 0, 1, 1];
     this._ctexAgeFrames = 999;
     this._ctexFrameId = -1;
+    this._ctexSynced = false;
     this._curr = 0;
     this._hasCurr = false;
     this._hasPrev = false;
@@ -1300,6 +1301,21 @@ export class DepthGpuState {
       this._ctex.hasColor &&
       this._ctex.tex &&
       this._ctexAgeFrames <= maxAgeFrames
+    );
+  }
+
+  /**
+   * True when the currently loaded 1536P CTEX bitmap arrived on this exact
+   * depth frame (`age === 0`) AND the wire header flagged `FLAG_V4_TEXTURE_SYNCED`
+   * (0 ms shutter lag from parallel worker-pool encoding).
+   */
+  isCtexExactMatch() {
+    return Boolean(
+      this._ctex &&
+      this._ctex.hasColor &&
+      this._ctex.tex &&
+      this._ctexAgeFrames === 0 &&
+      this._ctexSynced
     );
   }
 
@@ -1573,6 +1589,7 @@ export class DepthGpuState {
           this._ctexFrameId = Number.isFinite(frame.texture.frameId)
             ? frame.texture.frameId
             : (Number.isFinite(frame.frameId) ? frame.frameId : -1);
+          this._ctexSynced = Boolean(frame.texture.synced);
           acceptedCtex = true;
         }
       } finally {
@@ -1581,9 +1598,11 @@ export class DepthGpuState {
       }
       if (!acceptedCtex) {
         this._ctexAgeFrames = Math.min(999, this._ctexAgeFrames + 1);
+        this._ctexSynced = false;
       }
     } else {
       this._ctexAgeFrames = Math.min(999, this._ctexAgeFrames + 1);
+      this._ctexSynced = false;
     }
 
     // 3. Run Pass 1 (One-Euro + Joint-Bilateral + Flying-Pixel Reject) & Pass 2 (Normals).
@@ -1768,6 +1787,7 @@ export class DepthGpuState {
     this._ctex.hasColor = false;
     this._ctexAgeFrames = 999;
     this._ctexFrameId = -1;
+    this._ctexSynced = false;
   }
 
   _destroyGridTextures() {

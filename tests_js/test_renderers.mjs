@@ -2209,5 +2209,147 @@ await test('LiveVolumeRenderer: 3D Visual-Hull TSDF GLSL lint, caching, zero rea
   disposeCachedRendererPrograms(gl);
 });
 
+await test('Playback stability regressions: SkeletonWarp outlier filter, CTEX Schmitt latch, uCamFresh & persist flying-pixel guard', () => {
+  // 1. SkeletonWarpTracker rejects 1-frame isolated limb teleports (>24 cm)
+  //    without snapping, yet accepts 2-frame confirmed moves & coherent turns.
+  const tracker = new skelWarpMod.SkeletonWarpTracker();
+  const basePose = {
+    0: [0.0, 1.62, 0.06, 0.9],
+    5: [0.18, 1.42, 0.0, 0.9],
+    6: [-0.18, 1.42, 0.0, 0.9],
+    7: [0.28, 1.20, 0.02, 0.9],
+    8: [-0.28, 1.20, 0.02, 0.9],
+    9: [0.36, 1.02, 0.04, 0.9],
+    10: [-0.36, 1.02, 0.04, 0.9],
+    11: [0.10, 0.94, 0.0, 0.9],
+    12: [-0.10, 0.94, 0.0, 0.9],
+  };
+  assert.equal(tracker.update(basePose, null, 1000), true);
+  // Settle for 1 frame
+  assert.equal(tracker.update(basePose, null, 1033), true);
+  // Single-frame 85 cm right-wrist glitch (joint 10)
+  const spikePose = { ...basePose, 10: [0.49, 1.02, 0.04, 0.9] };
+  assert.equal(tracker.update(spikePose, null, 1066), true);
+  assert.ok(tracker.maxSpeedMps < 0.8, `1-frame isolated wrist glitch must be rejected (got speed=${tracker.maxSpeedMps.toFixed(2)})`);
+  const clean10 = tracker._cleanJoints.get('10');
+  assert.ok(clean10 && Math.abs(clean10[0] - (-0.36)) < 0.02, `joint 10 held near -0.36, got ${clean10}`);
+  // Returns to normal next frame -> pending spike cleared
+  assert.equal(tracker.update(basePose, null, 1100), true);
+  assert.equal(tracker._pendingSpike.size, 0, 'transient spike cleared when normal pose resumes');
+  // Persistent 2-frame move at joint 10 -> accepted on 2nd consecutive frame
+  const realMove = { ...basePose, 10: [-0.70, 1.15, 0.12, 0.9] };
+  tracker.update(realMove, null, 1133); // 1st frame held as pending
+  assert.ok(Math.abs(tracker._cleanJoints.get('10')[0] - (-0.36)) < 0.02, '1st frame of sudden limb move held pending confirmation');
+  tracker.update(realMove, null, 1166); // 2nd consecutive frame confirms!
+  assert.ok(Math.abs(tracker._cleanJoints.get('10')[0] - (-0.70)) < 0.02, '2nd consecutive frame confirms genuine move');
+
+  // 2. LiveVolumeRenderer depth-delta motion detector, Schmitt-trigger CTEX latch,
+  //    and uCamFresh dropped-frame attenuation.
+  const gl = createMockGl();
+  const layer = new SubjectLayer(gl, { enableFusion: true });
+  const vol = new liveVolMod.LiveVolumeRenderer(gl);
+  const W = 24, H = 24;
+  const xyTable = makePinholeXyTable(W, H, 24, 24, 12, 12);
+  const mkCalib = (sid, tx) => ({
+    sensorId: sid, key: `reg-cal-${sid}`,
+    depth: { w: W, h: H, fx: 24, fy: 24, cx: 12, cy: 12, dist: [0, 0, 0, 0, 0, 0, 0, 0] },
+    color: { w: 32, h: 32, fx: 24, fy: 24, cx: 16, cy: 16, dist: [0, 0, 0, 0, 0, 0, 0, 0] },
+    extrinsic: { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [tx, 0, 0] },
+    rig: null, xyTable,
+  });
+  const mkGridFrame = (sid, fid, zBase, zWave = 0, withCtex = true) => {
+    const grid = new Uint16Array(W * H);
+    let cnt = 0;
+    for (let y = 4; y < 20; y++) {
+      for (let x = 4; x < 20; x++) {
+        const dz = (x >= 12) ? zWave : -zWave; // zero-mean in-place depth twist!
+        grid[y * W + x] = zBase + dz;
+        cnt++;
+      }
+    }
+    const bmp = withCtex ? { width: 32, height: 32, close() {} } : null;
+    const colBmp = { width: W, height: H, close() {} };
+    return {
+      kind: 'depth', magic: 'CPV4', sensorId: sid, frameId: fid,
+      frameKey: `reg-${sid}-${fid}-${zWave}`,
+      gridW: W, gridH: H, stepU: 1, stepV: 1,
+      depthGrid: grid, activeRect: [4, 4, 16, 16],
+      colorBitmap: colBmp,
+      texture: bmp ? { frameId: fid, bitmap: bmp, crop: [0, 0, 1, 1] } : null,
+      rgb: new Uint8Array(cnt * 3).fill(180), count: cnt,
+    };
+  };
+  layer.setSensorCalib(0, mkCalib(0, -0.4));
+  layer.setSensorCalib(1, mkCalib(1, 0.4));
+  const opts = { ...DEFAULT_RENDER_OPTIONS, renderMode: 'mesh', colorMode: 'rgb', liveGapFill: true, meshTextureEnabled: true };
+  const proj = math3d.m4Perspective(Math.PI / 3, 16 / 9, 0.05, 50.0);
+  const view = math3d.m4LookAt([0, 1.2, 2.5], [0, 1.0, 0], [0, 1, 0]);
+  const mkCtx = (t) => ({
+    view, proj, viewProj: math3d.m4Mul(proj, view), camPos: [0, 1.2, 2.5],
+    viewportW: 640, viewportH: 360, projScale: 300, dpr: 1, time: t,
+    captureMat: math3d.m4Identity(), lighting: shaderCommon.DEFAULT_LIGHTING, directOutput: false, exposure: 1.0,
+  });
+  const sceneFbo = { id: 888 };
+
+  // Feed 6 genuinely still frames -> CTEX Schmitt latch turns ON cleanly after >=5 still frames.
+  for (let i = 0; i < 6; i++) {
+    layer.setFrame(0, mkGridFrame(0, 100 + i, 1800, 0, true));
+    layer.setFrame(1, mkGridFrame(1, 100 + i, 1800, 0, true));
+    layer.tick(1 / 30, opts, math3d.m4Identity());
+    const vd = layer.getGpuVolumeData(opts, math3d.m4Identity());
+    vol.render(vd.items, mkCtx(1.0 + i * 0.033), opts, sceneFbo, vd.buildSig);
+  }
+  assert.equal(vol._ctexLatched, true, 'CTEX latches ON after >=5 genuinely still frames');
+  assert.equal(vol._uHasCtex[0], 1.0, 'uHasCtex[0] enabled when latched still');
+  assert.equal(vol._uCamFresh[0], 1.0, 'synced frameIds keep uCamFresh=1.0');
+  assert.equal(vol._uCamFresh[1], 1.0, 'synced frameIds keep uCamFresh=1.0');
+
+  // Now feed an in-place zero-centroid depth twist (left -70mm, right +70mm) + dropped cam0 frame!
+  layer.setFrame(0, mkGridFrame(0, 105, 1800, 0, true)); // cam0 stayed at fid 105 (dropped 106!)
+  layer.setFrame(1, mkGridFrame(1, 106, 1800, 70, true)); // cam1 moved to fid 106 with in-place twist
+  layer.tick(1 / 30, opts, math3d.m4Identity());
+  const vdMove = layer.getGpuVolumeData(opts, math3d.m4Identity());
+  vol.render(vdMove.items, mkCtx(1.0 + 6 * 0.033), opts, sceneFbo, vdMove.buildSig);
+  assert.ok(vol._depthSpeedMps > 0.5, `in-place depth twist detected by _depthSpeedMps (got ${vol._depthSpeedMps.toFixed(2)})`);
+  assert.equal(vol._ctexLatched, false, 'CTEX Schmitt latch drops OFF immediately during motion');
+  assert.equal(vol._uHasCtex[0], 0.0, 'uHasCtex disabled during motion to stay on 0ms colorBitmap');
+  assert.ok(vol._uCamFresh[0] < 0.65 && vol._uCamFresh[1] === 1.0, `lagging cam0 attenuated (got [${vol._uCamFresh[0].toFixed(2)}, ${vol._uCamFresh[1].toFixed(2)}])`);
+
+  // Unsynced cameras (frameId spread > 4) must NOT trigger uCamFresh attenuation.
+  layer.setFrame(0, mkGridFrame(0, 500, 1800, 0, false));
+  layer.setFrame(1, mkGridFrame(1, 520, 1800, 0, false));
+  layer.tick(1 / 30, opts, math3d.m4Identity());
+  const vdUnsync = layer.getGpuVolumeData(opts, math3d.m4Identity());
+  vol.render(vdUnsync.items, mkCtx(1.0 + 7 * 0.033), opts, sceneFbo, vdUnsync.buildSig);
+  assert.equal(vol._uCamFresh[0], 1.0, 'unsynced spread (>4) leaves cam0 uCamFresh=1.0');
+  assert.equal(vol._uCamFresh[1], 1.0, 'unsynced spread (>4) leaves cam1 uCamFresh=1.0');
+
+  // 3. SubjectLayer persist-mode unpacker strips isolated flying-pixel depth crumbs (>256 total grid).
+  const flyGrid = new Uint16Array(W * H);
+  for (let y = 4; y < 20; y++) {
+    for (let x = 4; x < 20; x++) {
+      flyGrid[y * W + x] = 1800;
+    }
+  }
+  flyGrid[12 * W + 12] = 600; // isolated 1.2 m flying-pixel spike surrounded by 1800 mm neighbors
+  const flyFrame = {
+    kind: 'depth', magic: 'CPV4', sensorId: 0, frameId: 200, frameKey: 'fly-test',
+    gridW: W, gridH: H, stepU: 1, stepV: 1,
+    depthGrid: flyGrid, activeRect: [4, 4, 16, 16],
+    rgb: new Uint8Array(256 * 3).fill(180), count: 256,
+  };
+  const layerFly = new SubjectLayer(gl);
+  layerFly.setSensorCalib(0, mkCalib(0, 0));
+  layerFly.setFrame(0, flyFrame);
+  layerFly.tick(1 / 30, { ...DEFAULT_RENDER_OPTIONS, renderMode: 'persist' }, math3d.m4Identity());
+  const pts = layerFly.sampleWorldPoints(Infinity, math3d.m4Identity());
+  assert.equal(pts.count, 255, `flying-pixel guard dropped exactly the 1 isolated spike (got count=${pts.count})`);
+
+  layerFly.dispose();
+  vol.dispose();
+  layer.dispose();
+  disposeCachedRendererPrograms(gl);
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

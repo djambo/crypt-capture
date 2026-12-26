@@ -232,6 +232,22 @@ def test_http_endpoint():
         expected = open(os.path.join(d, rec_id + ".cpr"), "rb").read()
         assert body == expected, "served file differs from disk"
 
+        # /recordings/<id>/skeleton returns 404 when absent, 200 JSON when present.
+        status, _, _ = _http_get(
+            server, "GET /recordings/%s/skeleton HTTP/1.1" % rec_id)
+        assert "404" in status
+        skel_doc = {"format": "crypt-skel-1", "frames": [{"t": 0.0, "joints": {"0": [0, 1.6, 0, 0.9]}}]}
+        skel_bytes = json.dumps(skel_doc).encode("utf-8")
+        with open(os.path.join(d, rec_id + ".skel.json"), "wb") as f:
+            f.write(skel_bytes)
+        status, headers, body = _http_get(
+            server, "GET /recordings/%s/skeleton HTTP/1.1" % rec_id)
+        assert "200" in status and headers["content-type"] == "application/json"
+        assert body == skel_bytes
+        status, _, _ = _http_get(
+            server, "GET /recordings/../bad/skeleton HTTP/1.1")
+        assert "404" in status
+
         status, _, _ = _http_get(server, "GET /recordings/nope HTTP/1.1")
         assert "404" in status
         status, _, _ = _http_get(

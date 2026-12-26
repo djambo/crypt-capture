@@ -209,21 +209,35 @@ def _forward_lbs_torch(torch, pos, scales, quat_xyzw, bone_idx, bone_w, skin_mat
     return pos_w, cov_w, R_loc
 
 
-def _ssim_loss_torch(torch, F, pred_hwc, gt_hwc, window=7):
-    """Differentiable local-window `1 - SSIM` loss on `(H, W, 3)` in [0, 1]."""
-    x = pred_hwc.permute(2, 0, 1).unsqueeze(0)
-    y = gt_hwc.permute(2, 0, 1).unsqueeze(0)
+_SSIM_KERNEL_CACHE = {}
+
+
+def _ssim_loss_torch(torch, F, pred_hwc, gt_hwc, window=11, sigma=1.5):
+    """Differentiable Gaussian-window `1 - SSIM` loss on `(H, W, 3)` in [0, 1].
+    Forces strictly contiguous NCHW tensors + `F.conv2d` to avoid PyTorch 2.6
+    CUDA non-contiguous `avg_pool2d` backward stride corruption."""
+    x = pred_hwc.permute(2, 0, 1).unsqueeze(0).contiguous()
+    y = gt_hwc.permute(2, 0, 1).unsqueeze(0).contiguous()
     if x.shape[2] < window or x.shape[3] < window:
         return torch.mean(torch.abs(x - y))
+    key = (int(window), float(sigma), str(x.device), str(x.dtype))
+    w2d = _SSIM_KERNEL_CACHE.get(key)
+    if w2d is None:
+        coords = torch.arange(window, device=x.device, dtype=x.dtype) - (window // 2)
+        g1 = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
+        g1 = g1 / g1.sum()
+        w2d = (g1[:, None] * g1[None, :]).view(1, 1, window, window).expand(
+            3, 1, window, window).contiguous()
+        _SSIM_KERNEL_CACHE[key] = w2d
     pad = window // 2
-    mu_x = F.avg_pool2d(x, window, stride=1, padding=pad)
-    mu_y = F.avg_pool2d(y, window, stride=1, padding=pad)
+    mu_x = F.conv2d(x, w2d, padding=pad, groups=3)
+    mu_y = F.conv2d(y, w2d, padding=pad, groups=3)
     mu_x2 = mu_x * mu_x
     mu_y2 = mu_y * mu_y
     mu_xy = mu_x * mu_y
-    sig_x2 = torch.clamp(F.avg_pool2d(x * x, window, stride=1, padding=pad) - mu_x2, min=0.0)
-    sig_y2 = torch.clamp(F.avg_pool2d(y * y, window, stride=1, padding=pad) - mu_y2, min=0.0)
-    sig_xy = F.avg_pool2d(x * y, window, stride=1, padding=pad) - mu_xy
+    sig_x2 = torch.clamp(F.conv2d(x * x, w2d, padding=pad, groups=3) - mu_x2, min=0.0)
+    sig_y2 = torch.clamp(F.conv2d(y * y, w2d, padding=pad, groups=3) - mu_y2, min=0.0)
+    sig_xy = F.conv2d(x * y, w2d, padding=pad, groups=3) - mu_xy
     c1 = 0.01 * 0.01
     c2 = 0.03 * 0.03
     ssim = ((2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)) / (

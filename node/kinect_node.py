@@ -51,10 +51,18 @@ import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import numpy as np
-import pyk4a
-from pyk4a import (
-    PyK4A, Config, DepthMode, ColorResolution, FPS, ImageFormat, WiredSyncMode,
-)
+try:
+    import pyk4a
+    from pyk4a import (
+        PyK4A, Config, DepthMode, ColorResolution, FPS, ImageFormat,
+        WiredSyncMode,
+    )
+except ImportError:
+    from node import k4a_ctypes as pyk4a
+    from node.k4a_ctypes import (
+        PyK4A, Config, DepthMode, ColorResolution, FPS, ImageFormat,
+        WiredSyncMode,
+    )
 
 from protocol import control, discovery, rvl
 from protocol.frame import (Frame, encode_calib, encode_imu, encode_extrinsic,
@@ -283,7 +291,7 @@ def _build_config(cfg, sync, sub_delay_us):
     )
 
 
-def resolve_auto_sync(sync_in, sync_out, sub_delay_us=0):
+def resolve_auto_sync(sync_in, sync_out, sub_delay_us=0, sensor_id=None):
     """Map physical Azure Kinect 3.5 mm sync-jack states `(sync_in, sync_out)`
     to `(mode, delay_us)` for a zero-config daisy-chain rig:
       - (False, False): standalone, 0 us   (no sync cables plugged in)
@@ -291,14 +299,19 @@ def resolve_auto_sync(sync_in, sync_out, sub_delay_us=0):
       - (True,  True):  sub, 160 us        (middle daisy-chain camera)
       - (True,  False): sub, 320 us        (end of chain, SYNC IN only)
     An explicit positive `sub_delay_us` overrides the automatic 160/320 us IR
-    stagger (useful for 4+ camera chains via per-device EXTRA_ARGS)."""
+    stagger. For 3+ camera rigs (`sensor_id >= 2`) with no explicit override,
+    automatically staggers by `160 * sensor_id` (capped at 1280 us, e.g. 320 us
+    for K2 even when it becomes a middle IN+OUT camera in a 4-camera chain, and
+    480 us for K3) so IR ToF lasers never collide."""
     s_in = bool(sync_in)
     s_out = bool(sync_out)
     override = int(sub_delay_us or 0)
+    auto_extra = (min(1280, int(sensor_id) * 160)
+                  if (sensor_id is not None and int(sensor_id) >= 2) else 0)
     if s_in and s_out:
-        return "sub", (override if override > 0 else 160)
+        return "sub", (override if override > 0 else (auto_extra or 160))
     if s_in and not s_out:
-        return "sub", (override if override > 0 else 320)
+        return "sub", (override if override > 0 else (auto_extra or 320))
     if (not s_in) and s_out:
         return "master", 0
     return "standalone", 0
@@ -409,7 +422,7 @@ def _is_timeout_exc(exc):
 
 
 def _start_camera(cfg, sync_state, sensor_id, sync_timeout,
-                  master_start_delay=0.0):
+                  master_start_delay=0.0, device_id=0):
     """Open + start the Kinect, auto-detecting wired sync when `mode == "auto"`
     and falling back to STANDALONE if a wired-sync mode can't start (missing
     3.5 mm sync cable jack) or can't produce frames within `sync_timeout`.
@@ -429,21 +442,28 @@ def _start_camera(cfg, sync_state, sensor_id, sync_timeout,
     stay consistent. Returns the started PyK4A."""
     mode = sync_state["mode"]
     if mode == "auto":
-        jacks = _probe_sync_jack(device_id=0)
+        jacks = _probe_sync_jack(device_id=device_id)
         if jacks is None:
             print("sensor %d: sync-jack probe unavailable -- using STANDALONE"
                   % sensor_id)
             mode, delay = "standalone", 0
         else:
             mode, delay = resolve_auto_sync(
-                jacks[0], jacks[1], sync_state.get("delay", 0))
+                jacks[0], jacks[1], sync_state.get("delay", 0),
+                sensor_id=sensor_id)
             print("sensor %d: sync jacks IN=%s OUT=%s -> mode='%s' delay=%d us"
                   % (sensor_id, jacks[0], jacks[1], mode, delay))
         sync_state["mode"] = mode
         sync_state["delay"] = delay
 
+    def _make_k4a(m, d):
+        c = _build_config(cfg, m, d)
+        if device_id:
+            return PyK4A(c, device_id=device_id)
+        return PyK4A(c)
+
     if mode == "standalone":
-        k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
+        k4a = _make_k4a(mode, sync_state["delay"])
         k4a.start()
         return k4a
 
@@ -457,7 +477,7 @@ def _start_camera(cfg, sync_state, sensor_id, sync_timeout,
     k4a = None
     timeout_s = max(0.1, float(sync_timeout))
     try:
-        k4a = PyK4A(_build_config(cfg, mode, sync_state["delay"]))
+        k4a = _make_k4a(mode, sync_state["delay"])
         k4a.start()
         # Probe in responsive chunks (<= 2 s) so a subordinate booting before
         # the master logs progress and locks on the instant the master starts.
@@ -472,7 +492,9 @@ def _start_camera(cfg, sync_state, sensor_id, sync_timeout,
             step_s = min(2.0, remaining)
             step_ms = max(50, int(round(step_s * 1000.0)))
             try:
-                k4a.get_capture(timeout=step_ms)
+                probe_cap = k4a.get_capture(timeout=step_ms)
+                if hasattr(probe_cap, "close"):
+                    probe_cap.close()
                 break
             except Exception as exc:
                 if not _is_timeout_exc(exc):
@@ -503,7 +525,7 @@ def _start_camera(cfg, sync_state, sensor_id, sync_timeout,
             pass
     sync_state["mode"] = "standalone"       # latch: restarts stay standalone
     sync_state["delay"] = 0
-    k4a = PyK4A(_build_config(cfg, "standalone", 0))
+    k4a = _make_k4a("standalone", 0)
     k4a.start()
     return k4a
 
@@ -748,6 +770,99 @@ def _read_intrinsics(k4a, align):
     return fx, fy, cx, cy, dist
 
 
+try:
+    from numba import njit as _njit
+except ImportError:
+    _njit = None
+
+if _njit is not None:
+    @_njit(nogil=True, cache=True)
+    def _bleed_mean_fill_numba(src, msk, iters, swap_rb):
+        h = src.shape[0]
+        w = src.shape[1]
+        out = np.empty((h, w, 3), dtype=np.uint8)
+        mcur = np.zeros((h, w), dtype=np.uint8)
+        s0 = np.uint64(0)
+        s1 = np.uint64(0)
+        s2 = np.uint64(0)
+        cnt = np.uint64(0)
+        for y in range(h):
+            for x in range(w):
+                if msk[y, x] != 0:
+                    mcur[y, x] = 1
+                    c0 = src[y, x, 2] if swap_rb else src[y, x, 0]
+                    c1 = src[y, x, 1]
+                    c2 = src[y, x, 0] if swap_rb else src[y, x, 2]
+                    out[y, x, 0] = c0
+                    out[y, x, 1] = c1
+                    out[y, x, 2] = c2
+                    s0 += np.uint64(c0)
+                    s1 += np.uint64(c1)
+                    s2 += np.uint64(c2)
+                    cnt += np.uint64(1)
+        if cnt == 0:
+            out[:, :, :] = 0
+            return out
+        m0 = np.uint8((s0 + cnt // np.uint64(2)) // cnt)
+        m1 = np.uint8((s1 + cnt // np.uint64(2)) // cnt)
+        m2 = np.uint8((s2 + cnt // np.uint64(2)) // cnt)
+        total = np.uint64(h) * np.uint64(w)
+        if iters > 0 and cnt < total:
+            mnxt = np.empty((h, w), dtype=np.uint8)
+            for _it in range(iters):
+                if cnt >= total:
+                    break
+                for y in range(h):
+                    for x in range(w):
+                        mnxt[y, x] = mcur[y, x]
+                filled_any = False
+                for y in range(h):
+                    for x in range(w):
+                        if mcur[y, x] != 0:
+                            continue
+                        a0 = 0
+                        a1 = 0
+                        a2 = 0
+                        ac = 0
+                        if y > 0 and mcur[y - 1, x] != 0:
+                            a0 += int(out[y - 1, x, 0])
+                            a1 += int(out[y - 1, x, 1])
+                            a2 += int(out[y - 1, x, 2])
+                            ac += 1
+                        if y + 1 < h and mcur[y + 1, x] != 0:
+                            a0 += int(out[y + 1, x, 0])
+                            a1 += int(out[y + 1, x, 1])
+                            a2 += int(out[y + 1, x, 2])
+                            ac += 1
+                        if x > 0 and mcur[y, x - 1] != 0:
+                            a0 += int(out[y, x - 1, 0])
+                            a1 += int(out[y, x - 1, 1])
+                            a2 += int(out[y, x - 1, 2])
+                            ac += 1
+                        if x + 1 < w and mcur[y, x + 1] != 0:
+                            a0 += int(out[y, x + 1, 0])
+                            a1 += int(out[y, x + 1, 1])
+                            a2 += int(out[y, x + 1, 2])
+                            ac += 1
+                        if ac > 0:
+                            out[y, x, 0] = np.uint8(a0 // ac)
+                            out[y, x, 1] = np.uint8(a1 // ac)
+                            out[y, x, 2] = np.uint8(a2 // ac)
+                            mnxt[y, x] = 1
+                            cnt += np.uint64(1)
+                            filled_any = True
+                mcur, mnxt = mnxt, mcur
+                if not filled_any:
+                    break
+        for y in range(h):
+            for x in range(w):
+                if mcur[y, x] == 0:
+                    out[y, x, 0] = m0
+                    out[y, x, 1] = m1
+                    out[y, x, 2] = m2
+        return out
+
+
 def bleed_mean_fill(src_crop, mask_crop, iters=2, src_is_bgr=True,
                     out_is_bgr=False):
     """Fill non-subject pixels in a bbox crop using `iters` passes of 4-neighbour
@@ -779,6 +894,16 @@ def bleed_mean_fill(src_crop, mask_crop, iters=2, src_is_bgr=True,
             w, h, int(iters), 1 if out_is_bgr else 0, out.ctypes.data)
         if rc == 0:
             return out
+
+    if _njit is not None:
+        src = src_crop
+        if src.dtype != np.uint8:
+            src = np.ascontiguousarray(src, dtype=np.uint8)
+        msk = mask_crop.view(np.uint8) if mask_crop.dtype == np.bool_ else mask_crop
+        if msk.dtype != np.uint8:
+            msk = np.ascontiguousarray(msk, dtype=np.uint8)
+        return _bleed_mean_fill_numba(
+            src, msk, int(iters), bool(src_is_bgr != out_is_bgr))
 
     # Pure-NumPy fallback (matches C semantics closely).
     m = mask_crop.astype(np.bool_, copy=True)
@@ -858,11 +983,12 @@ class CaptureClock(object):
     paired across restarts, parks, and dropped frames.
     """
 
-    def __init__(self, window=15, step_reset_us=250000.0):
+    def __init__(self, window=45, step_reset_us=500000.0):
         self._window = max(1, int(window))
         self._step_reset_us = float(step_reset_us)
         self._offsets = collections.deque(maxlen=self._window)
         self._median_off = None
+        self._step_run = 0
         self._last_fid = None
 
     def reset(self):
@@ -871,19 +997,34 @@ class CaptureClock(object):
         monotonic."""
         self._offsets.clear()
         self._median_off = None
+        self._step_run = 0
 
     def stamp(self, wall_s, dev_ts_usec=None, sub_delay_us=0, fps=30):
         """Return `(frame_id, timestamp_ns)` for a capture whose `get_capture()`
-        returned at `wall_s` (epoch seconds)."""
+        returned at `wall_s` (epoch seconds).
+
+        Uses a low-percentile offset estimator (since OS/GPU scheduling delay
+        in `wall_s - dev_ts_usec` is strictly one-sided >= 0) and requires 5
+        consecutive step outliers before resetting so temporary stalls never
+        ratchet `frame_id` permanently ahead of `timestamp_ns`."""
         if dev_ts_usec is not None and dev_ts_usec > 0:
             aligned_us = float(dev_ts_usec) - float(sub_delay_us or 0)
             raw_off = float(wall_s) * 1e6 - aligned_us
             if (self._median_off is not None
                     and abs(raw_off - self._median_off) > self._step_reset_us):
-                self._offsets.clear()
-            self._offsets.append(raw_off)
-            s_off = sorted(self._offsets)
-            self._median_off = s_off[len(s_off) // 2]
+                self._step_run += 1
+                if self._step_run >= 5:
+                    self._offsets.clear()
+                    self._offsets.append(raw_off)
+                    self._median_off = raw_off
+                    self._step_run = 0
+                # Otherwise ignore transient stall sample completely.
+            else:
+                self._step_run = 0
+                self._offsets.append(raw_off)
+                s_off = sorted(self._offsets)
+                idx = 1 if len(s_off) >= 8 else 0
+                self._median_off = s_off[idx]
             capture_us = self._median_off + aligned_us
         else:
             capture_us = float(wall_s) * 1e6
@@ -1059,6 +1200,33 @@ def _process_frame(depth, csrc, plate, margin, denoise, stride, ir_src=None,
             color_jpeg)
 
 
+def _encode_ctex_crop(tex_color, tex_crop, tex_max_dim, tex_quality):
+    """Downscale and JPEG-encode a cropped full-res BGRA image for CTEX."""
+    if tex_color is None:
+        return None
+    color = _downscale_bgra(tex_color, tex_max_dim)
+    jpeg = _encode_jpeg(color, tex_quality)
+    if jpeg is None:
+        return None
+    crop = tex_crop if tex_crop is not None else (0.0, 0.0, 1.0, 1.0)
+    return (jpeg, int(color.shape[1]), int(color.shape[0]), crop)
+
+
+def _process_frame_with_ctex(depth, csrc, plate, margin, denoise, stride,
+                             ir_src=None, ir_scale=None, color_jpeg_quality=0,
+                             erode=0, ir_gamma=IR_DEFAULT_GAMMA,
+                             plate_thresh=None, tex_color=None, tex_crop=None,
+                             tex_max_dim=0, tex_quality=80):
+    """Worker-pool entry point combining `_process_frame` with shutter-locked
+    1536P CTEX JPEG encoding across all CPU worker cores (0 ms lag)."""
+    res = _process_frame(depth, csrc, plate, margin, denoise, stride,
+                         ir_src=ir_src, ir_scale=ir_scale,
+                         color_jpeg_quality=color_jpeg_quality, erode=erode,
+                         ir_gamma=ir_gamma, plate_thresh=plate_thresh)
+    ctex = _encode_ctex_crop(tex_color, tex_crop, tex_max_dim, tex_quality)
+    return res + (ctex,)
+
+
 def _apply_color_controls(k4a, exposure, powerline, sensor_id,
                           gain=None, brightness=None,
                           backlight_compensation=None, auto_exposure=None,
@@ -1189,6 +1357,32 @@ def _apply_color_controls(k4a, exposure, powerline, sensor_id,
                   % (sensor_id, exc))
 
 
+def _warmup_numba_kernels():
+    """Pre-load / pre-compile all Numba nogil kernels on the main thread BEFORE
+    opening Azure Kinect SDK DLLs or starting worker threads (llvmlite
+    finalize_object can deadlock if multiple threads compile concurrently after
+    depthengine/onnxruntime are loaded)."""
+    if rvl.encoder_name() != "numba":
+        return
+    try:
+        d = np.ones((4, 4), dtype=np.uint16)
+        pt = np.ones((4, 4), dtype=np.uint16)
+        c = np.zeros((6, 6, 4), dtype=np.uint8)
+        m = np.ones((6, 6), dtype=np.bool_)
+        fused_mask_depth(d, None, min_neighbors=2, erode_px=1)
+        fused_mask_depth(d, pt, min_neighbors=2, erode_px=1)
+        rvl.compress(d.ravel())
+        # Warm both C-contiguous and strided slice layouts used by bbox crops.
+        bleed_mean_fill(c, m, iters=2, src_is_bgr=True, out_is_bgr=True)
+        bleed_mean_fill(c, m, iters=2, src_is_bgr=True, out_is_bgr=False)
+        bleed_mean_fill(c[1:5, 1:5], m[1:5, 1:5], iters=2,
+                        src_is_bgr=True, out_is_bgr=True)
+        bleed_mean_fill(c[1:5, 1:5], m[1:5, 1:5], iters=2,
+                        src_is_bgr=True, out_is_bgr=False)
+    except Exception:
+        pass
+
+
 def run(host, port, sensor_id, frames,
         sync="standalone", sub_delay_us=0, preview_stride=1, profile=False,
         depth_mode=None, color_resolution=None, fps=None, align=None,
@@ -1198,7 +1392,9 @@ def run(host, port, sensor_id, frames,
         pose_gate=0.35, pose_smooth=True, pose_joints="minimal",
         pose_trt=False, exposure=None, powerline=None, setup_fps=0.0,
         color_jpeg_quality=80, sync_timeout=45.0, texture_max_dim=960,
-        rotation="auto", master_start_delay=8.0):
+        rotation="auto", master_start_delay=8.0,
+        device_id=0, device_serial=None, local_usb=False):
+    _warmup_numba_kernels()
     # --host auto: find the central relay by broadcasting for its rig id, so a
     # changing DHCP IP on the central laptop doesn't need reconfiguring here. On
     # failure we exit (nonzero) and let systemd relaunch us to try again.
@@ -1224,10 +1420,10 @@ def run(host, port, sensor_id, frames,
         cfg["align"] = align
 
     # Worker pool for the per-frame mask/RVL/color stage. When the GIL-releasing
-    # C fast-path is active (`protocol/_fast_rvl.c`), use bounded worker THREADS
-    # (zero pickle/pipe IPC -- saves 105-900 MB/s and fork RAM). Keep the
-    # ProcessPoolExecutor fallback only when the C fast-path is unavailable.
-    use_c_threads = rvl.has_c_fastpath()
+    # C fast-path is active (`protocol/_fast_rvl.c`) or on Windows (where
+    # ProcessPoolExecutor uses spawn + heavy pickling, while numba/cv2/numpy
+    # release the GIL cleanly in threads), use bounded worker THREADS.
+    use_c_threads = rvl.has_c_fastpath() or sys.platform.startswith("win")
     if use_c_threads:
         pool = ThreadPoolExecutor(max_workers=max(1, workers))
     else:
@@ -1237,30 +1433,63 @@ def run(host, port, sensor_id, frames,
         sensor_id, rvl.encoder_name(), max(1, workers),
         "threads" if use_c_threads else "processes"))
 
-    # Pose runs in its OWN PROCESS (node/pose.PoseProcess): as a thread here
-    # it convoyed on the capture loop's GIL — inference that benchmarks at
-    # 3 ms (TensorRT) measured 60-70 ms wall in-process. Forked NOW, before
-    # the camera/socket exist; CUDA/TensorRT initialise inside the child.
+    # Resolve persistent serial -> current USB device_id when requested so
+    # unplug/replug or multiple USB cameras never swap sensor IDs.
+    eff_device_id = int(device_id or 0)
+    if device_serial:
+        try:
+            from node import k4a_ctypes
+            found_idx = k4a_ctypes.find_device_by_serial(device_serial)
+            if found_idx is not None:
+                eff_device_id = int(found_idx)
+                print("sensor %d: matched USB serial %s -> device_id=%d"
+                      % (sensor_id, device_serial, eff_device_id))
+        except Exception:
+            pass
+
+    # Pose worker: on Linux/Orin use a forked PoseProcess (TensorRT needs child
+    # process); on Windows use GIL-releasing PoseWorker thread (instant startup,
+    # zero spawn/pickle overhead, ~60+ FPS on desktop CPU).
     pose_proc = None
+    pose_is_thread = False
     if pose_model:
-        from node.pose import MINIMAL_JOINTS, PoseProcess
+        from node.pose import MINIMAL_JOINTS, PoseProcess, PoseWorker, MoveNetEstimator
         joint_sets = {"minimal": MINIMAL_JOINTS, "full": None}
         if pose_joints in joint_sets:
             jset = joint_sets[pose_joints]
         else:                                 # explicit "0,5,6,9,10" list
             jset = tuple(int(j) for j in pose_joints.split(","))
-        pose_proc = PoseProcess(pose_model, threads=pose_threads,
-                                trt=pose_trt, min_conf=pose_min_conf,
-                                gate_conf=pose_gate, smooth=pose_smooth,
-                                joints=jset,
-                                label="sensor %d pose" % sensor_id)
+        if sys.platform.startswith("win"):
+            try:
+                est = MoveNetEstimator(pose_model, threads=pose_threads, trt=pose_trt)
+                pose_proc = PoseWorker(
+                    est, lambda _kps: None,
+                    min_conf=pose_min_conf, gate_conf=pose_gate,
+                    smooth=pose_smooth, joints=jset,
+                    label="sensor %d pose" % sensor_id,
+                )
+                pose_is_thread = True
+                print("sensor %d pose: model %s (input %dx%d) on %s (thread)"
+                      % (sensor_id, pose_model, est.size, est.size,
+                         getattr(est, "provider", "CPU")))
+            except Exception as exc:
+                print("sensor %d pose: load failed (%s) -- pose disabled"
+                      % (sensor_id, exc))
+                pose_proc = None
+        else:
+            pose_proc = PoseProcess(pose_model, threads=pose_threads,
+                                    trt=pose_trt, min_conf=pose_min_conf,
+                                    gate_conf=pose_gate, smooth=pose_smooth,
+                                    joints=jset,
+                                    label="sensor %d pose" % sensor_id)
 
     # Effective wired-sync mode, mutated in place by _start_camera when a lone
     # synced camera has to fall back to STANDALONE (so live restarts below stay
     # standalone instead of hanging on the missing master again).
     sync_state = {"mode": sync, "delay": sub_delay_us}
     k4a = _start_camera(cfg, sync_state, sensor_id, sync_timeout,
-                        master_start_delay=master_start_delay)
+                        master_start_delay=master_start_delay,
+                        device_id=eff_device_id)
     _apply_color_controls(k4a, exposure, powerline, sensor_id, wakeup_auto=True)
     sock = socket.create_connection((host, port))
     _configure_tcp_socket(sock)
@@ -1342,7 +1571,21 @@ def run(host, port, sensor_id, frames,
         "brightness": None,
         "backlight_compensation": None,
     }
-    pending = {"reconfig": False, "restart": False, "color_ctrl": False}
+    pending = {
+        "reconfig": False, "restart": False, "color_ctrl": False,
+        "admin_exit": False,
+    }
+    is_local_usb = bool(local_usb) or sys.platform.startswith("win")
+    if local_usb:
+        def _watch_supervisor_pipe():
+            try:
+                while sys.stdin and sys.stdin.read(1):
+                    pass
+            except Exception:
+                pass
+            with cfg_lock:
+                pending["admin_exit"] = True
+        threading.Thread(target=_watch_supervisor_pipe, daemon=True).start()
 
     # Remote node admin (node_admin, the viewer's per-camera ⚙ button):
     # queue a best-effort CSTA ack, give the sender a moment to flush it,
@@ -1380,13 +1623,34 @@ def run(host, port, sensor_id, frames,
                 return
             action = cmd.get("action")
             if action == "restart":
-                print("sensor %d: node_admin restart — exiting; systemd "
-                      "relaunches (auto-update pulls latest code)" % sensor_id)
-                admin_ack_then(STATUS_ADMIN_RESTARTING, lambda: os._exit(0))
+                if is_local_usb:
+                    print("sensor %d: node_admin restart (local USB) -- closing "
+                          "camera cleanly for supervisor relaunch" % sensor_id)
+                    try:
+                        send_q.put_ctrl(encode_status(sensor_id, STATUS_ADMIN_RESTARTING))
+                    except Exception:
+                        pass
+                    with cfg_lock:
+                        pending["admin_exit"] = True
+                else:
+                    print("sensor %d: node_admin restart -- exiting; systemd "
+                          "relaunches (auto-update pulls latest code)" % sensor_id)
+                    admin_ack_then(STATUS_ADMIN_RESTARTING, lambda: os._exit(0))
             elif action == "reboot":
-                print("sensor %d: node_admin reboot — sudo -n reboot"
-                      % sensor_id)
-                admin_ack_then(STATUS_ADMIN_REBOOTING, admin_reboot)
+                if is_local_usb:
+                    print("sensor %d: node_admin reboot on local USB node -- "
+                          "restarting USB camera cleanly (host PC reboot disabled)"
+                          % sensor_id)
+                    try:
+                        send_q.put_ctrl(encode_status(sensor_id, STATUS_ADMIN_RESTARTING))
+                    except Exception:
+                        pass
+                    with cfg_lock:
+                        pending["admin_exit"] = True
+                else:
+                    print("sensor %d: node_admin reboot -- sudo -n reboot"
+                          % sensor_id)
+                    admin_ack_then(STATUS_ADMIN_REBOOTING, admin_reboot)
             else:
                 print("sensor %d: node_admin unknown action %r"
                       % (sensor_id, action))
@@ -1571,7 +1835,7 @@ def run(host, port, sensor_id, frames,
                     continue
                 fut, fid, fstride, t_cap, ts_ns = item[1]
                 (comp, color, color_aligned, w, h, pts, ms_d, ms_c,
-                 ir_p, color_jpeg) = fut.result()
+                 ir_p, color_jpeg, ctex_info) = fut.result()
                 # IR auto-gain: EMA the frame's measured (black, white) levels
                 # (plain dict + GIL = safe; the capture thread reads it on
                 # submit).
@@ -1584,6 +1848,13 @@ def run(host, port, sensor_id, frames,
                             p + IR_SCALE_EMA * (m - p)
                             for p, m in zip(prev, ir_p))
                 t_send = time.time()
+                # Emit shutter-locked CTEX(fid) immediately BEFORE Frame(fid)
+                # on the same TCP stream so the relay attaches exact fid==fid
+                # (0 ms shutter skew even during fast motion).
+                if ctex_info is not None:
+                    tjpeg, tw, th, tcrop = ctex_info
+                    sock.sendall(encode_texture(
+                        sensor_id, fid, tjpeg, tw, th, crop=tcrop))
                 frame = Frame(
                     sensor_id=sensor_id, frame_id=fid,
                     timestamp_ns=ts_ns, width=w, height=h,
@@ -1633,35 +1904,6 @@ def run(host, port, sensor_id, frames,
     sender_t = threading.Thread(target=sender, daemon=True)
     sender_t.start()
 
-    # JPEG encoder thread (textured mesh): latest-wins encode off the capture
-    # thread; pushes CTEX to the priority control queue (drop_limit=8 so a slow
-    # socket never backs up textures or stalls capture).
-    tex_slot = {"color": None, "fid": 0, "stop": False,
-                "crop": (0.0, 0.0, 1.0, 1.0)}
-    tex_cv = threading.Condition()
-
-    def jpeg_encoder():
-        while True:
-            with tex_cv:
-                while tex_slot["color"] is None and not tex_slot["stop"]:
-                    tex_cv.wait()
-                if tex_slot["stop"]:
-                    return
-                color = tex_slot["color"]
-                fid = tex_slot["fid"]
-                crop = tex_slot.get("crop", (0.0, 0.0, 1.0, 1.0))
-                tex_slot["color"] = None
-            color = _downscale_bgra(color, texture_max_dim)
-            jpeg = _encode_jpeg(color, texture["quality"])
-            if jpeg is not None:
-                send_q.put_ctrl(encode_texture(
-                    sensor_id, fid, jpeg,
-                    int(color.shape[1]), int(color.shape[0]), crop=crop),
-                    drop_limit=8)
-
-    encoder_t = threading.Thread(target=jpeg_encoder, daemon=True)
-    encoder_t.start()
-
     # Wire the pose child's keypoints into the priority control queue (drop if
     # backed up — another inference is moments away).
     if pose_proc is not None:
@@ -1669,7 +1911,10 @@ def run(host, port, sensor_id, frames,
             payload = encode_pose(sensor_id, int(time.time() * 1e9), kps)
             send_q.put_ctrl(payload, drop_limit=16)
 
-        pose_proc.set_emit(_emit_pose)
+        if pose_is_thread:
+            pose_proc.emit = _emit_pose
+        else:
+            pose_proc.set_emit(_emit_pose)
 
     try:
         while frames <= 0 or sent < frames:
@@ -1678,6 +1923,7 @@ def run(host, port, sensor_id, frames,
             # Apply any pending live camera reconfig / colour controls before
             # grabbing a frame, so pyk4a is only ever touched on this thread.
             with cfg_lock:
+                do_admin_exit = pending["admin_exit"]
                 do_reconfig = pending["reconfig"]
                 do_restart = pending["restart"]
                 do_color_ctrl = pending["color_ctrl"]
@@ -1686,13 +1932,17 @@ def run(host, port, sensor_id, frames,
                 pending["color_ctrl"] = False
                 cur = dict(cfg)
                 cur_cc = dict(color_ctrl)
+            if do_admin_exit:
+                time.sleep(0.25)                  # let STATUS_ADMIN_RESTARTING flush
+                break
             cur_fps = camera_modes.clamp_fps(
                 cur["fps"], cur["depth_mode"], cur["color_resolution"])
             if do_reconfig:
                 if do_restart:
                     k4a.stop()
                     k4a = _start_camera(cur, sync_state, sensor_id, sync_timeout,
-                                        master_start_delay=min(2.5, float(master_start_delay)))
+                                        master_start_delay=min(2.5, float(master_start_delay)),
+                                        device_id=eff_device_id)
                     # A restart resets the colour controls and HW timestamp.
                     _apply_color_controls(
                         k4a, cur_cc["exposure"], cur_cc["powerline"], sensor_id,
@@ -1727,6 +1977,8 @@ def run(host, port, sensor_id, frames,
                     cap = k4a.get_capture()
                     depth = (cap.transformed_depth
                              if align == "depth_to_color" else cap.depth)
+                    if hasattr(cap, "close"):
+                        cap.close()
                     if depth is not None and bg.feed(depth):
                         print("sensor %d: background captured" % sensor_id)
                         bg.save(bg_path)
@@ -1858,10 +2110,12 @@ def run(host, port, sensor_id, frames,
             if pose_proc is not None and csrc is not None:
                 pose_proc.submit(csrc, depth)
 
-            # Textured mesh: hand the full-res colour to the JPEG encoder THREAD
-            # (color_to_depth only) so the encode never blocks capture. The CCLR
-            # colour calib is still sent from here (it reads pyk4a, which is
-            # capture-thread-only) but it's cheap and one-shot.
+            # Textured mesh: crop the full-res colour and submit it into the
+            # same worker-pool task as depth/RVL so all CPU cores encode CTEX
+            # in parallel and sender() emits CTEX(fid) right before Frame(fid)
+            # (0 ms shutter lag). CCLR colour calib is sent once from here.
+            tex_color = None
+            tex_crop = None
             if texture["stream"] and align == "color_to_depth" \
                     and irsrc is None:
                 try:
@@ -1894,21 +2148,22 @@ def run(host, port, sensor_id, frames,
                     y0 = min(max(int(crop[1] * Hc), 0), Hc - 1)
                     x1 = min(max(int(math.ceil(crop[2] * Wc)), x0 + 1), Wc)
                     y1 = min(max(int(math.ceil(crop[3] * Hc)), y0 + 1), Hc)
-                    with tex_cv:
-                        tex_slot["color"] = full_color[y0:y1, x0:x1].copy()
-                        tex_slot["crop"] = (x0 / float(Wc), y0 / float(Hc),
-                                            x1 / float(Wc), y1 / float(Hc))
-                        tex_slot["fid"] = fid
-                        tex_cv.notify()
+                    tex_color = full_color[y0:y1, x0:x1].copy()
+                    tex_crop = (x0 / float(Wc), y0 / float(Hc),
+                                x1 / float(Wc), y1 / float(Hc))
 
             # Snapshot the cached uint16 plate threshold (avoids pickling or
             # converting float32 plate every frame) and hand the stage to the
             # worker pool; sender emits results in submission order.
             p_thresh = bg.threshold_u16()
-            fut = pool.submit(_process_frame, depth, csrc,
+            if hasattr(cap, "close"):
+                cap.close()
+            fut = pool.submit(_process_frame_with_ctex, depth, csrc,
                               None, bg.margin, rng["denoise"], s, irsrc,
                               ir_mode["scale"], color_jpeg_quality,
-                              rng["erode"], ir_mode["gamma"], p_thresh)
+                              rng["erode"], ir_mode["gamma"], p_thresh,
+                              tex_color, tex_crop, texture_max_dim,
+                              texture["quality"])
             send_q.put_frame((fut, fid, s, td - t_cap_start, ts_ns))
             sent += 1
 
@@ -1931,10 +2186,6 @@ def run(host, port, sensor_id, frames,
     finally:
         if pose_proc is not None:
             pose_proc.stop()
-        with tex_cv:                          # wake + stop the JPEG encoder
-            tex_slot["stop"] = True
-            tex_cv.notify()
-        encoder_t.join(timeout=2.0)
         send_q.close()                        # sender exits after the backlog
         sender_t.join(timeout=10.0)
         if sender_t.is_alive():               # wedged mid-sendall (peer stopped
@@ -1971,6 +2222,13 @@ def main():
                     default=discovery.DISCOVERY_PORT,
                     help="UDP port for --host auto discovery")
     ap.add_argument("--sensor", type=int, default=0, help="sensor_id 0..N-1")
+    ap.add_argument("--device-id", type=int, default=0,
+                    help="local USB Azure Kinect device index (default 0)")
+    ap.add_argument("--device-serial", default=None,
+                    help="match local USB Azure Kinect by hardware serial")
+    ap.add_argument("--local-usb", action="store_true",
+                    help="run in supervised local USB mode (clean handle close "
+                         "on restart, host PC reboot disabled)")
     ap.add_argument("--frames", type=int, default=60, help="0 = until Ctrl-C")
     ap.add_argument("--sync", choices=["standalone", "master", "sub", "auto"],
                     default="standalone",
@@ -2122,7 +2380,10 @@ def main():
         sync_timeout=args.sync_timeout,
         texture_max_dim=args.texture_max_dim,
         rotation=args.rotation,
-        master_start_delay=args.master_start_delay)
+        master_start_delay=args.master_start_delay,
+        device_id=args.device_id,
+        device_serial=args.device_serial,
+        local_usb=args.local_usb)
 
 
 if __name__ == "__main__":

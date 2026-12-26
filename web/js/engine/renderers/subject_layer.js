@@ -214,15 +214,38 @@ function closeFrameColorBitmap(frame) {
 }
 
 /** Lazily extract sparse (u,v,indices,depthMm[,rgb]) ONLY for CPU-only modes (voxels/persist) on CPV4. */
-function ensureDepthGridSparseLocal(frame) {
+function ensureDepthGridSparseLocal(frame, { filterFlying = false } = {}) {
   if (!frame || !frame.depthGrid || (frame.u && frame.v && frame.depthMm)) return frame;
   const grid = frame.depthGrid;
   const gw = frame.gridW | 0;
   const gh = frame.gridH | 0;
   const total = gw * gh;
+  const doFlyFilter = Boolean(filterFlying && total > 256 && gw >= 8 && gh >= 8);
+  const keepMask = doFlyFilter ? new Uint8Array(total) : null;
   let valid = 0;
-  for (let i = 0; i < total; i++) {
-    if (grid[i] !== 0) valid++;
+  if (doFlyFilter) {
+    const jumpMm = 75;
+    for (let y = 0; y < gh; y++) {
+      const row = y * gw;
+      for (let x = 0; x < gw; x++) {
+        const idx = row + x;
+        const d = grid[idx];
+        if (d === 0) continue;
+        let nb = 0;
+        if (x > 0 && grid[idx - 1] !== 0 && Math.abs(grid[idx - 1] - d) <= jumpMm) nb++;
+        if (x + 1 < gw && grid[idx + 1] !== 0 && Math.abs(grid[idx + 1] - d) <= jumpMm) nb++;
+        if (y > 0 && grid[idx - gw] !== 0 && Math.abs(grid[idx - gw] - d) <= jumpMm) nb++;
+        if (y + 1 < gh && grid[idx + gw] !== 0 && Math.abs(grid[idx + gw] - d) <= jumpMm) nb++;
+        if (nb >= 2) {
+          keepMask[idx] = 1;
+          valid++;
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < total; i++) {
+      if (grid[i] !== 0) valid++;
+    }
   }
   const u = new Uint16Array(valid);
   const v = new Uint16Array(valid);
@@ -244,7 +267,7 @@ function ensureDepthGridSparseLocal(frame) {
     for (let x = 0; x < gw; x++) {
       const idx = row + x;
       const d = grid[idx];
-      if (d !== 0) {
+      if (d !== 0 && (!keepMask || keepMask[idx] === 1)) {
         u[k] = x;
         v[k] = y;
         indices[k] = idx;
@@ -1145,7 +1168,9 @@ export class SubjectLayer {
       if (!rec.visible || !isReadyFrame(rec)) continue;
       const hasPts = rec.frame.count > 0;
       if (hasPts) nonEmptyVisible++;
-      if (hasPts && rec.frame.depthGrid && !rec.frame.u) ensureDepthGridSparseLocal(rec.frame);
+      if (hasPts && rec.frame.depthGrid && !rec.frame.u) {
+        ensureDepthGridSparseLocal(rec.frame, { filterFlying: true });
+      }
       const transforms = computeSensorTransforms(rec.calib, cap);
 
       if (hasPts && !hasFrameGrid(rec.frame)) {

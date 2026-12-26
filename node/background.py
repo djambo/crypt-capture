@@ -14,6 +14,133 @@ import numpy as np
 
 from protocol import rvl
 
+try:
+    from numba import njit as _njit
+except ImportError:
+    _njit = None
+
+if _njit is not None:
+    @_njit(nogil=True, cache=True)
+    def _fused_mask_numba(depth, plate_thresh, has_pt, min_neighbors, erode_px):
+        h = depth.shape[0]
+        w = depth.shape[1]
+        out = np.zeros((h, w), dtype=np.uint16)
+        m1 = np.zeros((h, w), dtype=np.uint8)
+        x0 = w
+        y0 = h
+        x1 = -1
+        y1 = -1
+        if has_pt:
+            for y in range(h):
+                for x in range(w):
+                    d = depth[y, x]
+                    if d == 0:
+                        continue
+                    pt = plate_thresh[y, x]
+                    if pt != 0 and d >= pt:
+                        continue
+                    m1[y, x] = 1
+                    if x < x0:
+                        x0 = x
+                    if x > x1:
+                        x1 = x
+                    if y < y0:
+                        y0 = y
+                    if y > y1:
+                        y1 = y
+        else:
+            for y in range(h):
+                for x in range(w):
+                    if depth[y, x] == 0:
+                        continue
+                    m1[y, x] = 1
+                    if x < x0:
+                        x0 = x
+                    if x > x1:
+                        x1 = x
+                    if y < y0:
+                        y0 = y
+                    if y > y1:
+                        y1 = y
+        if x1 < x0:
+            return out, 0, 0, 0, 0, 0
+
+        cur = m1
+        if min_neighbors > 0 or erode_px > 0:
+            nxt = np.zeros((h, w), dtype=np.uint8)
+        else:
+            nxt = np.empty((1, 1), dtype=np.uint8)
+
+        if min_neighbors > 0:
+            for y in range(y0, y1 + 1):
+                y_lo = -1 if y > 0 else 0
+                y_hi = 1 if y + 1 < h else 0
+                for x in range(x0, x1 + 1):
+                    if cur[y, x] == 0:
+                        nxt[y, x] = 0
+                        continue
+                    x_lo = -1 if x > 0 else 0
+                    x_hi = 1 if x + 1 < w else 0
+                    c = 0
+                    for dy in range(y_lo, y_hi + 1):
+                        for dx in range(x_lo, x_hi + 1):
+                            c += cur[y + dy, x + dx]
+                    nxt[y, x] = 1 if (c - 1) >= min_neighbors else 0
+            cur, nxt = nxt, cur
+
+        for _ep in range(erode_px):
+            for y in range(y0, y1 + 1):
+                for x in range(x0, x1 + 1):
+                    nxt[y, x] = 0
+            ys = y0 if y0 > 1 else 1
+            ye = y1 if y1 < h - 2 else h - 2
+            xs = x0 if x0 > 1 else 1
+            xe = x1 if x1 < w - 2 else w - 2
+            for y in range(ys, ye + 1):
+                for x in range(xs, xe + 1):
+                    if cur[y, x] == 0:
+                        continue
+                    if (cur[y - 1, x - 1] & cur[y - 1, x] & cur[y - 1, x + 1]
+                            & cur[y, x - 1] & cur[y, x + 1]
+                            & cur[y + 1, x - 1] & cur[y + 1, x] & cur[y + 1, x + 1]):
+                        nxt[y, x] = 1
+            cur, nxt = nxt, cur
+            if x0 < 1:
+                x0 = 1
+            if y0 < 1:
+                y0 = 1
+            if x1 > w - 2:
+                x1 = w - 2
+            if y1 > h - 2:
+                y1 = h - 2
+            if x1 < x0 or y1 < y0:
+                break
+
+        ox0 = w
+        oy0 = h
+        ox1 = -1
+        oy1 = -1
+        pts = 0
+        if x1 >= x0 and y1 >= y0:
+            for y in range(y0, y1 + 1):
+                for x in range(x0, x1 + 1):
+                    if cur[y, x] != 0:
+                        out[y, x] = depth[y, x]
+                        pts += 1
+                        if x < ox0:
+                            ox0 = x
+                        if x > ox1:
+                            ox1 = x
+                        if y < oy0:
+                            oy0 = y
+                        if y > oy1:
+                            oy1 = y
+        if pts == 0:
+            return out, 0, 0, 0, 0, 0
+        return out, pts, ox0, oy0, ox1 - ox0 + 1, oy1 - oy0 + 1
+
+    _DUMMY_PT = np.zeros((1, 1), dtype=np.uint16)
+
 
 class BackgroundSubtractor:
     def __init__(self, margin_mm=50):
@@ -175,6 +302,16 @@ def fused_mask_depth(depth, plate_thresh=None, min_neighbors=2, erode_px=0):
         if pts >= 0:
             return out, pts, (int(bbox[0]), int(bbox[1]),
                               int(bbox[2]), int(bbox[3]))
+
+    if _njit is not None:
+        if plate_thresh is not None:
+            pt = np.ascontiguousarray(plate_thresh, dtype=np.uint16)
+            out, pts, bx, by, bw, bh = _fused_mask_numba(
+                d, pt, True, int(min_neighbors), int(erode_px))
+        else:
+            out, pts, bx, by, bw, bh = _fused_mask_numba(
+                d, _DUMMY_PT, False, int(min_neighbors), int(erode_px))
+        return out, int(pts), (int(bx), int(by), int(bw), int(bh))
 
     keep = d > 0
     if plate_thresh is not None:

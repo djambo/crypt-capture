@@ -468,7 +468,68 @@ if _HAVE_NUMBA:
                 break
         return value, idx, word, nibbles
 
-    @_njit(cache=True)
+    @_njit(nogil=True, cache=True)
+    def _encode_vle_nb(val, out, out_idx, word, nibbles):
+        v = _np.uint32(val)
+        while True:
+            nibble = v & _np.uint32(0x7)
+            v = v >> _np.uint32(3)
+            if v != _np.uint32(0):
+                nibble = nibble | _np.uint32(0x8)
+            word = _np.uint32((word << _np.uint32(4)) | nibble)
+            nibbles += 1
+            if nibbles == 8:
+                out[out_idx] = word
+                out_idx += 1
+                nibbles = 0
+                word = _np.uint32(0)
+            if v == _np.uint32(0):
+                break
+        return out_idx, word, nibbles
+
+    @_njit(nogil=True, cache=True)
+    def _compress_numba_u32(depth):
+        n = depth.size
+        out = _np.empty(n + 16, dtype=_np.uint32)
+        out_idx = 0
+        word = _np.uint32(0)
+        nibbles = 0
+        i = 0
+        previous = _np.int32(0)
+        while i < n:
+            zeros = _np.uint32(0)
+            while i < n and depth[i] == 0:
+                i += 1
+                zeros += _np.uint32(1)
+            out_idx, word, nibbles = _encode_vle_nb(
+                zeros, out, out_idx, word, nibbles)
+            start = i
+            nonzeros = _np.uint32(0)
+            while i < n and depth[i] != 0:
+                i += 1
+                nonzeros += _np.uint32(1)
+            out_idx, word, nibbles = _encode_vle_nb(
+                nonzeros, out, out_idx, word, nibbles)
+            for j in range(start, start + int(nonzeros)):
+                cur = _np.int32(depth[j])
+                delta = cur - previous
+                zz = _np.uint32(
+                    (delta << _np.int32(1)) ^ (delta >> _np.int32(31)))
+                out_idx, word, nibbles = _encode_vle_nb(
+                    zz, out, out_idx, word, nibbles)
+                previous = cur
+        if nibbles > 0:
+            out[out_idx] = _np.uint32(word << _np.uint32(4 * (8 - nibbles)))
+            out_idx += 1
+        return out[:out_idx]
+
+    def _compress_numba(depth):
+        d = _np.ascontiguousarray(depth, dtype=_np.uint16).ravel()
+        if d.size == 0:
+            return b""
+        return _compress_numba_u32(d).tobytes()
+
+    @_njit(nogil=True, cache=True)
     def _decompress_numba(words, num_pixels):
         out = _np.zeros(num_pixels, dtype=_np.uint16)
         idx = 0
@@ -531,10 +592,12 @@ def _decompress_c_into(data, out_u16):
 # ---------------------------------------------------------------------------
 
 def encoder_name():
-    """Which compress() implementation THIS process will use ('c', 'numpy' or
-    'python')."""
+    """Which compress() implementation THIS process will use ('c', 'numba',
+    'numpy' or 'python')."""
     if has_c_fastpath():
         return "c"
+    if _HAVE_NUMBA and _np is not None:
+        return "numba"
     if _np is not None:
         return "numpy"
     return "python"
@@ -546,6 +609,8 @@ def compress(depth):
         res = _compress_c(depth)
         if res is not None:
             return res
+    if _HAVE_NUMBA and _np is not None:
+        return _compress_numba(depth)
     if _np is not None:
         return _compress_np(depth)
     return _compress_py(depth)

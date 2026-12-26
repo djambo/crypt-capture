@@ -907,6 +907,18 @@ def serve_http_request(conn, request_line, headers=None,
             return http_respond(conn, "404 Not Found", "text/plain",
                                 b"no such recording", head_only=head_only,
                                 keep_alive=keep_alive)
+        if rest.endswith("/skeleton"):
+            rec_id = rest[:-len("/skeleton")]
+            skel = recording.skeleton_path(recordings_dir, rec_id)
+            if skel and os.path.isfile(skel):
+                return http_send_file(
+                    conn, skel, ctype="application/json",
+                    head_only=head_only, range_header=range_header,
+                    allow_range=False, keep_alive=keep_alive,
+                    immutable=True, if_none_match=if_none_match)
+            return http_respond(conn, "404 Not Found", "text/plain",
+                                b"no skeleton track", head_only=head_only,
+                                keep_alive=keep_alive)
         take = recording.take_path(recordings_dir, rest)
         if take and os.path.isfile(take):
             # A finished take has an atomic JSON sidecar and is immutable on

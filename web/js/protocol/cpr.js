@@ -860,6 +860,27 @@ export class CprPlayer {
     return emitted;
   }
 
+  _emitStreamBundleMap(bundleMap, onFrame) {
+    if (!bundleMap || bundleMap.size === 0 || typeof onFrame !== 'function') return 0;
+    const items = Array.from(bundleMap.values()).sort(
+      (a, b) => (a.gopIdx - b.gopIdx) || (a.idx - b.idx)
+    );
+    let emitted = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const entry = item.entry;
+      const parsed = parseFrame(item.gop.buffer, entry.offset, entry.length, {
+        frameKey: `cpr2:${this._loadId}:${item.gopIdx}:${item.idx}`,
+        pool: this._cpvPool,
+      });
+      if (parsed) {
+        onFrame(parsed, this.getCalib(entry.sensorId), entry);
+        emitted++;
+      }
+    }
+    return emitted;
+  }
+
   _emitStreamSnapshotAt(gop, gopIdx, t, onFrame) {
     const st = this._stream;
     if (!st || !gop || gop.frames.length === 0) return 0;
@@ -868,14 +889,51 @@ export class CprPlayer {
     st.curCursor = endIdx;
     this._frameIndex = (st.gopStartFrame[gopIdx] || 0) + (endIdx > 0 ? endIdx - 1 : 0);
 
-    const snapshot = new Map();
+    const bundle = new Map();
     const targetSensors = Math.max(1, st.sensors.length);
     if (endIdx > 0) {
       for (let i = endIdx - 1; i >= 0; i--) {
-        const sid = gop.frames[i].sensorId;
-        if (!snapshot.has(sid)) {
-          snapshot.set(sid, i);
-          if (snapshot.size >= targetSensors) break;
+        const fr = gop.frames[i];
+        if (!bundle.has(fr.sensorId)) {
+          bundle.set(fr.sensorId, { gop, gopIdx, idx: i, entry: fr });
+          if (bundle.size >= targetSensors) break;
+        }
+      }
+      // If seek landed mid-bundle (e.g., K1/K2 at fid F and K0 at fid F-1 with
+      // K0(fid F) arriving ~8 ms ahead or at start of next cached GOP), pull
+      // the matching same-frameId sibling so seek starts frame-locked.
+      if (targetSensors > 1 && this._bundleWindowSec > 0 && bundle.size > 0) {
+        let maxFid = 0;
+        let maxT = -Infinity;
+        for (const item of bundle.values()) {
+          if (item.entry.frameId > maxFid) maxFid = item.entry.frameId;
+          if (item.entry.t > maxT) maxT = item.entry.t;
+        }
+        const maxLookahead = Math.max(this._bundleWindowSec, 0.030);
+        const pullMissing = (curGop, curGopIdx, startIdx) => {
+          const frames = curGop.frames;
+          let i = startIdx;
+          while (i < frames.length) {
+            const next = frames[i];
+            if (next.t - maxT > maxLookahead) break;
+            const prev = bundle.get(next.sensorId);
+            const sameSyncedFid = maxFid > 0 && next.frameId === maxFid && (!prev || prev.entry.frameId !== maxFid);
+            const missingInWin = !prev && (next.t - maxT <= this._bundleWindowSec);
+            if (!sameSyncedFid && !missingInWin) break;
+            bundle.set(next.sensorId, { gop: curGop, gopIdx: curGopIdx, idx: i, entry: next });
+            st.curGopIdx = curGopIdx;
+            st.curCursor = i + 1;
+            this._frameIndex = (st.gopStartFrame[curGopIdx] || 0) + i;
+            i++;
+          }
+        };
+        pullMissing(gop, gopIdx, endIdx);
+        if (st.curGopIdx === gopIdx && st.curCursor >= gop.frames.length && gopIdx + 1 < st.seekIndex.length) {
+          const nextGop = st.cache.get(gopIdx + 1);
+          if (nextGop && nextGop.frames.length > 0) {
+            nextGop.lastUsed = ++st.lruTick;
+            pullMissing(nextGop, gopIdx + 1, 0);
+          }
         }
       }
     } else {
@@ -883,10 +941,12 @@ export class CprPlayer {
       for (let i = 0; i < gop.frames.length; i++) {
         const fr = gop.frames[i];
         if (i > 0 && fr.t - firstT > 0.04) break;
-        if (!snapshot.has(fr.sensorId)) snapshot.set(fr.sensorId, i);
+        if (!bundle.has(fr.sensorId)) {
+          bundle.set(fr.sensorId, { gop, gopIdx, idx: i, entry: fr });
+        }
       }
     }
-    return this._emitGopIndexMap(gop, gopIdx, snapshot, onFrame);
+    return this._emitStreamBundleMap(bundle, onFrame);
   }
 
   /**
@@ -1038,92 +1098,122 @@ export class CprPlayer {
     this._time += dt * this._speed;
 
     let ended = false;
-    const latest = new Map();
+    // Track latest consumed frame per sensor across GOP boundaries so a
+    // multi-camera bundle spanning a 1 s GOP seam emits atomically in one batch.
+    const latest = new Map(); // sensorId -> { gop, gopIdx, idx, entry }
     let emitGop = gop;
     let emitGopIdx = st.curGopIdx;
+    let lastConsumedT = -Infinity;
+    let consumedAny = false;
 
-    const consumeFromGop = (curGop, gopIdx) => {
+    const consumeDueFromGop = (curGop, gopIdx) => {
       const frames = curGop.frames;
       const n = frames.length;
-      let consumedAny = false;
       while (st.curCursor < n && frames[st.curCursor].t <= this._time) {
-        latest.set(frames[st.curCursor].sensorId, st.curCursor);
+        const entry = frames[st.curCursor];
+        latest.set(entry.sensorId, { gop: curGop, gopIdx, idx: st.curCursor, entry });
         this._frameIndex = (st.gopStartFrame[gopIdx] || 0) + st.curCursor;
+        lastConsumedT = entry.t;
         st.curCursor++;
         consumedAny = true;
       }
-      const totalSensors = st.sensors.length;
-      if (consumedAny && totalSensors > 1 && this._bundleWindowSec > 0 && st.curCursor < n) {
-        const lastT = frames[st.curCursor - 1].t;
-        let bundleStartT = lastT;
-        const inBundle = new Set();
-        for (const [sid, idx] of latest) {
-          const ft = frames[idx].t;
-          if (lastT - ft <= this._bundleWindowSec) {
-            inBundle.add(sid);
-            if (ft < bundleStartT) bundleStartT = ft;
-          }
-        }
-        while (st.curCursor < n && inBundle.size < totalSensors) {
-          const next = frames[st.curCursor];
-          if (inBundle.has(next.sensorId)) break;
-          if (next.t - bundleStartT > this._bundleWindowSec) break;
-          latest.set(next.sensorId, st.curCursor);
-          inBundle.add(next.sensorId);
-          this._frameIndex = (st.gopStartFrame[gopIdx] || 0) + st.curCursor;
-          st.curCursor++;
-        }
-      }
     };
 
-    consumeFromGop(gop, st.curGopIdx);
-
-    // Advance into the next GOP when we exhaust the current GOP.
-    while (st.curCursor >= emitGop.frames.length) {
+    const advanceToNextCachedGop = () => {
       const nextIdx = st.curGopIdx + 1;
-      if (nextIdx < st.seekIndex.length) {
-        const nextGop = st.cache.get(nextIdx);
-        if (!nextGop) {
-          void this.ensureGop(nextIdx).catch(() => {});
-          break;
-        }
-        nextGop.lastUsed = ++st.lruTick;
-        // Flush any pending frames from the completed GOP before switching buffer.
-        let emitted = this._emitGopIndexMap(emitGop, emitGopIdx, latest, onFrame);
-        latest.clear();
-        st.curGopIdx = nextIdx;
-        st.curCursor = 0;
-        emitGop = nextGop;
-        emitGopIdx = nextIdx;
-        this._prefetchAhead(nextIdx);
-        consumeFromGop(emitGop, emitGopIdx);
-        if (st.curCursor < emitGop.frames.length) {
-          return emitted + this._emitGopIndexMap(emitGop, emitGopIdx, latest, onFrame);
-        }
-        if (emitted > 0 && latest.size === 0) return emitted;
-      } else {
-        // End of final GOP.
-        if (this._time >= st.duration) {
-          if (this._loop) {
-            const emitted = this._emitGopIndexMap(emitGop, emitGopIdx, latest, onFrame);
-            latest.clear();
-            this._time = st.duration > 0 && this._time > st.duration ? (this._time % st.duration) : 0;
-            st.curGopIdx = 0;
-            st.curCursor = 0;
-            this._prefetchAhead(0);
-            return emitted;
-          } else {
-            this._time = st.duration;
-            this._playing = false;
-            this._paused = false;
-            ended = true;
+      if (nextIdx >= st.seekIndex.length) return false;
+      const nextGop = st.cache.get(nextIdx);
+      if (!nextGop) {
+        void this.ensureGop(nextIdx).catch(() => {});
+        return false;
+      }
+      nextGop.lastUsed = ++st.lruTick;
+      st.curGopIdx = nextIdx;
+      st.curCursor = 0;
+      emitGop = nextGop;
+      emitGopIdx = nextIdx;
+      this._prefetchAhead(nextIdx);
+      return true;
+    };
+
+    consumeDueFromGop(emitGop, emitGopIdx);
+    while (st.curCursor >= emitGop.frames.length) {
+      if (!advanceToNextCachedGop()) break;
+      consumeDueFromGop(emitGop, emitGopIdx);
+    }
+
+    // Coherent multi-camera bundle lookahead (works seamlessly across GOP seams):
+    // pulls sibling sensors matching the same hardware-synced frameId (within 30 ms)
+    // or arriving within bundleWindowSec (16 ms) so cameras never tear at GOP edges.
+    const totalSensors = st.sensors.length;
+    if (consumedAny && totalSensors > 1 && this._bundleWindowSec > 0) {
+      const maxFidWindow = Math.max(this._bundleWindowSec, 0.030);
+      let bundleStartT = lastConsumedT;
+      const inBundle = new Set();
+      let syncedFid = 0;
+      let fidMatches = 0;
+      for (const [sid, item] of latest) {
+        const ft = item.entry.t;
+        if (lastConsumedT - ft <= maxFidWindow) {
+          inBundle.add(sid);
+          if (ft < bundleStartT) bundleStartT = ft;
+          if (item.entry.frameId > 0) {
+            if (syncedFid === 0) {
+              syncedFid = item.entry.frameId;
+              fidMatches = 1;
+            } else if (item.entry.frameId === syncedFid) {
+              fidMatches++;
+            } else if (Math.abs(item.entry.frameId - syncedFid) <= 3) {
+              if (item.entry.frameId > syncedFid) {
+                syncedFid = item.entry.frameId;
+                fidMatches = 1;
+              }
+            }
           }
         }
-        break;
+      }
+      const hasSyncedFid = syncedFid > 0 && (fidMatches >= 2 || inBundle.size === 1);
+
+      while (inBundle.size < totalSensors) {
+        if (st.curCursor >= emitGop.frames.length) {
+          if (!advanceToNextCachedGop()) break;
+        }
+        if (st.curCursor >= emitGop.frames.length) break;
+        const next = emitGop.frames[st.curCursor];
+        if (inBundle.has(next.sensorId)) break;
+        const dtBundle = next.t - bundleStartT;
+        const sameFid = syncedFid > 0 && next.frameId === syncedFid && dtBundle <= maxFidWindow;
+        const nextSyncedBundle = hasSyncedFid && next.frameId > 0 &&
+          next.frameId !== syncedFid && Math.abs(next.frameId - syncedFid) <= 3;
+        if (!sameFid && (nextSyncedBundle || dtBundle > this._bundleWindowSec)) break;
+        latest.set(next.sensorId, { gop: emitGop, gopIdx: emitGopIdx, idx: st.curCursor, entry: next });
+        inBundle.add(next.sensorId);
+        this._frameIndex = (st.gopStartFrame[emitGopIdx] || 0) + st.curCursor;
+        st.curCursor++;
       }
     }
 
-    const emitted = this._emitGopIndexMap(emitGop, emitGopIdx, latest, onFrame);
+    // Handle end of final GOP (loop or stop).
+    if (st.curCursor >= emitGop.frames.length && st.curGopIdx + 1 >= st.seekIndex.length) {
+      if (this._time >= st.duration) {
+        if (this._loop) {
+          const emitted = this._emitStreamBundleMap(latest, onFrame);
+          latest.clear();
+          this._time = st.duration > 0 && this._time > st.duration ? (this._time % st.duration) : 0;
+          st.curGopIdx = 0;
+          st.curCursor = 0;
+          this._prefetchAhead(0);
+          return emitted;
+        } else {
+          this._time = st.duration;
+          this._playing = false;
+          this._paused = false;
+          ended = true;
+        }
+      }
+    }
+
+    const emitted = this._emitStreamBundleMap(latest, onFrame);
     if (ended && typeof this._onEnded === 'function') {
       this._onEnded();
     }
@@ -1166,25 +1256,44 @@ export class CprPlayer {
 
       // Coherent multi-camera bundle lookahead: when multiple sensors are in
       // this take and the playhead lands mid-bundle (typical 2-8 ms arrival
-      // skew), pull remaining sibling sensors within bundleWindowSec (16 ms)
-      // so all cameras commit atomically on the same render frame without
-      // 1-frame cross-camera tearing on 60/90/120 Hz displays.
+      // skew), pull remaining sibling sensors matching the same hardware-synced
+      // frameId (within 30 ms) or arriving within bundleWindowSec (16 ms) so
+      // all cameras commit atomically on the same render frame.
       const totalSensors = this._take.sensors.length;
       if (consumedAny && totalSensors > 1 && this._bundleWindowSec > 0 && this._cursor < n) {
+        const maxFidWindow = Math.max(this._bundleWindowSec, 0.030);
         const lastT = frames[this._cursor - 1].t;
         let bundleStartT = lastT;
         const inBundle = new Set();
+        let syncedFid = 0;
+        let fidMatches = 0;
         for (const [sid, idx] of latest) {
-          const ft = frames[idx].t;
-          if (lastT - ft <= this._bundleWindowSec) {
+          const fr = frames[idx];
+          if (lastT - fr.t <= maxFidWindow) {
             inBundle.add(sid);
-            if (ft < bundleStartT) bundleStartT = ft;
+            if (fr.t < bundleStartT) bundleStartT = fr.t;
+            if (fr.frameId > 0) {
+              if (syncedFid === 0) {
+                syncedFid = fr.frameId;
+                fidMatches = 1;
+              } else if (fr.frameId === syncedFid) {
+                fidMatches++;
+              } else if (Math.abs(fr.frameId - syncedFid) <= 3 && fr.frameId > syncedFid) {
+                syncedFid = fr.frameId;
+                fidMatches = 1;
+              }
+            }
           }
         }
+        const hasSyncedFid = syncedFid > 0 && (fidMatches >= 2 || inBundle.size === 1);
         while (this._cursor < n && inBundle.size < totalSensors) {
           const next = frames[this._cursor];
           if (inBundle.has(next.sensorId)) break;
-          if (next.t - bundleStartT > this._bundleWindowSec) break;
+          const dtBundle = next.t - bundleStartT;
+          const sameFid = syncedFid > 0 && next.frameId === syncedFid && dtBundle <= maxFidWindow;
+          const nextSyncedBundle = hasSyncedFid && next.frameId > 0 &&
+            next.frameId !== syncedFid && Math.abs(next.frameId - syncedFid) <= 3;
+          if (!sameFid && (nextSyncedBundle || dtBundle > this._bundleWindowSec)) break;
           latest.set(next.sensorId, this._cursor);
           inBundle.add(next.sensorId);
           this._frameIndex = this._cursor;

@@ -546,6 +546,7 @@ uniform vec4 uDepthDist0[${VOL_MAX_CAMS}];
 uniform vec4 uDepthDist1[${VOL_MAX_CAMS}];
 uniform vec4 uDepthMeta[${VOL_MAX_CAMS}]; // (gridW, gridH, stepU, stepV)
 uniform float uHasNormal[${VOL_MAX_CAMS}];
+uniform float uCamFresh[${VOL_MAX_CAMS}];
 
 out vec4 fragColor;
 
@@ -616,6 +617,9 @@ void main() {
     // dropouts (bracketed on OPPOSITE sides +-4 px) from true open air right
     // beside fingers, hands, or wrists so phantom back-camera extrusions carve
     // cleanly within ~5 mm of finger silhouettes without punching torso holes.
+    // When surrounded on all 4 cardinal sides (N, S, E, W) by a continuous
+    // surface within 4.5 cm (dark fleece/hair ToF dropout patch), synthesize
+    // a conservative bridged surface depth at ZERO extra texture taps!
     if (dNear < 0.15) {
       bool anyNear = false;
       for (int dy = -1; dy <= 1; dy++) {
@@ -643,6 +647,33 @@ void main() {
         bool isInternalHole = (hPx && hNx) || (hPy && hNy);
         if (!isInternalHole) {
           emptyAirCnt++;
+        } else if (hPx && hNx && hPy && hNy) {
+          float zPx = dPx.r * 0.001;
+          float zNx = dNx.r * 0.001;
+          float zPy = dPy.r * 0.001;
+          float zNy = dNy.r * 0.001;
+          float zMn = min(min(zPx, zNx), min(zPy, zNy));
+          float zMx = max(max(zPx, zNx), max(zPy, zNy));
+          if (zMx - zMn <= 0.055) {
+            float dBr = 0.25 * (zPx + zNx + zPy + zNy);
+            float sdBr = dBr - uvz.z;
+            if (sdBr >= -negTruncM && sdBr <= uTruncM) {
+              minSd = min(minSd, sdBr);
+              maxSd = max(maxSd, sdBr);
+              float sNorm = (sdBr >= 0.0) ? clamp(sdBr / uTruncM, 0.0, 1.0) : clamp(sdBr / negTruncM, -1.0, 0.0);
+              float bandFade = (sdBr >= 0.0) ? smoothstep(1.0, 0.42, sNorm) : smoothstep(-1.0, -0.35, sNorm);
+              float freshW = clamp(uCamFresh[i], 0.10, 1.0);
+              float wBr = 0.35 * max(bandFade, 0.02) * freshW;
+              tsdfSum += sNorm * wBr;
+              wSum += wBr;
+              obsCnt++;
+              maxObsCos = max(maxObsCos, 0.60);
+              maxObsBorder = max(maxObsBorder, 0.65);
+            } else if (sdBr < -negTruncM) {
+              behindCnt++;
+              minBehind = min(minBehind, -sdBr);
+            }
+          }
         }
       }
       continue;
@@ -695,10 +726,11 @@ void main() {
       float sNorm = (sd >= 0.0) ? clamp(sd / uTruncM, 0.0, 1.0) : clamp(sd / negTruncM, -1.0, 0.0);
       float bandFade = (sd >= 0.0) ? smoothstep(1.0, 0.42, sNorm) : smoothstep(-1.0, -0.35, sNorm);
       float wBand = max(bandFade, 0.02);
-      float wCam = cosInc * cosInc * borderW * wBand;
+      float freshW = clamp(uCamFresh[i], 0.10, 1.0);
+      float wCam = cosInc * cosInc * borderW * wBand * freshW;
       tsdfSum += sNorm * wCam;
       wSum += wCam;
-      float wDom = wCam * cosInc * cosInc * borderW / (abs(sNorm) + 0.25);
+      float wDom = wCam * cosInc * cosInc * borderW * freshW / (abs(sNorm) + 0.25);
       domTsdfSum += sNorm * wDom;
       domWSum += wDom;
       obsCnt++;
@@ -713,11 +745,14 @@ void main() {
   float sdf = 1.0;
   float hasTsdf = 0.0;
   float rawAvgSdf = (wSum > 0.002) ? (tsdfSum / wSum) : 1.0;
-  bool carvedDirect =
+  bool solidCore = (strongCarveCnt == 0 && emptyAirCnt == 0 && outOfFov == 0 &&
+                    behindCnt >= 2 && minBehind < min(uBridgeDepthM * 0.65, 0.18));
+  bool carvedDirect = !solidCore && (
     (strongCarveCnt >= 1 && obsCnt == 1 && (maxObsCos < 0.56 || maxObsBorder < 0.52 || rawAvgSdf < -0.18)) ||
     (emptyAirCnt >= 2 && obsCnt == 1 && (rawAvgSdf < -0.12 || maxObsCos < 0.72 || maxObsBorder < 0.75 || uMotionFactor < 0.45)) ||
-    (emptyAirCnt >= 1 && obsCnt == 1 && behindCnt == 0 && (uCamCount <= 2 || rawAvgSdf < -0.22 || maxObsBorder < 0.44 || maxObsCos < 0.44));
-  bool carved = carvedDirect || (wSum <= 0.002 && (strongCarveCnt > 0 || softCarveCnt > 0 || emptyAirCnt > 0));
+    (emptyAirCnt >= 1 && obsCnt == 1 && behindCnt == 0 && (uCamCount <= 2 || rawAvgSdf < -0.22 || maxObsBorder < 0.44 || maxObsCos < 0.44))
+  );
+  bool carved = carvedDirect || (!solidCore && wSum <= 0.002 && (strongCarveCnt > 0 || softCarveCnt > 0 || emptyAirCnt > 0));
 
   if (wSum > 0.002 && !carvedDirect) {
     float avgSdf = rawAvgSdf;
@@ -763,6 +798,11 @@ void main() {
         }
       }
     }
+  } else if (solidCore && softCarveCnt == 1) {
+    // Solid-body core protection: a single grazing camera's 5-8 mm depth jitter
+    // past truncation must never punch a see-through spine/shoulder slit when
+    // >= 2 sibling cameras confirm solid interior and zero cameras see open air.
+    sdf = -0.70;
   }
 
   // Bone-warped motion-gated temporal TSDF accumulation (Fusion4D):
@@ -784,8 +824,10 @@ void main() {
       vec2 prev = texture(uPrevVol, prevUvw).rg;
       float diff = abs(sdf - prev.r);
       bool crossingSignFlip = (carved && prev.r < 0.05) || (sdf < -0.5 && prev.r > 0.5);
-      if (!crossingSignFlip && diff < 0.48) {
-        float keepPrev = mix(0.44, 0.0, uMotionFactor) * smoothstep(0.48, 0.06, diff);
+      float maxKeep = (uHasStepWarp > 0.5) ? 0.44 : 0.24;
+      float diffLim = (uHasStepWarp > 0.5) ? 0.48 : 0.28;
+      if (!crossingSignFlip && diff < diffLim) {
+        float keepPrev = mix(maxKeep, 0.0, uMotionFactor) * smoothstep(diffLim, 0.05, diff);
         sdf = mix(sdf, prev.r, keepPrev);
       }
     }
@@ -942,6 +984,7 @@ uniform vec3 uSensorPos[${VOL_MAX_CAMS}];
 uniform vec3 uSensorCol[${VOL_MAX_CAMS}];
 uniform mat3 uColorMat[${VOL_MAX_CAMS}];
 uniform float uHasNormal[${VOL_MAX_CAMS}];
+uniform float uCamFresh[${VOL_MAX_CAMS}];
 uniform vec4 uDepthIntr[${VOL_MAX_CAMS}];
 uniform vec4 uDepthDist0[${VOL_MAX_CAMS}];
 uniform vec4 uDepthDist1[${VOL_MAX_CAMS}];
@@ -1365,11 +1408,12 @@ void main() {
 
     if (hasD && !usedInwardFb && ndc > 0.01 && depthFade > 0.002) {
       float ndcSafe = max(ndc, 0.04);
+      float freshW = clamp(uCamFresh[i], 0.10, 1.0);
       // Wide smooth low-frequency weight: dissolves exposure/lighting seams invisibly.
-      float wLow = pow(ndcSafe, 1.35) * exp(-derr * derrDecay * 0.65) * depthFade * (0.20 + 0.80 * grazeFade) * silSoft * seamChromaW;
+      float wLow = pow(ndcSafe, 1.35) * exp(-derr * derrDecay * 0.65) * depthFade * (0.20 + 0.80 * grazeFade) * silSoft * seamChromaW * freshW;
       // Razor-sharp high-frequency weight: single sharpest view owns beard/pores/folds (zero ghosting).
       float highExp = mix(7.2, 4.0, uMotionFactor);
-      float wHigh = pow(ndcSafe, highExp) * exp(-derr * derrDecay) * depthFade * (0.12 + 0.88 * grazeFade) * silSharp * seamChromaW;
+      float wHigh = pow(ndcSafe, highExp) * exp(-derr * derrDecay) * depthFade * (0.12 + 0.88 * grazeFade) * silSharp * seamChromaW * freshW * freshW;
 
       camLin[i] = lin;
       camUv[i] = sampledUv;
@@ -1963,6 +2007,9 @@ const _bCellState = new Uint8Array(BBOX_CELLS); // 0=unvisited, 1=kept, 2=visite
 const _bTouched = new Int32Array(BBOX_CAP);
 const _bBfsQ = new Int32Array(BBOX_CELLS);
 const _bCompCells = new Int32Array(BBOX_CELLS);
+const MOT_GRID_N = 12;
+const MOT_GRID_LEN = MOT_GRID_N * MOT_GRID_N;
+const _mDeltaScratch = new Float32Array(MOT_GRID_LEN * VOL_MAX_CAMS);
 
 function medianOf(src, n) {
   const s = _bSort.subarray(0, n);
@@ -2029,6 +2076,10 @@ export class LiveVolumeRenderer {
     this._lastSpan = new Float32Array(3);
     this._hasCentroid = false;
     this._boundsSpeedMps = 0.0;
+    this._depthSpeedMps = 0.0;
+    this._prevDepthSamples = new Map();
+    this._stillFrames = 0;
+    this._ctexLatched = false;
 
     // Preallocated uniform staging arrays (zero per-frame GC).
     this._uR_w2g = new Float32Array(VOL_MAX_CAMS * 9);
@@ -2039,6 +2090,7 @@ export class LiveVolumeRenderer {
     this._uColorMat = new Float32Array(VOL_MAX_CAMS * 9);
     this._uIsIrGray = new Float32Array(VOL_MAX_CAMS);
     this._uHasNormal = new Float32Array(VOL_MAX_CAMS);
+    this._uCamFresh = new Float32Array(VOL_MAX_CAMS).fill(1.0);
     this._uDepthIntr = new Float32Array(VOL_MAX_CAMS * 4);
     this._uDepthDist0 = new Float32Array(VOL_MAX_CAMS * 4);
     this._uDepthDist1 = new Float32Array(VOL_MAX_CAMS * 4);
@@ -2157,6 +2209,10 @@ export class LiveVolumeRenderer {
     this._lastBuildSig = '';
     this._motionFactor = 0.0;
     this._boundsSpeedMps = 0.0;
+    this._depthSpeedMps = 0.0;
+    this._prevDepthSamples.clear();
+    this._stillFrames = 0;
+    this._ctexLatched = false;
     this._hasCentroid = false;
     this._lastMotionMs = 0;
     if (this._warp) this._warp.clear();
@@ -2430,20 +2486,77 @@ export class LiveVolumeRenderer {
     [loY, hiY] = enforceMin(loY, hiY);
     [loZ, hiZ] = enforceMin(loZ, hiZ);
 
-    // Measure motion from the robust spatial median (mx, my, mz) rather than
-    // sparse min/max bbox corners so 1-pixel mask jitter never triggers motion.
-    if (this._hasCentroid && nowMsVal > 0 && this._lastMotionMs > 0) {
-      const dtSec = (nowMsVal - this._lastMotionMs) * 0.001;
-      if (dtSec > 0 && dtSec <= 0.35) {
-        const cDisp = Math.hypot(
-          mx - this._lastCentroid[0],
-          my - this._lastCentroid[1],
-          mz - this._lastCentroid[2],
-        );
-        this._boundsSpeedMps = Math.min(6.0, cDisp / Math.max(dtSec, 0.033));
-      } else {
-        this._boundsSpeedMps = 0.0;
+    // Measure both spatial-median displacement AND fixed-grid per-pixel depth
+    // delta so in-place turns and arm waves are detected even when torso centroid
+    // stays stationary (prevents stale CTEX projection & unwarped TSDF smearing).
+    let dCount = 0;
+    let edgeChurn = 0;
+    let validUnion = 0;
+    const dtMotionSec = (nowMsVal > 0 && this._lastMotionMs > 0)
+      ? (nowMsVal - this._lastMotionMs) * 0.001
+      : 0;
+    const validDtMotion = dtMotionSec > 0 && dtMotionSec <= 0.35;
+    for (let i = 0; i < items.length && i < VOL_MAX_CAMS; i++) {
+      const it = items[i];
+      const f = it.frame;
+      if (!f || !f.depthGrid || !(f.gridW > 0) || !(f.gridH > 0)) continue;
+      const gw = f.gridW | 0;
+      const gh = f.gridH | 0;
+      const dg = f.depthGrid;
+      const sid = it.sensorId;
+      let prevArr = this._prevDepthSamples.get(sid);
+      const hadPrev = Boolean(prevArr && prevArr.length === MOT_GRID_LEN);
+      if (!hadPrev) {
+        prevArr = new Uint16Array(MOT_GRID_LEN);
+        this._prevDepthSamples.set(sid, prevArr);
       }
+      let k = 0;
+      for (let gy = 0; gy < MOT_GRID_N; gy++) {
+        const v = Math.min(gh - 1, Math.floor(((gy + 0.5) / MOT_GRID_N) * gh * 0.84 + gh * 0.08));
+        const rowOff = v * gw;
+        for (let gx = 0; gx < MOT_GRID_N; gx++) {
+          const u = Math.min(gw - 1, Math.floor(((gx + 0.5) / MOT_GRID_N) * gw * 0.76 + gw * 0.12));
+          const zNow = dg[rowOff + u];
+          const zOld = prevArr[k];
+          prevArr[k] = zNow;
+          k++;
+          if (!hadPrev || !validDtMotion) continue;
+          const vNow = zNow >= 250 && zNow <= 5500;
+          const vOld = zOld >= 250 && zOld <= 5500;
+          if (vNow || vOld) {
+            validUnion++;
+            if (vNow && vOld) {
+              const dz = Math.abs(zNow - zOld);
+              if (dz <= 350 && dCount < _mDeltaScratch.length) {
+                _mDeltaScratch[dCount++] = dz;
+              }
+            } else {
+              edgeChurn++;
+            }
+          }
+        }
+      }
+    }
+    if (validDtMotion && dCount >= 8) {
+      const ds = _mDeltaScratch.subarray(0, dCount);
+      ds.sort();
+      const p85Mm = ds[Math.min(dCount - 1, Math.floor(dCount * 0.85))];
+      const safeDt = Math.max(dtMotionSec, 0.033);
+      const zRate = Math.max(0, p85Mm - 5.5) * 0.001 / safeDt;
+      const churnFrac = validUnion > 0 ? (edgeChurn / validUnion) : 0;
+      const edgeRate = Math.max(0, churnFrac - 0.045) * 3.4;
+      this._depthSpeedMps = Math.min(6.0, Math.max(zRate, edgeRate));
+    } else {
+      this._depthSpeedMps = 0.0;
+    }
+
+    if (this._hasCentroid && validDtMotion) {
+      const cDisp = Math.hypot(
+        mx - this._lastCentroid[0],
+        my - this._lastCentroid[1],
+        mz - this._lastCentroid[2],
+      );
+      this._boundsSpeedMps = Math.min(6.0, cDisp / Math.max(dtMotionSec, 0.033));
     } else {
       this._boundsSpeedMps = 0.0;
     }
@@ -2476,6 +2589,32 @@ export class LiveVolumeRenderer {
     const depthTexs = [this._whiteTex, this._whiteTex, this._whiteTex, this._whiteTex];
     const normalTexs = [this._whiteTex, this._whiteTex, this._whiteTex, this._whiteTex];
     const colorTexs = [this._whiteTex, this._whiteTex, this._whiteTex, this._whiteTex];
+
+    // Detect single-camera dropped frames on hardware-synced rigs (shared
+    // frameId spread 1..4) so fresh sibling cameras dominate overlap while the
+    // lagging sensor still covers its exclusive blind-spot side cleanly.
+    this._uCamFresh.fill(1.0);
+    let minFid = Infinity;
+    let maxFid = -Infinity;
+    let fidCount = 0;
+    for (let i = 0; i < count; i++) {
+      const fid = items[i].frame && items[i].frame.frameId;
+      if (Number.isFinite(fid) && fid > 0) {
+        if (fid < minFid) minFid = fid;
+        if (fid > maxFid) maxFid = fid;
+        fidCount++;
+      }
+    }
+    if (fidCount >= 2 && maxFid > minFid && (maxFid - minFid) <= 4) {
+      for (let i = 0; i < count; i++) {
+        const fid = items[i].frame && items[i].frame.frameId;
+        if (Number.isFinite(fid) && fid > 0 && fid < maxFid) {
+          const lag = maxFid - fid;
+          const penalty = lag * (0.48 + 0.34 * this._motionFactor);
+          this._uCamFresh[i] = Math.max(0.14, 1.0 - penalty);
+        }
+      }
+    }
 
     for (let i = 0; i < count; i++) {
       const it = items[i];
@@ -2546,12 +2685,18 @@ export class LiveVolumeRenderer {
 
       const cSlot = gpu._colorSlots[gpu._curr];
       const hasShutterLockedColor = Boolean(cSlot && cSlot.hasColor && cSlot.tex);
-      const ctexFresh = typeof gpu.isCtexFresh === 'function'
-        ? gpu.isCtexFresh(this._motionFactor < 0.12 ? 1 : 0)
-        : Boolean(gpu._ctex && gpu._ctex.hasColor && gpu._ctex.tex);
-      const preferShutterLocked = hasShutterLockedColor && this._motionFactor >= 0.22;
+      // Exact 0 ms shutter-locked 1536P CTEX (worker-pool encoded, bit 0x40 set)
+      // stays active at full 30 FPS even during fast motion! For legacy recordings
+      // without synced CTEX, keep the Schmitt-trigger latch on shutter-locked
+      // colorBitmap during movement to prevent 67 ms async-CTEX color trailing.
+      const ctexExact = typeof gpu.isCtexExactMatch === 'function' && gpu.isCtexExactMatch();
+      const ctexFresh = ctexExact || (typeof gpu.isCtexFresh === 'function'
+        ? gpu.isCtexFresh(this._ctexLatched ? 6 : 0)
+        : Boolean(gpu._ctex && gpu._ctex.hasColor && gpu._ctex.tex));
       const useCtex = Boolean(
-        allowCtex && !preferShutterLocked && ctexFresh &&
+        allowCtex &&
+        (ctexExact || this._ctexLatched || !hasShutterLockedColor) &&
+        ctexFresh &&
         gpu._ctex && gpu._ctex.hasColor && gpu._ctex.tex &&
         it.g2c && cal && cal.color
       );
@@ -2645,11 +2790,22 @@ export class LiveVolumeRenderer {
         memoryOn && opts.skeletonJoints &&
         this._warp.update(opts.skeletonJoints, ctx.captureMat || null, nowMsVal)
       );
-      const peakSpeed = Math.max(hasPose ? (this._warp.maxSpeedMps || 0) : 0, this._boundsSpeedMps || 0);
-      const rawMotion = Math.max(0, Math.min(1, (peakSpeed - 0.38) / 0.48));
-      const mAlpha = rawMotion > this._motionFactor ? 0.58 : 0.32;
+      const peakSpeed = Math.max(
+        hasPose ? (this._warp.maxSpeedMps || 0) : 0,
+        this._boundsSpeedMps || 0,
+        this._depthSpeedMps || 0
+      );
+      const rawMotion = Math.max(0, Math.min(1, (peakSpeed - 0.28) / 0.44));
+      const mAlpha = rawMotion > this._motionFactor ? 0.58 : 0.30;
       this._motionFactor = this._motionFactor + (rawMotion - this._motionFactor) * mAlpha;
       if (this._motionFactor < 0.01) this._motionFactor = 0.0;
+      if (this._motionFactor >= 0.12) {
+        this._stillFrames = 0;
+        this._ctexLatched = false;
+      } else if (this._motionFactor <= 0.05) {
+        this._stillFrames = Math.min(60, this._stillFrames + 1);
+        if (this._stillFrames >= 5) this._ctexLatched = true;
+      }
     }
 
     const packed = this._packCameraUniforms(validItems, allowCtex);
@@ -2838,6 +2994,7 @@ export class LiveVolumeRenderer {
         if (PB.u.uDepthDist1 != null) gl.uniform4fv(PB.u.uDepthDist1, this._uDepthDist1);
         if (PB.u.uDepthMeta != null) gl.uniform4fv(PB.u.uDepthMeta, this._uDepthMeta);
         if (PB.u.uHasNormal != null) gl.uniform1fv(PB.u.uHasNormal, this._uHasNormal);
+        if (PB.u.uCamFresh != null) gl.uniform1fv(PB.u.uCamFresh, this._uCamFresh);
 
         for (let z = 0; z < this._volNz; z++) {
           gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, nextRawTex, 0, z);
@@ -2989,6 +3146,7 @@ export class LiveVolumeRenderer {
       if (PR.u.uSensorCol != null) gl.uniform3fv(PR.u.uSensorCol, this._uSensorCol);
       if (PR.u.uColorMat != null) gl.uniformMatrix3fv(PR.u.uColorMat, false, this._uColorMat);
       if (PR.u.uHasNormal != null) gl.uniform1fv(PR.u.uHasNormal, this._uHasNormal);
+      if (PR.u.uCamFresh != null) gl.uniform1fv(PR.u.uCamFresh, this._uCamFresh);
       if (PR.u.uIsIrGray != null) gl.uniform1fv(PR.u.uIsIrGray, this._uIsIrGray);
       if (PR.u.uDepthIntr != null) gl.uniform4fv(PR.u.uDepthIntr, this._uDepthIntr);
       if (PR.u.uDepthDist0 != null) gl.uniform4fv(PR.u.uDepthDist0, this._uDepthDist0);
@@ -3150,6 +3308,10 @@ export class LiveVolumeRenderer {
     this._lastBuildSig = '';
     this._motionFactor = 0.0;
     this._boundsSpeedMps = 0.0;
+    this._depthSpeedMps = 0.0;
+    this._prevDepthSamples.clear();
+    this._stillFrames = 0;
+    this._ctexLatched = false;
     this._hasCentroid = false;
     this._lastMotionMs = 0;
     if (this._warp) this._warp.clear();

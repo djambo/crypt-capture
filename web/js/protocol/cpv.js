@@ -47,6 +47,7 @@ export const FLAG_V4_COLOR_JPEG = 0x04;
 export const FLAG_V4_HAS_TEXTURE = 0x08;
 export const FLAG_V4_IR_GRAY = 0x10;
 export const FLAG_V4_DEPTH_RVL = 0x20;
+export const FLAG_V4_TEXTURE_SYNCED = 0x40;
 
 function pad4(n) {
   return (4 - (n & 3)) & 3;
@@ -464,6 +465,7 @@ export function parseFrame(buffer, byteOffset = 0, byteLength = undefined, opts 
         rect: [texX0, texY0, texW, texH],
         crop: null,
         data: texData,
+        synced: Boolean(flags & FLAG_V4_TEXTURE_SYNCED),
       };
     }
 

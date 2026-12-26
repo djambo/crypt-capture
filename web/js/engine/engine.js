@@ -728,6 +728,7 @@ export class CryptEngine {
     this._playbackVisible = true;
     this._playbackHasFrames = false;
     this._playbackOffsetMat = m4Identity();
+    this._playbackSkel = null; // { joints, t }
 
     // Subsystems.
     this._demoLayer = null;
@@ -2891,6 +2892,23 @@ export class CryptEngine {
     this._playbackParticlesNeedSeed = true;
   }
 
+  setPlaybackSkeleton(joints, timestampMs = nowMs()) {
+    if (this._disposed) return;
+    if (!joints || typeof joints !== 'object') {
+      this._playbackSkel = null;
+      return;
+    }
+    const t = Number.isFinite(timestampMs) ? timestampMs : nowMs();
+    this._playbackSkel = { joints, t };
+  }
+
+  resetPlaybackVolumeMemory() {
+    if (this._disposed) return;
+    if (this._playbackVolume && typeof this._playbackVolume.resetMemory === 'function') {
+      this._playbackVolume.resetMemory();
+    }
+  }
+
   clearPlayback() {
     if (this._disposed) return;
     if (this._playbackLayer) this._playbackLayer.clear();
@@ -2898,6 +2916,7 @@ export class CryptEngine {
     this._playbackCalibs.clear();
     this._playbackHasFrames = false;
     this._playbackOffsetMat = m4Identity();
+    this._playbackSkel = null;
     if (this._playbackParticles) this._playbackParticles.clear();
     this._playbackParticlesDirty = false;
     this._playbackParticlesNeedSeed = true;
@@ -5033,8 +5052,15 @@ export class CryptEngine {
       }
       if (drawPlayback && this._playbackVolume && this._playbackVolume.isSupported() &&
           typeof this._playbackLayer.getGpuVolumeData === 'function') {
-        const pbVolData = this._playbackLayer.getGpuVolumeData(playbackOpts, pbCtx.captureMat);
-        if (pbVolData && this._playbackVolume.render(pbVolData.items, pbCtx, playbackOpts, targetFbo, pbVolData.buildSig)) {
+        const pbSkelJoints = (this._playbackSkel && this._playbackSkel.joints &&
+          Math.abs(tMs - this._playbackSkel.t) < SKELETON_STALE_MS * 2)
+          ? this._playbackSkel.joints
+          : null;
+        const pbVolOpts = pbSkelJoints
+          ? { ...playbackOpts, skeletonJoints: pbSkelJoints }
+          : playbackOpts;
+        const pbVolData = this._playbackLayer.getGpuVolumeData(pbVolOpts, pbCtx.captureMat);
+        if (pbVolData && this._playbackVolume.render(pbVolData.items, pbCtx, pbVolOpts, targetFbo, pbVolData.buildSig)) {
           usedVolPlayback = true;
         }
       }
@@ -5559,7 +5585,7 @@ export class CryptEngine {
     gl.bindVertexArray(null);
   }
 
-  _renderDesktopPass(fs, dt, tMs) {
+  _renderDesktopPass(fs, dt, tMs, { forceSyncSort = false } = {}) {
     const gl = this.gl;
     const fbo = this._fbo;
     if (!fbo) return null;

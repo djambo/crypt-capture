@@ -227,6 +227,7 @@ const seenLiveSensors = new Set(); // sids that delivered live frames
 const bgAcked = new Set(); // sids that acked node_status bg_captured
 const adminState = new Map(); // sid -> { phase, label, detail, tone, expand, timer }
 const sensorSyncRoles = new Map(); // sid -> 'master' | 'sub' | 'standalone'
+const sensorTransports = new Map(); // sid -> 'usb' | 'lan'
 let syncRestartBusy = false;
 let syncRestartText = '';
 let syncRestartTone = '';
@@ -292,7 +293,12 @@ let scrubRafId = 0;
 const calibBuildGen = new Map();
 let liveCpv4BundleSeq = 0;
 let liveCpv4CommittedSeq = 0;
-const playbackJpegGen = new Map();
+let playbackBundleSeq = 0;
+let playbackCommittedSeq = 0;
+let playbackSkeletonFrames = null;
+let pendingPlaybackBatch = [];
+let playbackBatchScheduled = false;
+let lastPlaybackTimeSec = -1;
 
 function cancelPendingScrub() {
   pendingScrubTime = null;
@@ -310,6 +316,9 @@ function scheduleTakeScrub(tSec) {
     if (pendingScrubTime === null) return;
     const targetT = pendingScrubTime;
     pendingScrubTime = null;
+    if (engine && typeof engine.resetPlaybackVolumeMemory === 'function') {
+      engine.resetPlaybackVolumeMemory();
+    }
     player.seek(targetT, handlePlaybackFrame);
     syncTransport();
   };
@@ -611,43 +620,138 @@ const player = new CprPlayer({
   },
 });
 
-function handlePlaybackFrame(frame, calib) {
-  if (!engine || !frame) return;
-  let usableCalib = calib;
-  if (usableCalib && !usableCalib.xyTable) {
-    ensureCalibXyTable(usableCalib);
+function lookupPlaybackSkeleton(tSec) {
+  const frames = playbackSkeletonFrames;
+  if (!frames || frames.length === 0 || !Number.isFinite(tSec)) return null;
+  let lo = 0;
+  let hi = frames.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (frames[mid].t < tSec) lo = mid + 1;
+    else hi = mid;
   }
-  if (frame.magic === 'CPV4' && frame.colorJpeg && !frame.colorBitmap) {
-    const sid = frame.sensorId;
-    const gen = (playbackJpegGen.get(sid) || 0) + 1;
-    playbackJpegGen.set(sid, gen);
-    const loadSeq = playbackLoadSeq;
-    const dw = getDecodeWorker();
-    const jobs = [
-      dw.decodeJpegAsync(frame.colorJpeg)
-        .then((res) => (res && res.bitmap ? res.bitmap : null))
-        .catch(() => null),
-    ];
-    if (frame.texture && frame.texture.data && !frame.texture.bitmap) {
-      jobs.push(
-        dw.decodeJpegAsync(frame.texture.data)
-          .then((res) => (res && res.bitmap ? res.bitmap : null))
-          .catch(() => null)
-      );
+  let best = frames[lo];
+  let bestDt = Math.abs(best.t - tSec);
+  if (lo > 0) {
+    const prev = frames[lo - 1];
+    const dt = Math.abs(prev.t - tSec);
+    if (dt < bestDt) {
+      best = prev;
+      bestDt = dt;
     }
-    Promise.all(jobs).then(([colBmp, texBmp]) => {
-      if (loadSeq !== playbackLoadSeq || playbackJpegGen.get(sid) !== gen) {
-        if (colBmp && typeof colBmp.close === 'function') colBmp.close();
-        if (texBmp && typeof texBmp.close === 'function') texBmp.close();
-        return;
-      }
-      frame.colorBitmap = colBmp || null;
-      if (frame.texture && texBmp) frame.texture.bitmap = texBmp;
-      if (engine) engine.pushPlaybackFrame(sid, frame, usableCalib || null);
-    });
+  }
+  return bestDt <= 0.35 ? best.joints : null;
+}
+
+function closeBundleBitmaps(decoded) {
+  for (let i = 0; i < decoded.length; i++) {
+    const d = decoded[i];
+    if (!d) continue;
+    if (d.colBmp && typeof d.colBmp.close === 'function') d.colBmp.close();
+    if (d.texBmp && typeof d.texBmp.close === 'function') d.texBmp.close();
+  }
+}
+
+function commitPlaybackBatchAtomic(items, bundleTimeSec) {
+  if (!engine || !items || items.length === 0) return;
+  if (lastPlaybackTimeSec >= 0 && Number.isFinite(bundleTimeSec) &&
+      (bundleTimeSec + 0.15 < lastPlaybackTimeSec || bundleTimeSec - lastPlaybackTimeSec > 0.6)) {
+    if (typeof engine.resetPlaybackVolumeMemory === 'function') {
+      engine.resetPlaybackVolumeMemory();
+    }
+  }
+  if (Number.isFinite(bundleTimeSec)) lastPlaybackTimeSec = bundleTimeSec;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || !it.frame) continue;
+    engine.pushPlaybackFrame(it.frame.sensorId, it.frame, it.calib || null);
+  }
+  const skel = lookupPlaybackSkeleton(bundleTimeSec);
+  if (skel && typeof engine.setPlaybackSkeleton === 'function') {
+    engine.setPlaybackSkeleton(skel, performance.now());
+  }
+}
+
+function flushPlaybackBatch() {
+  playbackBatchScheduled = false;
+  if (pendingPlaybackBatch.length === 0) return;
+  const batch = pendingPlaybackBatch;
+  pendingPlaybackBatch = [];
+  if (!engine) return;
+
+  // Deduplicate by sensorId (keep latest entry per sensor in this atomic tick).
+  const bySid = new Map();
+  let bundleTimeSec = NaN;
+  for (let i = 0; i < batch.length; i++) {
+    const it = batch[i];
+    if (!it || !it.frame) continue;
+    if (it.calib && !it.calib.xyTable) ensureCalibXyTable(it.calib);
+    bySid.set(it.frame.sensorId, it);
+    if (it.entry && Number.isFinite(it.entry.t)) {
+      bundleTimeSec = Number.isFinite(bundleTimeSec) ? Math.max(bundleTimeSec, it.entry.t) : it.entry.t;
+    }
+  }
+  const items = Array.from(bySid.values());
+  if (items.length === 0) return;
+  if (!Number.isFinite(bundleTimeSec)) {
+    bundleTimeSec = player.getState().time;
+  }
+
+  const needsDecode = items.some(
+    (it) => it.frame.magic === 'CPV4' &&
+      ((it.frame.colorJpeg && !it.frame.colorBitmap) ||
+       (it.frame.texture && it.frame.texture.data && !it.frame.texture.bitmap))
+  );
+  if (!needsDecode) {
+    commitPlaybackBatchAtomic(items, bundleTimeSec);
     return;
   }
-  engine.pushPlaybackFrame(frame.sensorId, frame, usableCalib || null);
+
+  const seq = ++playbackBundleSeq;
+  const loadSeq = playbackLoadSeq;
+  const dw = getDecodeWorker();
+  Promise.all(
+    items.map((it) => {
+      const f = it.frame;
+      const colJob = (f.magic === 'CPV4' && f.colorJpeg && !f.colorBitmap)
+        ? dw.decodeJpegAsync(f.colorJpeg)
+            .then((res) => (res && res.bitmap ? res.bitmap : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+      const texJob = (f.magic === 'CPV4' && f.texture && f.texture.data && !f.texture.bitmap)
+        ? dw.decodeJpegAsync(f.texture.data)
+            .then((res) => (res && res.bitmap ? res.bitmap : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+      return Promise.all([colJob, texJob]).then(([colBmp, texBmp]) => ({ colBmp, texBmp }));
+    })
+  ).then((decoded) => {
+    if (loadSeq !== playbackLoadSeq || seq < playbackCommittedSeq) {
+      closeBundleBitmaps(decoded);
+      return;
+    }
+    playbackCommittedSeq = seq;
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i].frame;
+      const d = decoded[i];
+      if (d && d.colBmp) f.colorBitmap = d.colBmp;
+      if (d && d.texBmp && f.texture) f.texture.bitmap = d.texBmp;
+    }
+    commitPlaybackBatchAtomic(items, bundleTimeSec);
+  }).catch(() => {});
+}
+
+function handlePlaybackFrame(frame, calib, entry = null) {
+  if (!engine || !frame) return;
+  pendingPlaybackBatch.push({ frame, calib: calib || null, entry: entry || null });
+  if (!playbackBatchScheduled) {
+    playbackBatchScheduled = true;
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(flushPlaybackBatch);
+    } else {
+      Promise.resolve().then(flushPlaybackBatch);
+    }
+  }
 }
 
 // --- Relay client ----------------------------------------------------------
@@ -906,6 +1010,7 @@ function syncCamerasUi() {
     if (adm && adm.expand) adm.expand = false;
 
     const syncRole = sensorSyncRoles.get(sid) || '';
+    const transport = sensorTransports.get(sid) || '';
     const syncRoleLabel = syncRole === 'master'
       ? 'Master'
       : syncRole === 'sub'
@@ -922,6 +1027,7 @@ function syncCamerasUi() {
       visible: s ? s.visible !== false : true,
       width: (s && s.width) || (calib && calib.depth.w) || 0,
       height: (s && s.height) || (calib && calib.depth.h) || 0,
+      transport,
       syncRoleLabel,
       magic: rStat ? rStat.lastMagic : '',
       fps: rStat ? rStat.fps : 0,
@@ -2866,6 +2972,7 @@ function handleNodeStatus(msg) {
     relayConnectedSensors.delete(sid);
     seenLiveSensors.delete(sid);
     sensorSyncRoles.delete(sid);
+    sensorTransports.delete(sid);
     const adm = adminState.get(sid);
     if (adm && adm.phase === 'sent') {
       adm.phase = 'down';
@@ -2900,6 +3007,15 @@ function handleRelayStateMsg(msg) {
       const sid = Number(k);
       if (Number.isFinite(sid) && typeof v === 'string' && v) {
         sensorSyncRoles.set(sid, v);
+      }
+    }
+  }
+  if (msg.node_transports && typeof msg.node_transports === 'object') {
+    sensorTransports.clear();
+    for (const [k, v] of Object.entries(msg.node_transports)) {
+      const sid = Number(k);
+      if (Number.isFinite(sid) && typeof v === 'string' && v) {
+        sensorTransports.set(sid, v);
       }
     }
   }
@@ -3250,6 +3366,11 @@ async function playRecording(item) {
 
   loadingTakeId = item.id;
   activeTakeId = null;
+  playbackBundleSeq = 0;
+  playbackCommittedSeq = 0;
+  playbackSkeletonFrames = null;
+  pendingPlaybackBatch = [];
+  lastPlaybackTimeSec = -1;
   player.stop();
   engine.clearPlayback();
   setState({ playbackParticlesEnabled: false });
@@ -3332,6 +3453,23 @@ async function playRecording(item) {
     engine.setPlaybackCalibs(calibMap);
     engine.setPlaybackVisible(state.source === 'live');
     setState({ playbackParticlesEnabled: recordingParticleIds.has(item.id) });
+
+    // Non-blocking fetch of the take's companion fused skeleton track (if recorded)
+    // so playback LiveVolume uses the exact same bone-warped temporal TSDF & 4D memory as live.
+    if (meta && meta.has_skeleton && typeof relay.fetchRecordingSkeleton === 'function') {
+      void relay.fetchRecordingSkeleton(item.id)
+        .then((skelDoc) => {
+          if (seq !== playbackLoadSeq || !skelDoc) return;
+          const rawFrames = Array.isArray(skelDoc.frames) ? skelDoc.frames : (Array.isArray(skelDoc) ? skelDoc : null);
+          if (!rawFrames || rawFrames.length === 0) return;
+          const cleaned = rawFrames
+            .filter((e) => e && Number.isFinite(Number(e.t)) && e.joints && typeof e.joints === 'object')
+            .map((e) => ({ t: Number(e.t), joints: e.joints }))
+            .sort((a, b) => a.t - b.t);
+          if (cleaned.length > 0) playbackSkeletonFrames = cleaned;
+        })
+        .catch(() => {});
+    }
 
     // Auto-center and ground uncalibrated single-camera CPV1/CPV2 takes (no
     // rig_poses / calibrations) onto the studio floor so they appear front and
@@ -3464,6 +3602,11 @@ function resumePlayback() {
 
 function stopPlayback() {
   playbackLoadSeq++;
+  playbackBundleSeq = 0;
+  playbackCommittedSeq = 0;
+  playbackSkeletonFrames = null;
+  pendingPlaybackBatch = [];
+  lastPlaybackTimeSec = -1;
   cancelPendingScrub();
   loadingTakeId = null;
   activeTakeId = null;

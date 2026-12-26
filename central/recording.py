@@ -176,6 +176,14 @@ def _peek_cpv_meta(payload):
     return magic_s, sid, count
 
 
+def _peek_cpv_fid(payload):
+    """Extract frame_id (u32 at offset 12) from any CPV1/CPV2/CPV3/CPV4 payload."""
+    if len(payload) >= 16:
+        fid, = struct.unpack_from("<I", payload, 12)
+        return fid
+    return None
+
+
 def _pack_cpr2_gop(frames, compress=True):
     """Encode a list of `(t_s, payload)` tuples into `(gop_bytes, gop_flags)`."""
     parts = []
@@ -672,6 +680,7 @@ class TakeRecorder:
         gop_frames = []
         gop_t0 = None
         last_bundle_sids = set()
+        last_bundle_fid = None
         last_t_in_gop = None
         try:
             while True:
@@ -686,13 +695,26 @@ class TakeRecorder:
                     break
                 for t, payload in batch:
                     magic_s, sid, count = _peek_cpv_meta(payload)
+                    fid = _peek_cpv_fid(payload) if is_cpr2 else None
                     if is_cpr2:
                         if gop_frames:
+                            same_fid = (
+                                fid is not None and fid > 0
+                                and last_bundle_fid is not None
+                                and fid == last_bundle_fid
+                                and last_t_in_gop is not None
+                                and abs(t - last_t_in_gop) <= 0.045
+                            )
                             same_bundle = (
-                                last_t_in_gop is not None
-                                and abs(t - last_t_in_gop) <= _CPR2_BUNDLE_EPS_S
-                                and sid is not None
+                                sid is not None
                                 and sid not in last_bundle_sids
+                                and (
+                                    same_fid
+                                    or (
+                                        last_t_in_gop is not None
+                                        and abs(t - last_t_in_gop) <= _CPR2_BUNDLE_EPS_S
+                                    )
+                                )
                             )
                             if (((t - gop_t0) >= gop_s and not same_bundle)
                                     or len(gop_frames) >= 60000):
@@ -703,12 +725,25 @@ class TakeRecorder:
                                 gop_frames = []
                                 gop_t0 = None
                                 last_bundle_sids = set()
+                                last_bundle_fid = None
                                 last_t_in_gop = None
                         if gop_t0 is None:
                             gop_t0 = t
-                        if (last_t_in_gop is None
-                                or abs(t - last_t_in_gop) > _CPR2_BUNDLE_EPS_S):
+                        new_bundle = (
+                            last_t_in_gop is None
+                            or (
+                                abs(t - last_t_in_gop) > _CPR2_BUNDLE_EPS_S
+                                and not (
+                                    fid is not None and fid > 0
+                                    and last_bundle_fid == fid
+                                    and abs(t - last_t_in_gop) <= 0.045
+                                )
+                            )
+                            or (sid is not None and sid in last_bundle_sids)
+                        )
+                        if new_bundle:
                             last_bundle_sids = set()
+                            last_bundle_fid = fid if (fid is not None and fid > 0) else None
                         if sid is not None:
                             last_bundle_sids.add(sid)
                         last_t_in_gop = t

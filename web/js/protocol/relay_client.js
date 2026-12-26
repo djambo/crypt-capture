@@ -1143,6 +1143,18 @@ export class RelayClient {
     return res.json();
   }
 
+  async fetchRecordingSkeleton(id) {
+    const doFetch = this._getFetch();
+    const res = await doFetch(
+      `${this._httpBase}/recordings/${encodeURIComponent(String(id))}/skeleton`
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new Error(`Failed to fetch recording skeleton (HTTP ${res.status})`);
+    }
+    return res.json();
+  }
+
   /**
    * Download a `CPR1` recording as an `ArrayBuffer`. If `onProgress` is
    * provided and the response body is streamable, calls

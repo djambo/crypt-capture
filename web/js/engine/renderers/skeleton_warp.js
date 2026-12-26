@@ -200,6 +200,8 @@ export class SkeletonWarpTracker {
     this._canonBones = null;
     this._prevBones = null;
     this._currBones = null;
+    this._cleanJoints = new Map();
+    this._pendingSpike = new Map();
     this._velAnchorBones = null;
     this._velAnchorMs = 0;
     this._anchorSpeedMps = 0.0;
@@ -236,6 +238,8 @@ export class SkeletonWarpTracker {
     this._canonBones = null;
     this._prevBones = null;
     this._currBones = null;
+    this._cleanJoints.clear();
+    this._pendingSpike.clear();
     this._velAnchorBones = null;
     this._velAnchorMs = 0;
     this._anchorSpeedMps = 0.0;
@@ -273,7 +277,65 @@ export class SkeletonWarpTracker {
 
     const dtSec = this._lastUpdateMs > 0 ? Math.max(0.004, (nowMsVal - this._lastUpdateMs) * 0.001) : 0;
     this._lastUpdateMs = nowMsVal;
-    const smoothJoints = this._smoother.update(worldJoints, dtSec);
+
+    // 2-frame single-joint outlier spike rejection BEFORE One-Euro smoothing:
+    // rejects isolated 30-95 cm single-frame camera-handoff joint teleports
+    // without delaying genuine whole-body turns, playback seeks, or loop jumps.
+    const despikedJoints = {};
+    if (dtSec > 0 && dtSec <= 0.18 && this._cleanJoints.size > 0) {
+      const spikeThresh = 0.22 + dtSec * 2.4;
+      let jumpCount = 0;
+      let torsoJumpCount = 0;
+      const entries = Object.entries(worldJoints);
+      for (let i = 0; i < entries.length; i++) {
+        const [k, val] = entries[i];
+        const prev = this._cleanJoints.get(k);
+        if (!prev) continue;
+        const d = Math.hypot(val[0] - prev[0], val[1] - prev[1], val[2] - prev[2]);
+        if (d > spikeThresh) {
+          jumpCount++;
+          if (k === '5' || k === '6' || k === '11' || k === '12') torsoJumpCount++;
+        }
+      }
+      const coherentWholeBodyJump = jumpCount >= 3 || torsoJumpCount >= 2;
+      for (let i = 0; i < entries.length; i++) {
+        const [k, val] = entries[i];
+        const prev = this._cleanJoints.get(k);
+        if (!prev || coherentWholeBodyJump) {
+          this._cleanJoints.set(k, val);
+          this._pendingSpike.delete(k);
+          despikedJoints[k] = val;
+          continue;
+        }
+        const d = Math.hypot(val[0] - prev[0], val[1] - prev[1], val[2] - prev[2]);
+        if (d <= spikeThresh) {
+          this._cleanJoints.set(k, val);
+          this._pendingSpike.delete(k);
+          despikedJoints[k] = val;
+        } else {
+          const pend = this._pendingSpike.get(k);
+          if (pend && Math.hypot(val[0] - pend[0], val[1] - pend[1], val[2] - pend[2]) <= 0.24) {
+            // Confirmed across 2 consecutive frames: genuine fast movement.
+            this._cleanJoints.set(k, val);
+            this._pendingSpike.delete(k);
+            despikedJoints[k] = val;
+          } else {
+            // Hold previous clean joint for 1 frame until confirmed.
+            this._pendingSpike.set(k, val);
+            despikedJoints[k] = prev;
+          }
+        }
+      }
+    } else {
+      this._cleanJoints.clear();
+      this._pendingSpike.clear();
+      for (const [k, val] of Object.entries(worldJoints)) {
+        this._cleanJoints.set(k, val);
+        despikedJoints[k] = val;
+      }
+    }
+
+    const smoothJoints = this._smoother.update(despikedJoints, dtSec);
 
     if (!this._canonBones) {
       const seedLive = buildBoneFrames(smoothJoints, null);

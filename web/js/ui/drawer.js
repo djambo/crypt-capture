@@ -239,7 +239,8 @@ function attachTwoStepConfirm(btn, idleLabel, confirmLabel, onConfirm) {
       timer = null;
     }
     btn.classList.remove('is-confirm');
-    if (btn.textContent !== idleLabel) btn.textContent = idleLabel;
+    const wantIdle = btn.dataset.idleLabel || idleLabel;
+    if (btn.textContent !== wantIdle) btn.textContent = wantIdle;
   };
 
   btn.addEventListener('click', () => {
@@ -2025,6 +2026,7 @@ export function createDrawer(callbacks = {}) {
       if (!isLive && Number.isFinite(item.syncDelayUsec)) {
         resParts.push(formatSyncOffset(item.syncDelayUsec));
       } else if (isLive) {
+        if (item.transport === 'usb') resParts.push('USB');
         if (item.syncRoleLabel) resParts.push(item.syncRoleLabel);
         if (item.magic) resParts.push(item.magic);
       }
@@ -2034,6 +2036,22 @@ export function createDrawer(callbacks = {}) {
       const fpsText = Number.isFinite(item.fps) ? `${Math.round(item.fps)} fps` : '-- fps';
       if (row.fpsEl.textContent !== fpsText) row.fpsEl.textContent = fpsText;
       row.fpsEl.classList.toggle('is-stalled', isLive && (!Number.isFinite(item.fps) || item.fps <= 0));
+
+      const isUsbNode = item.transport === 'usb';
+      if (row.restartBtn) {
+        const wantLbl = isUsbNode ? 'Restart USB' : 'Restart & Update';
+        row.restartBtn.dataset.idleLabel = wantLbl;
+        if (!row.restartBtn.classList.contains('is-confirm') && row.restartBtn.textContent !== wantLbl) {
+          row.restartBtn.textContent = wantLbl;
+        }
+        row.restartBtn.title = isUsbNode
+          ? 'Cleanly stop and reopen this locally attached USB Azure Kinect (~1-2 s).'
+          : 'Restart the Kinect service on this node. Pulls latest code first (~10-20 s).';
+      }
+      if (row.rebootBtn) {
+        row.rebootBtn.hidden = isUsbNode;
+        row.rebootBtn.disabled = isUsbNode || !connected;
+      }
 
       row.gearBtn.hidden = !isLive;
       row.gearBtn.setAttribute('aria-label', `Node admin for ${label}`);
@@ -2049,7 +2067,7 @@ export function createDrawer(callbacks = {}) {
           row.gearBtn.setAttribute('aria-expanded', 'true');
         }
         row.restartBtn.disabled = !connected;
-        row.rebootBtn.disabled = !connected;
+        row.rebootBtn.disabled = isUsbNode || !connected;
         if (!connected) {
           row.disarmRestart();
           row.disarmReboot();

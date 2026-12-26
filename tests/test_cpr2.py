@@ -233,7 +233,58 @@ def test_convert_cpr1_to_cpr2_and_cpr1_compat():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_cpr2_gop_keeps_same_frame_id_together():
+    """When K0's NTP clock sits +9 ms ahead of K1/K2 across a GOP boundary,
+    TakeRecorder keeps all sensors of the same hardware frame_id in the SAME GOP."""
+    d = tempfile.mkdtemp()
+    try:
+        rec = recording.TakeRecorder(d, fmt="CPR2", gop_ms=200)
+        rec.start(name="gop-fid-grouping")
+        w, h = 16, 16
+        depth = np.zeros((h, w), dtype=np.uint16)
+        depth[4:12, 4:12] = 1400
+        rvl_bytes = rvl.compress(depth)
+        base_ns = int(time.time() * 1e9)
+        # 24 frames at 33.333 ms cadence (~800 ms, ~4 GOPs of 200 ms).
+        # Sensor 1 & 2 arrive at t_ns; Sensor 0 arrives at t_ns + 9 ms on SAME frame_id!
+        for i in range(24):
+            fid = 100 + i
+            t_ns = base_ns + i * 33_333_333
+            for sid, skew_ns in ((1, 0), (2, 200_000), (0, 9_000_000)):
+                payload = wp.build_message_v4(
+                    sensor_id=sid, frame_id=fid, depth_bytes=rvl_bytes,
+                    grid_w=w, grid_h=h, count=64, depth_rvl=True,
+                )
+                rec.add_frame(payload, timestamp_ns=t_ns + skew_ns)
+        meta = rec.stop()
+        path = os.path.join(d, meta["id"] + ".cpr")
+        info = recording.read_cpr2_info(path)
+        assert len(info["seek_index"]) >= 3, info["seek_index"]
+
+        # Decode each GOP independently and verify ZERO frame_ids span two GOPs!
+        fid_to_gops = {}
+        with open(path, "rb") as f:
+            for gi, entry in enumerate(info["seek_index"]):
+                f.seek(entry["offset"])
+                gop_blob = f.read(entry["len"])
+                raw_gop = zlib.decompress(gop_blob) if (entry["flags"] & recording.CPR2_FLAG_ZLIB_GOPS) else gop_blob
+                pos = 0
+                while pos + recording._CPR2_FRAME.size <= len(raw_gop):
+                    _t, plen, _r = recording._CPR2_FRAME.unpack_from(raw_gop, pos)
+                    pos += recording._CPR2_FRAME.size
+                    payload = raw_gop[pos:pos + plen]
+                    pos += plen + recording._pad4(plen)
+                    fid = recording._peek_cpv_fid(payload)
+                    fid_to_gops.setdefault(fid, set()).add(gi)
+        splits = {fid: g for fid, g in fid_to_gops.items() if len(g) > 1}
+        assert not splits, f"Same frame_id split across GOPs: {splits}"
+        print("cpr2 GOP frame_id boundary grouping: OK")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_cpr2_binary_contract_gops_alignment_and_crc()
     test_convert_cpr1_to_cpr2_and_cpr1_compat()
+    test_cpr2_gop_keeps_same_frame_id_together()
     print("all cpr2 tests passed")
